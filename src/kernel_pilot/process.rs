@@ -194,12 +194,31 @@ mod tests {
         assert_eq!(signal.outcome, Outcome::Signal);
         let timeout = run(
             Path::new("/bin/sh"),
-            &["-c".into(), "while :; do :; done".into()],
+            &[
+                "-c".into(),
+                "printf 'before deadline'; while :; do :; done".into(),
+            ],
             directory.path(),
             &BTreeMap::new(),
             Duration::from_millis(50),
         )
         .unwrap();
         assert_eq!(timeout.outcome, Outcome::Timeout);
+        assert_eq!(timeout.stdout, "before deadline");
+    }
+
+    #[test]
+    fn checker_output_larger_than_a_pipe_buffer_does_not_block() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = run(
+            Path::new("/bin/dd"),
+            &["if=/dev/zero".into(), "bs=65536".into(), "count=4".into()],
+            directory.path(),
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(record.outcome, Outcome::ExitZero);
+        assert_eq!(record.stdout.len(), 262_144);
     }
 }

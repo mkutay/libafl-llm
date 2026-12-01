@@ -1,0 +1,52 @@
+use std::process::Command;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_libafl-llm");
+
+#[test]
+fn help_describes_the_kernel_workflows() {
+    let output = Command::new(BINARY).arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for command in [
+        "arena check",
+        "arena mutate",
+        "arena analyze",
+        "kernel-pilot",
+        "kernel-coverage-analyze",
+    ] {
+        assert!(help.contains(command), "missing {command}");
+    }
+    assert!(!help.contains("elaborator"));
+    assert!(!help.contains("fixed-sites"));
+}
+
+#[test]
+fn removed_and_unknown_commands_cannot_fall_back_to_source_execution() {
+    let directory = tempfile::tempdir().unwrap();
+    for command in [
+        "execute",
+        "campaign",
+        "experiment",
+        "analyze",
+        "observe-elaborator",
+        "fixed-sites",
+        "sample-gemma",
+        "check-gemma",
+        "summarize-gemma",
+        "coercions",
+        "misspelled-command",
+        "--lean",
+    ] {
+        let output = Command::new(BINARY)
+            .arg(command)
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{command}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unknown command"),
+            "{command}"
+        );
+    }
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+}

@@ -1,7 +1,0 @@
-[
-  {"id": "direct", "expected_outcome": "exit_zero", "new_queries": 1, "cached_queries": 1},
-  {"id": "identity_target", "expected_outcome": "diagnostic_rejection", "new_queries": 2, "cached_queries": 0},
-  {"id": "identity_with_explicit_source_type", "expected_outcome": "exit_zero", "new_queries": 1, "cached_queries": 1},
-  {"id": "abbrev_alias", "expected_outcome": "exit_zero", "new_queries": 2, "cached_queries": 0},
-  {"id": "def_alias", "expected_outcome": "diagnostic_rejection", "new_queries": 2, "cached_queries": 0}
-]

@@ -1,14 +1,6 @@
-use std::{collections::BTreeMap, env, ffi::OsString, fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, env, ffi::OsString, path::PathBuf, time::Duration};
 
-use libafl_llm::{
-    Result, arena,
-    campaign::run_campaign,
-    elaborator_observability::observe_elaborator,
-    execute_lean,
-    experiment::{analyze_experiment, run_experiment},
-    fixed_sites::{coercions, ollama, run_fixed_sites_study},
-    kernel_pilot, kernel_study,
-};
+use libafl_llm::{Result, arena, kernel_pilot, kernel_study};
 
 const USAGE: &str = "Usage:
   libafl-llm arena fetch --output-dir NEW_DIR [--base-url HTTPS_URL] [--revision GIT_SHA]
@@ -23,40 +15,15 @@ const USAGE: &str = "Usage:
   libafl-llm kernel-analyze --input-dir DIR
   libafl-llm kernel-coverage --input-dir DIR --llvm-bin DIR --output-dir NEW_OR_PARTIAL_DIR
   libafl-llm kernel-coverage-analyze --input-dir DIR --coverage-dir DIR
-  libafl-llm experiment --lean PATH --output-dir NEW_DIR [--fixtures DIR] [--timeout-ms N]
-  libafl-llm analyze --input-dir DIR
-  libafl-llm observe-elaborator --lean PATH --output NEW_FILE
-  libafl-llm fixed-sites --lean PATH --output-dir NEW_DIR [--study pilot|instance-selection|returned-instance]
-  libafl-llm sample-gemma --baseline DIR --output-dir NEW_DIR [--model 12b|e4b]
-    [--prompt-format original|plain-lean|no-backticks] [--alias-context full|named-constructor|hidden-instance]
-    [--instance-context full|hidden]
-  libafl-llm check-gemma --lean PATH --samples DIR --review JSON --output-dir NEW_DIR
-  libafl-llm summarize-gemma --samples DIR --checked DIR
-  libafl-llm coercions prepare --lean PATH --split development|held-out --run NEW_DIR [--seeds N] [--fixtures DIR] [--worked-form example|typed]
-  libafl-llm coercions sample --run DIR [--model 12b|e4b]
-  libafl-llm coercions check --lean PATH --run DIR --output-dir NEW_DIR [--syntax standalone|retained-ascription]
-  libafl-llm coercions summarize --run DIR --checked DIR
-  libafl-llm campaign --lean PATH --plan JSON --output-dir NEW_DIR [--steps N] [--rng-seed N] [--timeout-ms N]
-  libafl-llm execute --lean PATH --source FILE [--timeout-ms N] [--output FILE]
 
-experiment: Run the bounded cache trials, inference controls and offline analysis.
 arena: Acquire Arena seeds, calibrate checkers, freeze scoped mutation plans and verify saved studies offline.
 kernel-pilot: Calibrate shared exported declarations with three checkers; optionally collect Nanoda profiles.
 kernel-analyze: Verify saved kernel inputs and process records without running checkers.
 kernel-coverage: Convert bound Nanoda profiles with matching LLVM tools; resume compatible partial output.
 kernel-coverage-analyze: Verify saved region measurements without LLVM tools or checker binaries.
-analyze: Verify saved experiment artifacts and rebuild derived JSON/CSV without Lean.
-observe-elaborator: Compare source-local instance-synthesis trace modes on the shipped catalog.
-fixed-sites: Calibrate the selected study and run its structured local-edit baseline.
-sample-gemma: Collect ten replies per selected site or study arm. Defaults to 12B, the original instruction and full source.
-check-gemma: Replay reviewed replies on the pinned Lean toolchain and record every disposition.
-summarize-gemma: Verify checked replies and summarize the saved observations without Lean or Ollama.
-campaign: Run one custom local-mutation catalog.
-execute: Record one Lean execution (the original flag-only syntax also works).
 
-experiment/campaign default to a 10000 ms deadline; execute defaults to 20000 ms.
-CLI status 2 indicates a configuration/execution error or failed experiment checks.
-execute returns 0 for a completed record, including a target rejection or timeout.";
+Live checking defaults to two repeats and a 10000 ms direct-child deadline.
+CLI status 2 indicates invalid configuration, failed checks or incomplete evidence.";
 
 fn main() {
     if let Err(error) = run() {
@@ -113,26 +80,10 @@ fn run() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    let mode = match args[0].to_str() {
-        Some(
-            "experiment"
-            | "arena"
-            | "analyze"
-            | "observe-elaborator"
-            | "fixed-sites"
-            | "sample-gemma"
-            | "check-gemma"
-            | "summarize-gemma"
-            | "campaign"
-            | "execute"
-            | "coercions"
-            | "kernel-pilot"
-            | "kernel-analyze"
-            | "kernel-coverage"
-            | "kernel-coverage-analyze",
-        ) => args.remove(0).into_string().unwrap(),
-        _ => "execute".into(),
-    };
+    let mode = args
+        .remove(0)
+        .into_string()
+        .map_err(|_| "invalid command")?;
     match mode.as_str() {
         "arena" => {
             let action = args
@@ -327,193 +278,7 @@ fn run() -> Result<()> {
                 return Err("kernel pilot checks failed; inspect report.json".into());
             }
         }
-        "coercions" => {
-            let action = args
-                .first()
-                .and_then(|s| s.to_str())
-                .ok_or("missing coercions action")?
-                .to_owned();
-            let allowed: &[&str] = match action.as_str() {
-                "prepare" => &[
-                    "--run",
-                    "--lean",
-                    "--split",
-                    "--seeds",
-                    "--fixtures",
-                    "--worked-form",
-                ],
-                "sample" => &["--run", "--model"],
-                "check" => &["--run", "--lean", "--output-dir", "--syntax"],
-                "summarize" => &["--run", "--checked"],
-                _ => return Err("expected coercions prepare, sample, check or summarize".into()),
-            };
-            let args = parse(args.into_iter().skip(1).collect(), allowed)?;
-            let run = path(&args, "--run")?;
-            match action.as_str() {
-                "prepare" => {
-                    let split = option(&args, "--split", "held-out")?;
-                    let seeds =
-                        number(&args, "--seeds", if split == "development" { 3 } else { 6 })?
-                            .try_into()?;
-                    let fixtures = args
-                        .get("--fixtures")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| "experiments/coercions".into());
-                    let worked_form = option(
-                        &args,
-                        "--worked-form",
-                        if split == "development" {
-                            "example"
-                        } else {
-                            "typed"
-                        },
-                    )?;
-                    coercions::prepare(
-                        &path(&args, "--lean")?,
-                        &fixtures,
-                        split,
-                        seeds,
-                        worked_form,
-                        &run,
-                    )?;
-                }
-                "sample" => {
-                    coercions::sample(&run, option(&args, "--model", ollama::DEFAULT_MODEL)?)?
-                }
-                "check" => coercions::check(
-                    &path(&args, "--lean")?,
-                    &run,
-                    &path(&args, "--output-dir")?,
-                    option(&args, "--syntax", "standalone")?,
-                )?,
-                _ => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&coercions::summarize(
-                        &run,
-                        &path(&args, "--checked")?
-                    )?)?
-                ),
-            }
-        }
-        "summarize-gemma" => {
-            let args = parse(args, &["--samples", "--checked"])?;
-            let summary =
-                ollama::summarize(&path(&args, "--samples")?, &path(&args, "--checked")?)?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-        }
-        "check-gemma" => {
-            let args = parse(args, &["--lean", "--samples", "--review", "--output-dir"])?;
-            ollama::evaluate(
-                &path(&args, "--lean")?,
-                &path(&args, "--samples")?,
-                &path(&args, "--review")?,
-                &path(&args, "--output-dir")?,
-            )?;
-        }
-        "sample-gemma" => {
-            let args = parse(
-                args,
-                &[
-                    "--baseline",
-                    "--output-dir",
-                    "--model",
-                    "--prompt-format",
-                    "--alias-context",
-                    "--instance-context",
-                ],
-            )?;
-            ollama::sample_configured(
-                &path(&args, "--baseline")?,
-                &path(&args, "--output-dir")?,
-                option(&args, "--model", ollama::DEFAULT_MODEL)?,
-                option(&args, "--prompt-format", "original")?,
-                option(&args, "--alias-context", "full")?,
-                option(&args, "--instance-context", "full")?,
-            )?;
-        }
-        "fixed-sites" => {
-            let args = parse(args, &["--lean", "--output-dir", "--study"])?;
-            run_fixed_sites_study(
-                &path(&args, "--lean")?,
-                &path(&args, "--output-dir")?,
-                option(&args, "--study", "pilot")?,
-            )?;
-        }
-        "observe-elaborator" => {
-            let args = parse(args, &["--lean", "--output"])?;
-            let report = observe_elaborator(&path(&args, "--lean")?, &path(&args, "--output")?)?;
-            println!(
-                "{} target evaluations; checks passed: {}",
-                report["target_evaluations"], report["checks_passed"]
-            );
-            if report["checks_passed"] != true {
-                return Err("observation checks failed; inspect the saved report".into());
-            }
-        }
-        "experiment" | "analyze" => {
-            let allowed = if mode == "experiment" {
-                &["--lean", "--fixtures", "--output-dir", "--timeout-ms"][..]
-            } else {
-                &["--input-dir"][..]
-            };
-            let args = parse(args, allowed)?;
-            let report = if mode == "experiment" {
-                run_experiment(
-                    &path(&args, "--lean")?,
-                    args.get("--fixtures").map(PathBuf::from).as_deref(),
-                    &path(&args, "--output-dir")?,
-                    Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
-                )?
-            } else {
-                analyze_experiment(&path(&args, "--input-dir")?)?
-            };
-            println!(
-                "{} candidate evaluations; checks passed: {}",
-                report["total_target_executions"], report["checks_passed"]
-            );
-            if report["checks_passed"] != true {
-                return Err("experiment checks failed; inspect the saved report.json".into());
-            }
-        }
-        "campaign" => {
-            let args = parse(
-                args,
-                &[
-                    "--lean",
-                    "--plan",
-                    "--output-dir",
-                    "--steps",
-                    "--rng-seed",
-                    "--timeout-ms",
-                ],
-            )?;
-            let report = run_campaign(
-                &path(&args, "--lean")?,
-                &path(&args, "--plan")?,
-                &path(&args, "--output-dir")?,
-                number(&args, "--steps", 8)?,
-                number(&args, "--rng-seed", 1)?,
-                Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
-            )?;
-            println!(
-                "{} main executions, {} retained inputs",
-                report["main_executions"], report["corpus_size"]
-            );
-        }
-        _ => {
-            let args = parse(args, &["--lean", "--source", "--output", "--timeout-ms"])?;
-            let result = execute_lean(
-                &path(&args, "--lean")?,
-                &fs::read(path(&args, "--source")?)?,
-                Duration::from_millis(number(&args, "--timeout-ms", 20000)?),
-            )?;
-            let json = serde_json::to_string(&result)? + "\n";
-            if let Some(output) = args.get("--output") {
-                fs::write(output, json)?;
-            } else {
-                print!("{json}");
-            }
-        }
+        _ => return Err(format!("unknown command: {mode}").into()),
     }
     Ok(())
 }
