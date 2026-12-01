@@ -1,0 +1,19 @@
+[package]
+name = "libafl-llm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1"
+license = "MIT OR Apache-2.0"
+description = "Experimental Lean execution support for context-aware local mutation"
+default-run = "libafl-llm"
+exclude = ["/runs", "/.DS_Store"]
+
+[dependencies]
+libafl = { git = "https://github.com/AFLplusplus/LibAFL", rev = "8cff4abf9e17ecde46365043b1c6ff2395771fbf", version = "=0.16.1", default-features = false, features = ["std", "serdeany_autoreg"] }
+libafl_bolts = { git = "https://github.com/AFLplusplus/LibAFL", rev = "8cff4abf9e17ecde46365043b1c6ff2395771fbf", version = "=0.16.1", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tempfile = "3.27"
+tar = { version = "0.4.46", default-features = false }
+flate2 = "1.1.9"

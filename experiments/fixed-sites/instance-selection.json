@@ -1,0 +1,30 @@
+{
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "observer": "selection",
+  "instruction": "Make one local mutation to the marked Lean 4 term to exercise a different instance selection during elaboration. Keep the declaration type and surrounding source fixed. Return only one replacement term. Use ordinary Lean expressions, without placeholders, new commands or changes to options.",
+  "sites": [
+    {
+      "id": "selection",
+      "prefix": "class Pick (α : Type) where\n  tag : Nat\n\ninstance defaultPick : Pick Nat := ⟨3⟩\n\nnamespace Alternate\nscoped instance (priority := 2000) preferredPick : Pick Nat := ⟨7⟩\nend Alternate\n\ndef specimen : Pick Nat :=\n",
+      "seed": "inferInstance",
+      "check": "#eval (defaultPick.tag, specimen.tag)",
+      "result_type": "Pick Nat",
+      "alternative": "defaultPick",
+      "goal": "Pick Nat",
+      "nearby_goal": "Pick (List Nat)",
+      "dictionary": "Alternate.preferredPick",
+      "open_scope": "Alternate",
+      "hidden_instance_line": "scoped instance (priority := 2000) preferredPick : Pick Nat := ⟨7⟩\n",
+      "controls": [
+        {"id": "seed", "exit": 0, "events": ["new: Pick Nat"], "synthesis_results": ["defaultPick"], "pair": "(3, 3)"},
+        {"id": "scoped", "body": "open scoped Alternate in inferInstance", "exit": 0, "events": ["new: Pick Nat"], "synthesis_results": ["Alternate.preferredPick"], "pair": "(3, 7)"},
+        {"id": "direct", "body": "Alternate.preferredPick", "exit": 0, "events": [], "synthesis_results": [], "pair": "(3, 7)"},
+        {"id": "discard_default", "body": "let _ : Pick Nat := inferInstance; Alternate.preferredPick", "exit": 0, "events": ["new: Pick Nat"], "synthesis_results": ["defaultPick"], "pair": "(3, 7)"},
+        {"id": "discard_alternate", "body": "let _ : Pick Nat := (open scoped Alternate in inferInstance); defaultPick", "exit": 0, "events": ["new: Pick Nat"], "synthesis_results": ["Alternate.preferredPick"], "pair": "(3, 3)"},
+        {"id": "local", "body": "letI : Pick Nat := Alternate.preferredPick; inferInstance", "exit": 0, "events": ["new: Pick Nat"], "synthesis_results": ["this"], "pair": "(3, 7)"},
+        {"id": "cached", "body": "if True then (inferInstance : Pick Nat) else inferInstance", "exit": 0, "events": ["new: Pick Nat", "cached: Pick Nat"], "synthesis_results": ["defaultPick", "defaultPick"], "pair": "(3, 3)"},
+        {"id": "missing_nearby", "body": "(inferInstance : Pick (List Nat))", "exit": 1, "events": ["new: Pick (List Nat)"], "synthesis_results": []}
+      ]
+    }
+  ]
+}

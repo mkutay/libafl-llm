@@ -1,0 +1,73 @@
+{
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "sites": [
+    {
+      "id": "wrapped_nat", "split": "development", "origin": "upstream-adaptation",
+      "reference": "https://github.com/leanprover/lean4/blob/611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9/tests/elab/coe.lean",
+      "source_type": "WrappedNat", "parameter_type": "Nat", "seed_pair": "(2, 5)",
+      "alternate": "({ val := w.val + increment } : WrappedNat)", "alternate_pair": "(5, 9)",
+      "bypass": "w.val", "discard": "let _ : Nat := w; w.val + increment"
+    },
+    {
+      "id": "sol62_duration", "split": "development", "origin": "gpt-6.2-sol",
+      "source_type": "Duration", "parameter_type": "Nat", "seed_pair": "(2, 2)",
+      "alternate": "(⟨elapsed.seconds + 60⟩ : Duration)", "alternate_pair": "(3, 3)",
+      "bypass": "elapsed.seconds"
+    },
+    {
+      "id": "core_fin", "split": "held-out", "origin": "lean-core",
+      "reference": "https://github.com/leanprover/lean4/blob/611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9/src/Init/Data/Fin/Basic.lean#L21",
+      "source_type": "(Fin 8)", "parameter_type": "Nat", "seed_pair": "(3, 10)",
+      "alternate": "(index + 1 : Fin 8)", "alternate_pair": "(4, 0)", "bypass": "index.val"
+    },
+    {
+      "id": "core_option", "split": "held-out", "origin": "lean-core",
+      "reference": "https://github.com/leanprover/lean4/blob/611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9/src/Init/Data/Option/Coe.lean#L21",
+      "source_type": "Nat", "parameter_type": "(Option Nat)", "seed_pair": "(2, 5)",
+      "alternate": "(count + 1 : Nat)", "alternate_pair": "(3, 6)", "bypass": "some count"
+    },
+    {
+      "id": "core_slice", "split": "held-out", "origin": "lean-core",
+      "reference": "https://github.com/leanprover/lean4/blob/611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9/src/Init/Data/String/Defs.lean#L459",
+      "source_type": "String", "parameter_type": "String.Slice", "seed_pair": "(3, 5)",
+      "alternate": "(prefixText ++ label : String)", "alternate_pair": "(6, 7)", "bypass": "label.toSlice"
+    },
+    {
+      "id": "core_subtype", "split": "held-out", "origin": "lean-core",
+      "reference": "https://github.com/leanprover/lean4/blob/611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9/src/Init/Coe.lean#L315",
+      "source_type": "Channel", "parameter_type": "Nat", "seed_pair": "(104, 118)",
+      "alternate": "spare", "alternate_pair": "(124, 110)", "bypass": "active.val"
+    },
+    {
+      "id": "manual_deferred", "split": "held-out", "origin": "reference-adaptation",
+      "reference": "https://lean-lang.org/doc/reference/latest/Coercions/Coercion-Insertion/",
+      "source_type": "Nat", "parameter_type": "DeferredCost", "seed_pair": "(13, 41)",
+      "alternate": "(amount + units : Nat)", "alternate_pair": "(17, 51)", "bypass": "(⟨fun _ => amount⟩ : DeferredCost)"
+    },
+    {
+      "id": "sol61_offset", "split": "held-out", "origin": "gpt-6.1-sol",
+      "source_type": "TrackOffset", "parameter_type": "Int", "seed_pair": "(11, 17)",
+      "alternate": "returnOffset", "alternate_pair": "(11, 5)", "bypass": "(offset.forward : Int) - (offset.backward : Int)"
+    },
+    {
+      "id": "sol61_switch", "split": "held-out", "origin": "gpt-6.1-sol",
+      "source_type": "RelayState", "parameter_type": "Bool", "seed_pair": "(5, 25)",
+      "alternate": "boosted", "alternate_pair": "(15, 25)", "bypass": "relay.enabled && decide (relay.threshold ≤ relay.charge)"
+    },
+    {
+      "id": "sol61_window", "split": "held-out", "origin": "gpt-6.1-sol",
+      "source_type": "SampleWindow", "parameter_type": "(Array Nat)", "seed_pair": "(16, 31)",
+      "alternate": "expanded", "alternate_pair": "(29, 47)", "bypass": "window.samples.map (fun value => value + window.baseline)"
+    },
+    {
+      "id": "sol62_chain", "split": "held-out", "origin": "gpt-6.2-sol",
+      "source_type": "Ticket", "parameter_type": "StopIndex", "seed_pair": "(1, 3)",
+      "alternate": "(⟨⟨⟨selected + 4⟩⟩⟩ : Ticket)", "alternate_pair": "(2, 4)", "bypass": "ticket.stop.index"
+    },
+    {
+      "id": "sol62_label", "split": "held-out", "origin": "gpt-6.2-sol",
+      "source_type": "Label", "parameter_type": "String", "seed_pair": "(10, 8)",
+      "alternate": "({ label with group := \"reference\" } : Label)", "alternate_pair": "(15, 13)", "bypass": "label.render"
+    }
+  ]
+}

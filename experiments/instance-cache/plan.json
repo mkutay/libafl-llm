@@ -1,0 +1,19 @@
+{
+  "description": "A small catalog of local declaration-body edits, adapted from Lean's tc_cache_trace regression. This is not a controlled LLM experiment or a coverage campaign.",
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "upstream": "https://github.com/leanprover/lean4/blob/611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9/tests/elab/tc_cache_trace.lean",
+  "site": "specimen_body",
+  "prefix": "class CacheProbe (α : Type) where\ninstance : CacheProbe Nat := ⟨⟩\n\nset_option trace.Meta.synthInstance.cache true\ndef prime : Unit := let _ : CacheProbe Nat := inferInstance; ()\ndef specimen : Unit :=\n  ",
+  "suffix": "\n",
+  "initial": "global_again",
+  "choices": [
+    {"id": "global_again", "body": "let _ : CacheProbe Nat := inferInstance; ()"},
+    {"id": "bypass", "body": "()"},
+    {"id": "two_queries", "body": "let first : CacheProbe Nat := inferInstance; let second : CacheProbe Nat := inferInstance; ()"},
+    {"id": "local_nat", "body": "let _ : CacheProbe Nat := ⟨⟩; let _ : CacheProbe Nat := inferInstance; ()"},
+    {"id": "identity_type", "body": "let _ : CacheProbe (id Nat) := inferInstance; ()"},
+    {"id": "missing_bool", "body": "let _ : CacheProbe Bool := inferInstance; ()"},
+    {"id": "local_bool", "body": "let _ : CacheProbe Bool := ⟨⟩; let _ : CacheProbe Bool := inferInstance; ()"},
+    {"id": "zero_instance_size", "body": "set_option synthInstance.maxSize 0 in let _ : CacheProbe Nat := inferInstance; ()"}
+  ]
+}
