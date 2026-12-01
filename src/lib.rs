@@ -4,8 +4,6 @@
 #![cfg(unix)]
 
 pub mod arena;
-pub mod kernel_pilot;
-pub mod kernel_study;
 
 mod artifacts;
 

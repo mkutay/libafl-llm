@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, env, ffi::OsString, path::PathBuf, time::Duration};
 
-use libafl_llm::{Result, arena, kernel_pilot, kernel_study};
+use libafl_llm::{
+    Result,
+    arena::{corpus, coverage, mutations, study},
+};
 
 const USAGE: &str = "Usage:
   libafl-llm arena fetch --output-dir NEW_DIR [--base-url HTTPS_URL] [--revision GIT_SHA]
@@ -11,14 +14,10 @@ const USAGE: &str = "Usage:
   libafl-llm arena analyze --input-dir STUDY_DIR
   libafl-llm arena mutation-plan --baseline DIR --output NEW_JSON [--max-sites N]
   libafl-llm arena mutate --baseline DIR --plan JSON --lean PATH --nanoda PATH --output-dir NEW_DIR [--repeats N] [--timeout-ms N] [--profiles true|false]
-  libafl-llm kernel-pilot --lean PATH --nanoda PATH --output-dir NEW_DIR [--depth N] [--repeats N] [--timeout-ms N] [--profiles true|false]
-  libafl-llm kernel-analyze --input-dir DIR
   libafl-llm kernel-coverage --input-dir DIR --llvm-bin DIR --output-dir NEW_OR_PARTIAL_DIR
   libafl-llm kernel-coverage-analyze --input-dir DIR --coverage-dir DIR
 
 arena: Acquire Arena seeds, calibrate checkers, freeze scoped mutation plans and verify saved studies offline.
-kernel-pilot: Calibrate shared exported declarations with three checkers; optionally collect Nanoda profiles.
-kernel-analyze: Verify saved kernel inputs and process records without running checkers.
 kernel-coverage: Convert bound Nanoda profiles with matching LLVM tools; resume compatible partial output.
 kernel-coverage-analyze: Verify saved region measurements without LLVM tools or checker binaries.
 
@@ -127,7 +126,7 @@ fn run() -> Result<()> {
             };
             let args = parse(args.into_iter().skip(1).collect(), allowed)?;
             if action == "mutation-plan" {
-                let proposal = arena::mutations::write_plan(
+                let proposal = mutations::write_plan(
                     &path(&args, "--baseline")?,
                     number(&args, "--max-sites", 12)?.try_into()?,
                     &path(&args, "--output")?,
@@ -142,28 +141,28 @@ fn run() -> Result<()> {
             }
             if action == "check" || action == "analyze" || action == "mutate" {
                 let report = if action == "analyze" {
-                    kernel_study::analyze(&path(&args, "--input-dir")?)?
+                    study::analyze(&path(&args, "--input-dir")?)?
                 } else if action == "mutate" {
-                    arena::mutations::run(
+                    mutations::run(
                         &path(&args, "--baseline")?,
                         &path(&args, "--plan")?,
                         &path(&args, "--lean")?,
                         &path(&args, "--nanoda")?,
                         &path(&args, "--output-dir")?,
-                        kernel_study::Options {
+                        study::Options {
                             repeats: number(&args, "--repeats", 2)?.try_into()?,
                             timeout: Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
                             profiles: option(&args, "--profiles", "true")?.parse()?,
                         },
                     )?
                 } else {
-                    arena::study::calibrate(
+                    study::calibrate(
                         &path(&args, "--input-dir")?,
                         &path(&args, "--selection")?,
                         &path(&args, "--lean")?,
                         &path(&args, "--nanoda")?,
                         &path(&args, "--output-dir")?,
-                        kernel_study::Options {
+                        study::Options {
                             repeats: number(&args, "--repeats", 2)?.try_into()?,
                             timeout: Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
                             profiles: option(&args, "--profiles", "true")?.parse()?,
@@ -182,7 +181,7 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             if action == "seeds" {
-                let report = arena::select_seeds(
+                let report = corpus::select_seeds(
                     &path(&args, "--input-dir")?,
                     args.get("--group")
                         .map(|v| v.to_str().ok_or("invalid Arena group"))
@@ -196,20 +195,20 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             let report = match action.as_str() {
-                "fetch" => arena::fetch(
-                    option(&args, "--base-url", arena::DEFAULT_BASE)?,
+                "fetch" => corpus::fetch(
+                    option(&args, "--base-url", corpus::DEFAULT_BASE)?,
                     args.get("--revision")
                         .map(|v| v.to_str().ok_or("invalid Arena revision"))
                         .transpose()?,
                     &path(&args, "--output-dir")?,
                 )?,
-                "import" => arena::import(
+                "import" => corpus::import(
                     &path(&args, "--results")?,
                     &path(&args, "--tests-archive")?,
                     &path(&args, "--source-archive")?,
                     &path(&args, "--output-dir")?,
                 )?,
-                _ => arena::verify(&path(&args, "--input-dir")?)?,
+                _ => corpus::verify(&path(&args, "--input-dir")?)?,
             };
             println!(
                 "{} of {} Arena tests available; {} axiom-free seed candidates; local calibration: {}",
@@ -222,14 +221,14 @@ fn run() -> Result<()> {
         "kernel-coverage" | "kernel-coverage-analyze" => {
             let report = if mode == "kernel-coverage" {
                 let args = parse(args, &["--input-dir", "--llvm-bin", "--output-dir"])?;
-                kernel_pilot::coverage::run(
+                coverage::run(
                     &path(&args, "--input-dir")?,
                     &path(&args, "--llvm-bin")?,
                     &path(&args, "--output-dir")?,
                 )?
             } else {
                 let args = parse(args, &["--input-dir", "--coverage-dir"])?;
-                kernel_pilot::coverage::analyze(
+                coverage::analyze(
                     &path(&args, "--input-dir")?,
                     &path(&args, "--coverage-dir")?,
                 )?
@@ -240,42 +239,6 @@ fn run() -> Result<()> {
             );
             if report["checks_passed"] != true {
                 return Err("kernel coverage checks failed; inspect report.json".into());
-            }
-        }
-        "kernel-pilot" | "kernel-analyze" => {
-            let report = if mode == "kernel-analyze" {
-                let args = parse(args, &["--input-dir"])?;
-                kernel_pilot::analyze(&path(&args, "--input-dir")?)?
-            } else {
-                let args = parse(
-                    args,
-                    &[
-                        "--lean",
-                        "--nanoda",
-                        "--output-dir",
-                        "--depth",
-                        "--repeats",
-                        "--timeout-ms",
-                        "--profiles",
-                    ],
-                )?;
-                let profiles = option(&args, "--profiles", "false")?.parse::<bool>()?;
-                kernel_pilot::run(
-                    &path(&args, "--lean")?,
-                    &path(&args, "--nanoda")?,
-                    &path(&args, "--output-dir")?,
-                    number(&args, "--depth", 8)?.try_into()?,
-                    number(&args, "--repeats", 2)?.try_into()?,
-                    Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
-                    profiles,
-                )?
-            };
-            println!(
-                "{} checker executions; checks passed: {}",
-                report["checker_executions"], report["checks_passed"]
-            );
-            if report["checks_passed"] != true {
-                return Err("kernel pilot checks failed; inspect report.json".into());
             }
         }
         _ => return Err(format!("unknown command: {mode}").into()),

@@ -1,5 +1,5 @@
 use flate2::{Compression, write::GzEncoder};
-use libafl_llm::arena;
+use libafl_llm::arena::corpus;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,7 +83,7 @@ fn imports_published_and_exact_source_exports_without_inheriting_mutant_oracles(
     let temp = tempfile::tempdir().unwrap();
     let (results, tests, source) = fixture(temp.path());
     let output = temp.path().join("corpus");
-    let report = arena::import(&results, &tests, &source, &output).unwrap();
+    let report = corpus::import(&results, &tests, &source, &output).unwrap();
     assert_eq!(report["catalog_tests"], 5);
     assert_eq!(report["available_tests"], 4);
     assert_eq!(report["seed_candidates"], 1);
@@ -103,9 +103,9 @@ fn imports_published_and_exact_source_exports_without_inheriting_mutant_oracles(
     assert_eq!(seeds["seeds"][0]["name"], "tutorial/good");
     assert_eq!(seeds["seeds"][0]["local_calibration"], "pending");
     let before = fs::read(output.join("report.json")).unwrap();
-    arena::verify(&output).unwrap();
+    corpus::verify(&output).unwrap();
     assert_eq!(before, fs::read(output.join("report.json")).unwrap());
-    assert!(arena::import(&results, &tests, &source, &output).is_err());
+    assert!(corpus::import(&results, &tests, &source, &output).is_err());
 }
 
 #[test]
@@ -115,12 +115,12 @@ fn refuses_mixed_snapshots_and_conflicting_expected_labels() {
     let mut data: Value = serde_json::from_slice(&fs::read(&results).unwrap()).unwrap();
     data["tests"][0]["sha256"] = "0".repeat(64).into();
     fs::write(&results, serde_json::to_vec(&data).unwrap()).unwrap();
-    assert!(arena::import(&results, &tests, &source, &temp.path().join("bad-hash")).is_err());
+    assert!(corpus::import(&results, &tests, &source, &temp.path().join("bad-hash")).is_err());
     let (results, tests, source) = fixture(temp.path());
     let mut data: Value = serde_json::from_slice(&fs::read(&results).unwrap()).unwrap();
     data["tests"][0]["outcome"] = "reject".into();
     fs::write(&results, serde_json::to_vec(&data).unwrap()).unwrap();
-    assert!(arena::import(&results, &tests, &source, &temp.path().join("bad-label")).is_err());
+    assert!(corpus::import(&results, &tests, &source, &temp.path().join("bad-label")).is_err());
 }
 
 #[test]
@@ -128,23 +128,23 @@ fn detects_changed_exports_sources_manifests_and_extra_files() {
     let temp = tempfile::tempdir().unwrap();
     let (results, tests, source) = fixture(temp.path());
     let output = temp.path().join("corpus");
-    arena::import(&results, &tests, &source, &output).unwrap();
+    corpus::import(&results, &tests, &source, &output).unwrap();
     let input = output.join("inputs/tutorial/good.ndjson");
     let original = fs::read(&input).unwrap();
     fs::write(&input, b"changed").unwrap();
-    assert!(arena::verify(&output).is_err());
+    assert!(corpus::verify(&output).is_err());
     fs::write(&input, original).unwrap();
     let code = output.join("source/README.md");
     fs::write(&code, b"changed").unwrap();
-    assert!(arena::verify(&output).is_err());
+    assert!(corpus::verify(&output).is_err());
     fs::write(&code, b"fixture source\n").unwrap();
     let manifest = output.join("seeds.json");
     let original = fs::read(&manifest).unwrap();
     fs::write(&manifest, b"{}").unwrap();
-    assert!(arena::verify(&output).is_err());
+    assert!(corpus::verify(&output).is_err());
     fs::write(&manifest, original).unwrap();
     fs::write(output.join("inputs/unrecorded.ndjson"), b"{}").unwrap();
-    assert!(arena::verify(&output).is_err());
+    assert!(corpus::verify(&output).is_err());
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn rejects_archive_traversal_and_links() {
     writer.write_all(&[0u8; 512]).unwrap();
     writer.write_all(&[0u8; 1024]).unwrap();
     writer.finish().unwrap();
-    assert!(arena::import(&results, &tests, &source, &temp.path().join("traversal")).is_err());
+    assert!(corpus::import(&results, &tests, &source, &temp.path().join("traversal")).is_err());
     assert!(!temp.path().join("escape-file").exists());
     let (results, tests, source) = fixture(temp.path());
     let gzip = GzEncoder::new(fs::File::create(&tests).unwrap(), Compression::fast());
@@ -177,7 +177,7 @@ fn rejects_archive_traversal_and_links() {
     tar.append_data(&mut header, "good/link.ndjson", &[][..])
         .unwrap();
     tar.into_inner().unwrap().finish().unwrap();
-    assert!(arena::import(&results, &tests, &source, &temp.path().join("links")).is_err());
+    assert!(corpus::import(&results, &tests, &source, &temp.path().join("links")).is_err());
 }
 
 #[test]
@@ -244,12 +244,12 @@ fn rejects_wrong_source_revision_and_corrupt_compression() {
         &source,
         &[("lean-kernel-arena-wrong/README.md", b"wrong revision")],
     );
-    assert!(arena::import(&results, &tests, &source, &temp.path().join("wrong-source")).is_err());
+    assert!(corpus::import(&results, &tests, &source, &temp.path().join("wrong-source")).is_err());
     let (results, tests, source) = fixture(temp.path());
     let file = fs::OpenOptions::new().write(true).open(&tests).unwrap();
     file.set_len(fs::metadata(&tests).unwrap().len() - 4)
         .unwrap();
-    assert!(arena::import(&results, &tests, &source, &temp.path().join("truncated")).is_err());
+    assert!(corpus::import(&results, &tests, &source, &temp.path().join("truncated")).is_err());
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn retains_unsupported_or_unreadable_exports_without_making_them_seeds() {
         ],
     );
     let output = temp.path().join("corpus");
-    let report = arena::import(&results, &tests, &source, &output).unwrap();
+    let report = corpus::import(&results, &tests, &source, &output).unwrap();
     assert_eq!(report["available_tests"], 4);
     assert_eq!(report["seed_candidates"], 0);
     assert_eq!(
@@ -290,9 +290,9 @@ fn freezes_group_selection_without_overwriting_corpus_or_existing_files() {
     let temp = tempfile::tempdir().unwrap();
     let (results, tests, source) = fixture(temp.path());
     let output = temp.path().join("corpus");
-    arena::import(&results, &tests, &source, &output).unwrap();
+    corpus::import(&results, &tests, &source, &output).unwrap();
     let selection = output.join("tutorial-seeds.json");
-    let report = arena::select_seeds(&output, Some("tutorial"), &selection).unwrap();
+    let report = corpus::select_seeds(&output, Some("tutorial"), &selection).unwrap();
     assert_eq!(report["selected_seeds"], 1);
     let selected: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
     assert_eq!(
@@ -301,7 +301,7 @@ fn freezes_group_selection_without_overwriting_corpus_or_existing_files() {
     );
     assert_eq!(selected["seeds"][0]["local_calibration"], "pending");
     assert_eq!(
-        arena::verify_selection(&output, &selection).unwrap(),
+        corpus::verify_selection(&output, &selection).unwrap(),
         selected
     );
     for changed in [
@@ -315,11 +315,13 @@ fn freezes_group_selection_without_overwriting_corpus_or_existing_files() {
             modified[key] = value.clone();
         }
         fs::write(&selection, serde_json::to_vec(&modified).unwrap()).unwrap();
-        assert!(arena::verify_selection(&output, &selection).is_err());
+        assert!(corpus::verify_selection(&output, &selection).is_err());
     }
     fs::write(&selection, serde_json::to_vec(&selected).unwrap()).unwrap();
-    assert!(arena::select_seeds(&output, None, &selection).is_err());
-    assert!(arena::select_seeds(&output, Some("missing"), &output.join("missing.json")).is_err());
-    assert!(arena::select_seeds(&output, None, &output.join("inputs/bad-selection.json")).is_err());
-    arena::verify(&output).unwrap();
+    assert!(corpus::select_seeds(&output, None, &selection).is_err());
+    assert!(corpus::select_seeds(&output, Some("missing"), &output.join("missing.json")).is_err());
+    assert!(
+        corpus::select_seeds(&output, None, &output.join("inputs/bad-selection.json")).is_err()
+    );
+    corpus::verify(&output).unwrap();
 }

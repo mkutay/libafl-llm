@@ -34,13 +34,13 @@ The 1 December 2026 snapshot at `e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b` provi
 
 ## Calibrate and mutate
 
-Install Lean **4.36.0**, revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, with `leanchecker` and `con-leche` in the same `bin/` directory. Build the [Nanoda adapter](experiments/kernel-pilot/nanoda-adapter/Cargo.toml), pinned to `7aa17cf6d5aca6a298db935f5a317076db2d1e25`, following the [toolchain guide](experiments/kernel-pilot/README.md#toolchain). Use an instrumented adapter and matching Rust LLVM tools for coverage.
+Install Lean **4.36.0**, revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, with `leanchecker` and `con-leche` in the same `bin/` directory. Build the [Nanoda adapter](experiments/nanoda-adapter/Cargo.toml), pinned to `7aa17cf6d5aca6a298db935f5a317076db2d1e25`, following the [toolchain guide](experiments/nanoda-adapter/README.md#toolchain). Use an instrumented adapter and matching Rust LLVM tools for coverage.
 
 ```sh
 cargo run --locked -- arena check \
   --input-dir runs/arena --selection runs/arena/tutorial-seeds.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/kernel-pilot/nanoda-adapter/target-coverage/release/nanoda-probe \
+  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
   --output-dir runs/arena-calibrated --repeats 2 --timeout-ms 10000 --profiles true
 
 cargo run --locked -- arena mutation-plan \
@@ -49,7 +49,7 @@ cargo run --locked -- arena mutation-plan \
 cargo run --locked -- arena mutate \
   --baseline runs/arena-calibrated --plan runs/arena-local-plan.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/kernel-pilot/nanoda-adapter/target-coverage/release/nanoda-probe \
+  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
   --output-dir runs/arena-mutated --repeats 2 --timeout-ms 10000 --profiles true
 ```
 
@@ -79,20 +79,6 @@ In the completed 130-profile follow-up, the common baseline reached 3,668 of 5,8
 
 Offline analysis needs neither checker binaries nor LLVM tools. It validates input, configuration, observation and profile hashes; mutation analysis also regenerates each scoped edit. Missing, changed, duplicate or extra evidence fails verification. The separate coverage report is required for a coverage claim; verdict reports retain `native_coverage_measured: false`.
 
-## Fixed checker calibration
-
-The separate [kernel pilot](experiments/kernel-pilot/README.md) compiles and exports seven small source declarations, then applies deterministic preserving and deliberately invalid core edits. Source compilation prepares seeds; mutations are tested after export. With depth 8 and two repeats, it has 68 case opportunities, 61 distinct exports and 408 checker processes.
-
-```sh
-cargo run --locked -- kernel-pilot \
-  --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/kernel-pilot/nanoda-adapter/target-coverage/release/nanoda-probe \
-  --output-dir runs/kernel-calibrated --profiles true
-cargo run --locked -- kernel-analyze --input-dir runs/kernel-calibrated
-```
-
-The same coverage commands support these fixed-pilot archives. All seven declarations are retained per case, so background checking can mask the contribution of an individual edit.
-
 ## Outcome interpretation and limits
 
 Acceptance requires both the expected exit status and checker-specific acceptance evidence. Explicit rejection, Nanoda checking-stage panic, parsing/setup failure, unsupported input, signal, timeout and runner error remain separate. Nanoda uses assertions for invalid judgments; a panic alone does not establish a defect. Disagreements require identical-input replay, assumption checks, minimization and attribution. Agreement is not a proof of soundness.
@@ -105,4 +91,4 @@ Checking defaults to two repeats and a 10-second deadline on the direct child. O
 
 Next establish richer typed internal edits and discriminating controls in a small conversion/recursor family. Then compare structured mutation with fixed-site model mutation under minimal and additional context, recording all requests, failures, duplicates, costs and coverage beyond one frozen common corpus. Avoid treating input size or simple rejection as a sufficient measure of testing value.
 
-The repository's active workflows target kernel checking. The initial commit `d355bc3` preserves earlier exploratory workflows; their generated runs remain outside version control. No private historical archive is required to build or use the current commands.
+The repository's active workflows target kernel checking. The initial commit `d355bc3` preserves earlier exploratory workflows; their generated runs remain outside version control. No private historical archive is required to build or use the current commands. The fixed seven-declaration pilot and its `kernel-pilot` and `kernel-analyze` commands were removed; commit `da3a3d1` contains them.

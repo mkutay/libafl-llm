@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Observation,
     process::{self, ProcessRecord},
+    study::{self, Observation},
 };
 use crate::{
     Result,
@@ -186,12 +186,8 @@ pub fn run(input: &Path, llvm: &Path, output: &Path) -> Result<Value> {
     validate_input(input)?;
     let input = fs::canonicalize(input)?;
     let plan: Value = serde_json::from_slice(&fs::read(input.join("plan.json"))?)?;
-    if !matches!(
-        plan["schema"].as_str(),
-        Some("kernel-pilot-v2" | "kernel-study-v1")
-    ) || plan["profiles"] != true
-    {
-        return Err("coverage requires a profiled kernel pilot or checker study".into());
+    if plan["schema"] != "kernel-study-v1" || plan["profiles"] != true {
+        return Err("coverage requires a profiled checker study".into());
     }
     if plan["repeats"].as_u64().unwrap_or(0) < 2 {
         return Err("coverage calibration requires at least two repeats".into());
@@ -409,21 +405,18 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
         || plan["input_plan_sha256"] != sha256(&fs::read(input.join("plan.json"))?)
         || plan["input_index_sha256"] != sha256(&fs::read(input.join("index.json"))?)
     {
-        return Err("coverage/pilot binding mismatch".into());
+        return Err("coverage/study binding mismatch".into());
     }
     for name in FILES {
         if plan["sources"][*name] != sha256(&fs::read(output.join("sources").join(name))?) {
             return Err("changed coverage source snapshot".into());
         }
     }
-    let pilot: Value = serde_json::from_slice(&fs::read(input.join("plan.json"))?)?;
-    let study = pilot["schema"] == "kernel-study-v1";
-    if !matches!(
-        pilot["schema"].as_str(),
-        Some("kernel-pilot-v2" | "kernel-study-v1")
-    ) || pilot["profiles"] != true
-        || pilot["repeats"].as_u64().unwrap_or(0) < 2
-        || plan["nanoda_binary"] != pilot["binaries"]["nanoda"]
+    let input_plan: Value = serde_json::from_slice(&fs::read(input.join("plan.json"))?)?;
+    if input_plan["schema"] != "kernel-study-v1"
+        || input_plan["profiles"] != true
+        || input_plan["repeats"].as_u64().unwrap_or(0) < 2
+        || plan["nanoda_binary"] != input_plan["binaries"]["nanoda"]
     {
         return Err("coverage requires the bound binary and at least two profiled repeats".into());
     }
@@ -434,9 +427,9 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
     for entry in &index {
         let case = entry["case"].as_str().ok_or("missing coverage case")?;
         let repeat = entry["repeat"].as_u64().ok_or("missing coverage repeat")?;
-        if !pilot["cases"]
+        if !input_plan["cases"]
             .as_array()
-            .ok_or("missing pilot cases")?
+            .ok_or("missing study cases")?
             .iter()
             .any(|c| c["id"] == case)
         {
@@ -460,7 +453,7 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
             observation
                 .process
                 .as_ref()
-                .map_or("runner_error", |p| super::decision("nanoda", p))
+                .map_or("runner_error", |p| study::decision("nanoda", p))
                 .to_owned(),
         );
         let merge: ProcessRecord = serde_json::from_slice(&indexed(output, &entry["merge"])?)?;
@@ -494,11 +487,7 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
         .enumerate()
         .map(|(id, region)| (region, id))
         .collect();
-    let baseline: Vec<String> = if study {
-        serde_json::from_value(pilot["coverage_baseline"].clone())?
-    } else {
-        vec!["seed".into()]
-    };
+    let baseline: Vec<String> = serde_json::from_value(input_plan["coverage_baseline"].clone())?;
     if baseline.is_empty() {
         return Err("coverage baseline is empty".into());
     }
@@ -512,7 +501,7 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
     if seed.is_empty() {
         return Err("seed did not reach selected checking code".into());
     }
-    let repeats = pilot["repeats"].as_u64().ok_or("missing repeats")?;
+    let repeats = input_plan["repeats"].as_u64().ok_or("missing repeats")?;
     let mut rows = vec![];
     let mut all = BTreeSet::<usize>::new();
     let mut valid = BTreeSet::<usize>::new();
@@ -522,7 +511,10 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
     let mut stable_counts = true;
     let mut parser_zero = true;
     let mut any_warning = false;
-    for case in pilot["cases"].as_array().ok_or("missing pilot cases")? {
+    for case in input_plan["cases"]
+        .as_array()
+        .ok_or("missing study cases")?
+    {
         let name = case["id"].as_str().ok_or("missing case id")?;
         let mut first = None;
         let mut first_counts = None;
@@ -546,17 +538,15 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
                 output.join(format!("records/{name}-{repeat}-export.json")),
             )?)?;
             any_warning |= !export.process.stderr.is_empty();
-            rows.push(json!({"case":name,"repeat":repeat,"covered_regions":reached.len(),"same_regions_as_first":same,"same_counts_as_first":same_counts,"new_vs_seed":reached.difference(&seed).copied().collect::<Vec<_>>(),"lost_vs_seed":seed.difference(&reached).copied().collect::<Vec<_>>() }));
+            rows.push(json!({"case":name,"repeat":repeat,"covered_regions":reached.len(),"same_regions_as_first":same,"same_counts_as_first":same_counts,"new_vs_baseline":reached.difference(&seed).copied().collect::<Vec<_>>(),"lost_vs_baseline":seed.difference(&reached).copied().collect::<Vec<_>>() }));
             all.extend(&reached);
             let decision = decisions
                 .get(&(name.into(), repeat))
                 .ok_or("missing bound Nanoda decision")?;
-            if (!study && case["expected"] == "accept") || (study && decision == "accepted") {
+            if decision == "accepted" {
                 valid.extend(&reached);
             }
-            if (!study && case["expected"] == "reject")
-                || (study && matches!(decision.as_str(), "rejected" | "checking_panic"))
-            {
+            if matches!(decision.as_str(), "rejected" | "checking_panic") {
                 invalid.extend(&reached);
             }
             families
@@ -571,64 +561,27 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
         return Err("extra coverage observations".into());
     }
     write_json(&output.join("regions.json"), &catalog)?;
-    let mut report = json!({"schema":"kernel-coverage-report-v1","checks_passed":stable&&stable_counts&&parser_zero,
+    let report = json!({"schema":"kernel-study-coverage-report-v1","checks_passed":stable&&stable_counts&&parser_zero,
         "selected_files":FILES,"metric":"executed LLVM code regions by file, function and source coordinates; kind 0 only",
-        "total_regions":catalog.len(),"seed_regions":seed.len(),"union_regions":all.len(),
-        "valid_union_regions":valid.len(),"invalid_union_regions":invalid.len(),
-        "valid_new_vs_seed":valid.difference(&seed).copied().collect::<Vec<_>>(),
-        "invalid_new_vs_valid":invalid.difference(&valid).copied().collect::<Vec<_>>(),
+        "baseline_cases":baseline,"total_regions":catalog.len(),"baseline_regions":seed.len(),"union_regions":all.len(),
+        "accepted_union_regions":valid.len(),"refused_union_regions":invalid.len(),
+        "accepted_new_vs_baseline":valid.difference(&seed).copied().collect::<Vec<_>>(),
+        "refused_new_vs_accepted":invalid.difference(&valid).copied().collect::<Vec<_>>(),
         "region_sets_repeatable":stable,"region_counts_repeatable":stable_counts,"parser_control_zero_kernel_regions":parser_zero,
         "excluded_dependency_mapping_warnings":any_warning,
-        "families":families.into_iter().map(|(family,regions)|(family,json!({"regions":regions.len(),"new_vs_seed":regions.difference(&seed).count()}))).collect::<BTreeMap<_,_>>(),
-        "profiles":index.len(),"new_target_executions":0,"indexed_llvm_tool_executions":2+3*index.len(),"observations":rows});
-    if study {
-        report["schema"] = "kernel-study-coverage-report-v1".into();
-        report["baseline_cases"] = json!(baseline);
-        report["baseline_regions"] = report["seed_regions"].take();
-        report.as_object_mut().unwrap().remove("seed_regions");
-        report["accepted_union_regions"] = report["valid_union_regions"].take();
-        report
-            .as_object_mut()
-            .unwrap()
-            .remove("valid_union_regions");
-        report["refused_union_regions"] = report["invalid_union_regions"].take();
-        report
-            .as_object_mut()
-            .unwrap()
-            .remove("invalid_union_regions");
-        report["accepted_new_vs_baseline"] = report["valid_new_vs_seed"].take();
-        report.as_object_mut().unwrap().remove("valid_new_vs_seed");
-        report["refused_new_vs_accepted"] = report["invalid_new_vs_valid"].take();
-        report
-            .as_object_mut()
-            .unwrap()
-            .remove("invalid_new_vs_valid");
-        for row in report["observations"].as_array_mut().unwrap() {
-            let new = row["new_vs_seed"].take();
-            row.as_object_mut().unwrap().remove("new_vs_seed");
-            row["new_vs_baseline"] = new;
-            let lost = row["lost_vs_seed"].take();
-            row.as_object_mut().unwrap().remove("lost_vs_seed");
-            row["lost_vs_baseline"] = lost;
-        }
-        for row in report["families"].as_object_mut().unwrap().values_mut() {
-            let value = row["new_vs_seed"].take();
-            row.as_object_mut().unwrap().remove("new_vs_seed");
-            row["new_vs_baseline"] = value;
-        }
-        report["outcome_grouping"]="actual Nanoda verdict; checking panics are refused, not automatically semantically invalid".into();
-    }
+        "families":families.into_iter().map(|(family,regions)|(family,json!({"regions":regions.len(),"new_vs_baseline":regions.difference(&seed).count()}))).collect::<BTreeMap<_,_>>(),
+        "profiles":index.len(),"new_target_executions":0,"indexed_llvm_tool_executions":2+3*index.len(),"observations":rows,
+        "outcome_grouping":"actual Nanoda verdict; checking panics are refused, not automatically semantically invalid"});
     write_json(&output.join("report.json"), &report)?;
     Ok(report)
 }
 
 fn validate_input(input: &Path) -> Result<Value> {
     let plan: Value = serde_json::from_slice(&fs::read(input.join("plan.json"))?)?;
-    if plan["schema"] == "kernel-study-v1" {
-        crate::kernel_study::analyze(input)
-    } else {
-        super::analyze(input)
+    if plan["schema"] != "kernel-study-v1" {
+        return Err("coverage requires a checker study archive".into());
     }
+    study::analyze(input)
 }
 
 #[cfg(test)]

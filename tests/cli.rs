@@ -11,7 +11,7 @@ fn help_describes_the_kernel_workflows() {
         "arena check",
         "arena mutate",
         "arena analyze",
-        "kernel-pilot",
+        "arena mutation-plan",
         "kernel-coverage-analyze",
     ] {
         assert!(help.contains(command), "missing {command}");
@@ -34,6 +34,8 @@ fn removed_and_unknown_commands_cannot_fall_back_to_source_execution() {
         "check-gemma",
         "summarize-gemma",
         "coercions",
+        "kernel-pilot",
+        "kernel-analyze",
         "misspelled-command",
         "--lean",
     ] {

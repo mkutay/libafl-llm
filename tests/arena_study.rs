@@ -1,4 +1,4 @@
-use libafl_llm::kernel_study::{self, Input, Options};
+use libafl_llm::arena::study::{self, Input, Options};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -65,7 +65,7 @@ fn unknown_mutant_rejection_is_an_observation_and_cannot_become_a_success_predic
     let root = tempfile::tempdir().unwrap();
     let (lean, nanoda) = fixture(root.path());
     let out = root.path().join("study");
-    let report = kernel_study::run(
+    let report = study::run(
         &lean,
         &nanoda,
         &out,
@@ -89,17 +89,17 @@ fn unknown_mutant_rejection_is_an_observation_and_cannot_become_a_success_predic
             .all(|r| r["expected"].is_null())
     );
     let before = fs::read(out.join("report.json")).unwrap();
-    kernel_study::analyze(&out).unwrap();
+    study::analyze(&out).unwrap();
     assert_eq!(before, fs::read(out.join("report.json")).unwrap());
     let index_path = out.join("index.json");
     let original = fs::read(&index_path).unwrap();
     let mut index: Vec<Value> = serde_json::from_slice(&original).unwrap();
     index.pop();
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
-    assert!(kernel_study::analyze(&out).is_err());
+    assert!(study::analyze(&out).is_err());
     fs::write(index_path, original).unwrap();
     fs::write(out.join("cases/seed/input.ndjson"), "changed").unwrap();
-    assert!(kernel_study::analyze(&out).is_err());
+    assert!(study::analyze(&out).is_err());
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn wrong_calibration_prediction_and_modified_configs_remain_visible() {
     let out = root.path().join("study");
     let mut inputs = cases();
     inputs[1].expected = Some("accept".into());
-    let report = kernel_study::run(
+    let report = study::run(
         &lean,
         &nanoda,
         &out,
@@ -124,14 +124,14 @@ fn wrong_calibration_prediction_and_modified_configs_remain_visible() {
     .unwrap();
     assert_eq!(report["checks_passed"], false);
     fs::write(out.join("cases/seed/nanoda.json"), "{}").unwrap();
-    assert!(kernel_study::analyze(&out).is_err());
+    assert!(study::analyze(&out).is_err());
 }
 
 #[test]
 fn requested_but_missing_profiles_fail_calibration_without_inventing_coverage() {
     let root = tempfile::tempdir().unwrap();
     let (lean, nanoda) = fixture(root.path());
-    let report = kernel_study::run(
+    let report = study::run(
         &lean,
         &nanoda,
         &root.path().join("study"),
@@ -158,7 +158,7 @@ fn acceptance_disagreement_is_flagged_for_triage_with_unknown_expectations() {
         "con-leche",
         "printf 'con-leche: accepted 1 declarations\\n'",
     );
-    let report = kernel_study::run(
+    let report = study::run(
         &lean,
         &nanoda,
         &root.path().join("study"),
@@ -178,4 +178,52 @@ fn acceptance_disagreement_is_flagged_for_triage_with_unknown_expectations() {
             && r["semantic_accept_reject_disagreement"] == true
             && r["prediction_matches"].is_null()
     }));
+}
+
+#[test]
+fn bound_profiles_and_observations_fail_offline_verification_when_changed() {
+    let root = tempfile::tempdir().unwrap();
+    let (lean, _) = fixture(root.path());
+    let nanoda = script(
+        root.path(),
+        "nanoda",
+        r#"if [ "$1" = --version ]; then printf 'nanoda 7aa17cf6d5aca6a298db935f5a317076db2d1e25\n'; exit 0; fi
+printf 'profile' > "$LLVM_PROFILE_FILE"
+printf 'NANODA_PROBE parsed\n'
+if grep -q BAD input.ndjson; then printf 'NANODA_PROBE checking_panic\n'; exit 20; fi
+printf 'NANODA_PROBE accepted\n'"#,
+    );
+    let out = root.path().join("study");
+    let report = study::run(
+        &lean,
+        &nanoda,
+        &out,
+        &cases(),
+        Options {
+            repeats: 1,
+            timeout: Duration::from_secs(1),
+            profiles: true,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    assert_eq!(report["checks_passed"], true);
+    assert_eq!(report["missing_profiles"], 0);
+    let profile = out.join("cases/seed/profile-1.profraw");
+    fs::write(&profile, b"changed").unwrap();
+    assert!(
+        study::analyze(&out)
+            .unwrap_err()
+            .to_string()
+            .contains("profile")
+    );
+    fs::write(&profile, b"profile").unwrap();
+    assert_eq!(study::analyze(&out).unwrap()["checks_passed"], true);
+    fs::write(out.join("observations/seed-official-1.json"), b"{}").unwrap();
+    assert!(
+        study::analyze(&out)
+            .unwrap_err()
+            .to_string()
+            .contains("changed study observation")
+    );
 }

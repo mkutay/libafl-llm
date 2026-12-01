@@ -1,9 +1,6 @@
 //! Deterministic, scoped core edits inside already calibrated Arena parents.
-use crate::{
-    Result,
-    artifacts::sha256,
-    kernel_study::{self, Input, Options},
-};
+use super::study::{self, Input, Options};
+use crate::{Result, artifacts::sha256};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -196,7 +193,7 @@ fn prepare(baseline: &Path, max_sites: usize) -> Result<(Vec<Input>, Value)> {
     if !(1..=128).contains(&max_sites) {
         return Err("max sites must be 1..128".into());
     }
-    let report = kernel_study::analyze(baseline)?;
+    let report = study::analyze(baseline)?;
     if report["checks_passed"] != true {
         return Err("baseline calibration must pass before local mutation".into());
     }
@@ -346,7 +343,7 @@ pub fn run(
     if saved != proposal {
         return Err("local mutation proposal differs from regenerated candidates".into());
     }
-    kernel_study::run(
+    study::run(
         lean,
         nanoda,
         output,

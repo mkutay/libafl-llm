@@ -59,17 +59,17 @@ Each selected seed has `local_calibration: pending` and `mutant_expected: null`.
 
 `arena seeds --group PREFIX` selects a name prefix such as `tutorial` or `bugs`; omitting `--group` selects the full conservative pool. A selection is immutable by this command and records the parent corpus and seed-manifest hashes. It cannot be written inside the managed `inputs/`, `source/` or `downloads/` trees. Empty selections fail.
 
-Mutation records identify the Arena revision, parent test/input hash, edit site, replacement and actual checker outcomes in a separate run. A mutated positive seed can become invalid; a mutated negative control can become valid. The upstream label applies only to the original bytes. Preserve the downloaded inputs and their labels throughout mutation. The original `kernel-pilot` remains a separate fixed catalog; `arena check` and `arena mutate` consume the verified corpus through the shared checker-study runner.
+Mutation records identify the Arena revision, parent test/input hash, edit site, replacement and actual checker outcomes in a separate run. A mutated positive seed can become invalid; a mutated negative control can become valid. The upstream label applies only to the original bytes. Preserve the downloaded inputs and their labels throughout mutation. `arena check` and `arena mutate` consume the verified corpus through the shared checker-study runner in [`src/arena/study.rs`](../../src/arena/study.rs). The former fixed `kernel-pilot` catalog was removed; commit `da3a3d1` contains it.
 
 ## Calibrate the selected parents
 
-Install Lean **4.36.0** at revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9` and build the pinned [Nanoda adapter](../kernel-pilot/README.md). `leanchecker` and `con-leche` must be beside the supplied `lean` executable. For measured coverage, use the guide's instrumented Nanoda build and matching LLVM tools.
+Install Lean **4.36.0** at revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9` and build the pinned [Nanoda adapter](../nanoda-adapter/README.md). `leanchecker` and `con-leche` must be beside the supplied `lean` executable. For measured coverage, use the guide's instrumented Nanoda build and matching LLVM tools.
 
 ```sh
 cargo run --locked -- arena check \
   --input-dir runs/arena --selection runs/arena/tutorial-seeds.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/kernel-pilot/nanoda-adapter/target-coverage/release/nanoda-probe \
+  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
   --output-dir runs/arena-calibration --repeats 2 --timeout-ms 10000 --profiles true
 ```
 
@@ -87,7 +87,7 @@ cargo run --locked -- arena mutation-plan \
 cargo run --locked -- arena mutate \
   --baseline runs/arena-calibration --plan runs/arena-local-plan.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/kernel-pilot/nanoda-adapter/target-coverage/release/nanoda-probe \
+  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
   --output-dir runs/arena-mutated --repeats 2 --timeout-ms 10000 --profiles true
 ```
 

@@ -1,6 +1,7 @@
-//! Import Kernel Arena's published exports as provenance-preserving mutation seeds.
+//! Kernel Arena seeds, checker studies, scoped local mutations and coverage.
 
-mod corpus;
+pub mod corpus;
+pub mod coverage;
 pub mod mutations;
+pub(crate) mod process;
 pub mod study;
-pub use corpus::{DEFAULT_BASE, fetch, import, select_seeds, verify, verify_selection};
