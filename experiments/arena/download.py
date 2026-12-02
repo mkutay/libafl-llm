@@ -1,16 +1,18 @@
-#!/usr/bin/env python3
 """Download and unpack a verified Lean Kernel Arena corpus (standard library only)."""
+
+from __future__ import annotations
 
 import argparse
 import gzip
 import hashlib
 import io
 import json
-from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tarfile
 import time
+from pathlib import Path, PurePosixPath
+from typing import Any, NoReturn
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -30,11 +32,11 @@ ROLES = {"accept": "seed", "reject": "negative_control", "either": "exploratory"
 BUCKETS = {"accept": "good", "reject": "bad", "either": "neither"}
 
 
-def info(data):
+def info(data: bytes) -> dict[str, int | str]:
     return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def safe_path(name):
+def safe_path(name: str) -> str:
     path = PurePosixPath(name)
     if (
         not name
@@ -55,7 +57,7 @@ class HttpsRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download(url):
+def download(url: str) -> tuple[bytes, dict[str, object]]:
     if urlparse(url).scheme != "https":
         raise ValueError("Arena downloads require HTTPS")
     started = int(time.time() * 1000)
@@ -73,7 +75,7 @@ def download(url):
     }
 
 
-def archive(data):
+def archive(data: bytes) -> dict[str, bytes]:
     if len(data) > LIMIT:
         raise ValueError("Arena archive exceeds 64 MiB")
     # Consume the complete gzip stream, including its trailer, before reading tar entries.
@@ -93,26 +95,32 @@ def archive(data):
             if member.isdir():
                 continue
             if not member.isfile():
-                raise ValueError(f"Arena archive links/special entries are unsupported: {name}")
+                raise ValueError(
+                    f"Arena archive links/special entries are unsupported: {name}"
+                )
             total += member.size
             if member.size > FILE_LIMIT or total > EXPANDED_LIMIT:
                 raise ValueError("Arena archive exceeds extraction limits")
-            contents = tar.extractfile(member).read()
+            extracted = tar.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"could not read Arena archive entry: {name}")
+            with extracted:
+                contents = extracted.read()
             if len(contents) != member.size:
                 raise ValueError("truncated Arena archive entry")
             files[name] = contents
     return files
 
 
-def reject_nonfinite(value):
+def reject_nonfinite(value: str) -> NoReturn:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-def unsigned(value):
+def unsigned(value: object) -> bool:
     return type(value) is int and 0 <= value < 2**64
 
 
-def export_info(data):
+def export_info(data: bytes) -> dict[str, Any]:
     names, axioms, header, error = {0: ""}, [], None, None
     try:
         text = data.decode("utf-8")
@@ -136,7 +144,11 @@ def export_info(data):
             part = row.get("str", row.get("num", {}))
             if isinstance(part, dict):
                 prefix_id = part.get("pre")
-                prefix = names.get(prefix_id) if unsigned(prefix_id) else None
+                prefix = (
+                    names.get(prefix_id)
+                    if isinstance(prefix_id, int) and unsigned(prefix_id)
+                    else None
+                )
                 tail = part.get("str")
                 if not isinstance(tail, str):
                     tail = part.get("i")
@@ -145,7 +157,11 @@ def export_info(data):
         if "axiom" in row:
             axiom = row["axiom"]
             name_id = axiom.get("name") if isinstance(axiom, dict) else None
-            name = names.get(name_id) if unsigned(name_id) else None
+            name = (
+                names.get(name_id)
+                if isinstance(name_id, int) and unsigned(name_id)
+                else None
+            )
             axioms.append({"name": name, "record": axiom})
     if header is None and error is None:
         error = "missing initial export metadata"
@@ -153,14 +169,21 @@ def export_info(data):
 
 
 def create_corpus(
-    results, tests_archive, source_archive, output, revision=None, receipts=None
-):
+    results: bytes,
+    tests_archive: bytes,
+    source_archive: bytes,
+    output: Path | str,
+    revision: str | None = None,
+    receipts: dict[str, Any] | None = None,
+) -> dict[str, int]:
     """Materialize verified inputs, source and manifests; never execute upstream scripts."""
     if any(len(blob) > LIMIT for blob in (results, tests_archive, source_archive)):
         raise ValueError("Arena artifact exceeds 64 MiB")
     upstream = json.loads(results, parse_constant=reject_nonfinite)
     actual_revision = upstream["meta"].get("git_revision")
-    if not isinstance(actual_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", actual_revision):
+    if not isinstance(actual_revision, str) or not re.fullmatch(
+        r"[0-9a-f]{40}", actual_revision
+    ):
         raise ValueError("Arena metadata must contain a full lowercase Git revision")
     if revision is not None and actual_revision != revision:
         raise ValueError(f"Arena revision changed: metadata names {actual_revision}")
@@ -184,7 +207,7 @@ def create_corpus(
     for name, data in archive(source_archive).items():
         if not name.startswith(prefix):
             raise ValueError("Arena source archive does not match metadata revision")
-        source[safe_path(name[len(prefix):])] = data
+        source[safe_path(name[len(prefix) :])] = data
     if "README.md" not in source:
         raise ValueError("Arena source snapshot has no README.md")
     available = {}
@@ -230,27 +253,31 @@ def create_corpus(
         )
         if data is not None:
             inputs[f"{name}.ndjson"] = data
-        if eligible:
-            seeds.append({
+        if eligible and details is not None:
+            seeds.append(
+                {
+                    "name": name,
+                    "input": input_path,
+                    "sha256": case["sha256"],
+                    "export_metadata": details["metadata"],
+                    "local_calibration": "pending",
+                    "mutant_expected": None,
+                }
+            )
+        cases.append(
+            {
                 "name": name,
-                "input": input_path,
-                "sha256": case["sha256"],
-                "export_metadata": details["metadata"],
-                "local_calibration": "pending",
+                "expected_original": case["outcome"],
                 "mutant_expected": None,
-            })
-        cases.append({
-            "name": name,
-            "expected_original": case["outcome"],
-            "mutant_expected": None,
-            "role": ROLES[case["outcome"]],
-            "availability": availability,
-            "input": input_path,
-            "source_export": source_path,
-            "seed_candidate": eligible,
-            "export": details,
-            "upstream": case,
-        })
+                "role": ROLES[case["outcome"]],
+                "availability": availability,
+                "input": input_path,
+                "source_export": source_path,
+                "seed_candidate": eligible,
+                "export": details,
+                "upstream": case,
+            }
+        )
     if not inputs:
         raise ValueError("no verified Arena exports available")
     artifacts = {
@@ -301,22 +328,27 @@ def create_corpus(
     except BaseException:
         shutil.rmtree(output)
         raise
-    return {"catalog_tests": len(cases), "available_tests": len(inputs), "seed_candidates": len(seeds)}
+    return {
+        "catalog_tests": len(cases),
+        "available_tests": len(inputs),
+        "seed_candidates": len(seeds),
+    }
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--output", type=Path, default=Path(__file__).parent / "corpus",
+        "--output",
+        type=Path,
+        default=Path(__file__).parent / "corpus",
         help="new output directory (default: experiments/arena/corpus)",
     )
     parser.add_argument(
-        "--base-url", default=DEFAULT_BASE,
+        "--base-url",
+        default=DEFAULT_BASE,
         help="HTTPS directory with results.json and lean-arena-tests.tar.gz",
     )
-    parser.add_argument(
-        "--revision", help="require this full Arena Git revision"
-    )
+    parser.add_argument("--revision", help="require this full Arena Git revision")
     args = parser.parse_args()
     parsed = urlparse(args.base_url)
     if (
@@ -324,14 +356,21 @@ def main():
         or not parsed.netloc
         or parsed.query
         or parsed.fragment
-        or (args.revision is not None and not re.fullmatch(r"[0-9a-f]{40}", args.revision))
+        or (
+            args.revision is not None
+            and not re.fullmatch(r"[0-9a-f]{40}", args.revision)
+        )
     ):
-        parser.error("base URL must be an HTTPS directory and revision a full lowercase Git SHA")
+        parser.error(
+            "base URL must be an HTTPS directory and revision a full lowercase Git SHA"
+        )
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
     base = args.base_url.rstrip("/") + "/"
     results, results_receipt = download(base + "results.json")
-    revision = json.loads(results, parse_constant=reject_nonfinite)["meta"]["git_revision"]
+    revision = json.loads(results, parse_constant=reject_nonfinite)["meta"][
+        "git_revision"
+    ]
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Arena metadata must contain a full lowercase Git revision")
     if args.revision is not None and revision != args.revision:
@@ -340,8 +379,14 @@ def main():
     source, source_receipt = download(
         f"https://codeload.github.com/leanprover/lean-kernel-arena/tar.gz/{revision}"
     )
-    receipts = {"results": results_receipt, "tests": tests_receipt, "source": source_receipt}
-    summary = create_corpus(results, tests, source, args.output, args.revision, receipts)
+    receipts = {
+        "results": results_receipt,
+        "tests": tests_receipt,
+        "source": source_receipt,
+    }
+    summary = create_corpus(
+        results, tests, source, args.output, args.revision, receipts
+    )
     print(
         f"{summary['available_tests']} of {summary['catalog_tests']} Arena exports; "
         f"{summary['seed_candidates']} seed candidates"

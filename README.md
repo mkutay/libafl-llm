@@ -6,7 +6,7 @@ The repository contains unpacked Arena exports and source, calibration, a struct
 
 ## Setup
 
-Install Rust 1.93.1 or newer on Unix. Python 3.9 or newer is needed for the Arena downloader. The first Rust build needs access to the pinned dependencies; use `--offline` after they are cached.
+Install Rust 1.93.1 or newer on Unix. The Arena downloader uses [uv](https://docs.astral.sh/uv/) and Python 3.9 or newer. The first Rust build needs access to the pinned dependencies; use `--offline` after they are cached.
 
 ```sh
 cargo build --locked

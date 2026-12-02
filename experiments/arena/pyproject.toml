@@ -1,0 +1,19 @@
+[project]
+name = "lean-kernel-arena-tools"
+version = "0.1.0"
+description = "Download and verify Lean Kernel Arena exports"
+requires-python = ">=3.9"
+dependencies = []
+
+[dependency-groups]
+dev = ["ruff>=0.17.6", "ty>=1.0.0"]
+
+[tool.ruff]
+extend-exclude = ["corpus"]
+force-exclude = true
+
+[tool.ruff.lint]
+extend-select = ["I"]
+
+[tool.ty.src]
+exclude = ["corpus"]

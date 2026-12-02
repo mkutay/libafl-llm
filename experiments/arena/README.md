@@ -15,13 +15,28 @@ cargo run --locked -- arena seeds --input-dir experiments/arena/corpus \
 
 Verification compares the unpacked source and input inventories with the saved manifest, rechecks export hashes and sizes against the original metadata, and regenerates the conservative seed policy. The original metadata is hash-bound by the manifest; the discarded download archives cannot be independently rechecked. The inventory and metadata are not an external signature.
 
-To obtain a new copy, use the standard-library Python downloader:
+To obtain a new copy, use the [uv](https://docs.astral.sh/uv/) project. The downloader itself uses only the Python standard library:
 
 ```sh
-python3 experiments/arena/download.py --output runs/arena-refresh
+uv run --locked --project experiments/arena python experiments/arena/download.py \
+  --output runs/arena-refresh
 ```
 
 It downloads the current Arena results, export bundle and matching source into memory, validates archive paths, export hashes and labels, then writes unpacked files and provenance. It never runs upstream scripts or saves the downloaded archives. The output directory must be new. Pass `--revision FULL_GIT_SHA` to reject an unexpected revision, and optionally `--base-url HTTPS_DIRECTORY` for a compatible distribution. A live site may no longer provide an older snapshot.
+
+For Python development, run the locked Ruff and ty tools from this directory:
+
+```sh
+cd experiments/arena
+uv sync --locked
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked ty check
+```
+
+Use `uv run --locked ruff format .` to format the code. The tools exclude the vendored `corpus/` tree.
+
+Zed uses ty and Ruff for this directory. If necessary, select its `.venv` with Zed's Python toolchain picker after running `uv sync --locked`.
 
 The corpus accounts for 278 catalog rows, including 36 unavailable exports. Its format-3.1.0, axiom-free pool has 122 candidate parents, including 90 tutorials. This syntactic selection is not a complete assumption analysis; original labels apply only to original bytes.
 
