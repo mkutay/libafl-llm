@@ -341,7 +341,7 @@ def main() -> None:
         "--output",
         type=Path,
         default=Path(__file__).parent / "corpus",
-        help="new output directory (default: experiments/arena/corpus)",
+        help="new output directory (default: arena/corpus)",
     )
     parser.add_argument(
         "--base-url",

@@ -15,7 +15,7 @@ cargo fmt --package libafl-llm -- --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Install Lean **4.36.0** revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, with `leanchecker` and `con-leche` beside `lean`. Build the [Nanoda adapter](experiments/nanoda-adapter/README.md#toolchain), pinned to `7aa17cf6d5aca6a298db935f5a317076db2d1e25`. For model mutation, install [Ollama](https://ollama.com/) and run:
+Install Lean **4.36.0** revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, with `leanchecker` and `con-leche` beside `lean`. Build the [Nanoda adapter](nanoda/README.md#toolchain), pinned to `7aa17cf6d5aca6a298db935f5a317076db2d1e25`. For model mutation, install [Ollama](https://ollama.com/) and run:
 
 ```sh
 ollama serve  # in another terminal, only if the service is not already running
@@ -24,17 +24,17 @@ ollama pull gemma4:12b-it-q4_K_M
 
 ## Run a kernel study
 
-Run from this repository root. The unpacked Arena corpus is already in `experiments/arena/corpus/`; no download or import is required. All output paths below must be new.
+Run from this repository root. The unpacked Arena corpus is already in `arena/corpus/`; no download or import is required. All output paths below must be new.
 
 ```sh
 mkdir -p runs
-cargo run --locked -- arena verify --input-dir experiments/arena/corpus
+cargo run --locked -- arena verify --input-dir arena/corpus
 cargo run --locked -- arena seeds \
-  --input-dir experiments/arena/corpus --group tutorial --output runs/tutorial-seeds.json
+  --input-dir arena/corpus --group tutorial --output runs/tutorial-seeds.json
 cargo run --locked -- arena check \
-  --input-dir experiments/arena/corpus --selection runs/tutorial-seeds.json \
+  --input-dir arena/corpus --selection runs/tutorial-seeds.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target/release/nanoda-probe \
+  --nanoda nanoda/target/release/nanoda-probe \
   --output-dir runs/calibration --repeats 2 --timeout-ms 10000 --profiles false
 
 cargo run --locked -- arena model-plan \
@@ -44,14 +44,14 @@ cargo run --locked -- arena model-sample \
 cargo run --locked -- arena model-check \
   --baseline runs/calibration --plan runs/model-plan.json --samples runs/model-samples \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target/release/nanoda-probe \
+  --nanoda nanoda/target/release/nanoda-probe \
   --output-dir runs/model-checked --repeats 2 --timeout-ms 10000 --profiles false
 cargo run --locked -- arena analyze --input-dir runs/model-checked
 ```
 
 The example freezes four model requests: two sites, one seed, and minimal and typed context arms. It samples the local model only in `model-sample`. The plan stores exact prompts, site paths, sampling parameters and response schema; the sample archive records the model digest, all replies and failures. Checking replays valid scoped edits, records duplicates and other dispositions, rechecks the selected parents and controls, and runs all three checkers. Unknown mutant verdicts remain unknown until observed. No model is needed for offline analysis.
 
-The [Arena guide](experiments/arena/README.md) explains the corpus, its Python downloader, the structured baseline, model representation and assumptions. The [Nanoda guide](experiments/nanoda-adapter/README.md) covers instrumented builds and coverage. Run `cargo run -- --help` for all commands.
+The [Arena guide](arena/README.md) explains the corpus, its Python downloader, the structured baseline, model representation and assumptions. The [Nanoda guide](nanoda/README.md) covers instrumented builds and coverage. Run `cargo run -- --help` for all commands.
 
 ## Interpreting results
 

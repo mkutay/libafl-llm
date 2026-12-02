@@ -8,7 +8,7 @@ Use the official Lean **4.36.0** distribution, revision `611c117bfaf7b7ae1cfcf24
 
 The [adapter](src/main.rs) pins Nanoda `7aa17cf6d5aca6a298db935f5a317076db2d1e25` through its own manifest and lockfile. It separates configuration/parsing from checking and catches unwinding panics at those boundaries. It preserves Nanoda's release settings (`opt-level=3`, overflow checks, LTO). The main crate does not link to Nanoda.
 
-From `experiments/nanoda-adapter/`, build with:
+From `nanoda/`, build with:
 
 ```sh
 LLVM_PROFILE_FILE=/tmp/ind-prj-nanoda-build-%p.profraw \

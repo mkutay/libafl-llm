@@ -7,7 +7,7 @@ use std::{
 };
 
 fn bundled() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments/arena/corpus")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus")
 }
 
 fn file_info(bytes: &[u8]) -> Value {

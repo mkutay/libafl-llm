@@ -1,6 +1,6 @@
 # Arena corpus and kernel mutations
 
-Run commands from the repository root. The [main README](../../README.md) gives a complete first run; this guide describes the data and the two mutation paths.
+Run commands from the repository root. The [main README](../README.md) gives a complete first run; this guide describes the data and the two mutation paths.
 
 ## Corpus and acquisition
 
@@ -8,8 +8,8 @@ The unpacked [corpus](corpus/) is already available: `inputs/` contains 242 exac
 
 ```sh
 mkdir -p runs
-cargo run --locked -- arena verify --input-dir experiments/arena/corpus
-cargo run --locked -- arena seeds --input-dir experiments/arena/corpus \
+cargo run --locked -- arena verify --input-dir arena/corpus
+cargo run --locked -- arena seeds --input-dir arena/corpus \
   --group tutorial --output runs/tutorial-seeds.json
 ```
 
@@ -18,7 +18,7 @@ Verification compares the unpacked source and input inventories with the saved m
 To obtain a new copy, use the [uv](https://docs.astral.sh/uv/) project. The downloader itself uses only the Python standard library:
 
 ```sh
-uv run --locked --project experiments/arena python experiments/arena/download.py \
+uv run --locked --project arena python arena/download.py \
   --output runs/arena-refresh
 ```
 
@@ -27,7 +27,7 @@ It downloads the current Arena results, export bundle and matching source into m
 For Python development, run the locked Ruff and ty tools from this directory:
 
 ```sh
-cd experiments/arena
+cd arena
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
@@ -42,7 +42,7 @@ The corpus accounts for 278 catalog rows, including 36 unavailable exports. Its 
 
 Calibrate the chosen inputs using the command in the main README. The tutorial selection adds six axiom-free original negatives and a malformed-body control. With 90 seeds, three checkers and two repeats it runs 582 checker processes. It stores inputs, options, binary hashes and observations. Parents qualify for mutation only when accepted by all three checkers in every repeat and the calibration passes.
 
-Use Lean **4.36.0** revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Nanoda `7aa17cf6d5aca6a298db935f5a317076db2d1e25`, and con-leche from that Lean distribution. Nanoda uses one thread, a 32 MiB worker stack, natural/string extensions and no permitted axioms; con-leche uses `--verified --jobs=1`. Two repeats and a 10-second direct-child deadline are the defaults. `--profiles false` supports an ordinary adapter; profiled studies require the [instrumented build](../nanoda-adapter/README.md#toolchain). Output size and descendant lifetimes are not bounded.
+Use Lean **4.36.0** revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Nanoda `7aa17cf6d5aca6a298db935f5a317076db2d1e25`, and con-leche from that Lean distribution. Nanoda uses one thread, a 32 MiB worker stack, natural/string extensions and no permitted axioms; con-leche uses `--verified --jobs=1`. Two repeats and a 10-second direct-child deadline are the defaults. `--profiles false` supports an ordinary adapter; profiled studies require the [instrumented build](../nanoda/README.md#toolchain). Output size and descendant lifetimes are not bounded.
 
 ## Structured baseline
 
@@ -52,7 +52,7 @@ cargo run --locked -- arena mutation-plan --baseline runs/calibration \
 cargo run --locked -- arena mutate --baseline runs/calibration \
   --plan runs/structured-plan.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target/release/nanoda-probe \
+  --nanoda nanoda/target/release/nanoda-probe \
   --output-dir runs/structured --profiles false
 ```
 
@@ -70,7 +70,7 @@ The checker study embeds the request and disposition ledger and verifies each mo
 
 ## Coverage and outcome interpretation
 
-Use at least two profiled repeats and follow the [coverage guide](../nanoda-adapter/README.md#selected-implementation-coverage):
+Use at least two profiled repeats and follow the [coverage guide](../nanoda/README.md#selected-implementation-coverage):
 
 ```sh
 cargo run --locked -- kernel-coverage --input-dir runs/model-checked \
