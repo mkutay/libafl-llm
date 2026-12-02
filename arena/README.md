@@ -4,9 +4,8 @@
 
 - `inputs/`: the 242 exported tests that Arena distributes, as Lean export format 3.1.0. Ten large tests and 26 undistributed ones of the 278 in the catalog are missing.
 - `source/`: the Arena source at that revision (Apache-2.0; see `source/LICENSE`).
-- `results.json`: Arena's metadata, with each test's expected outcome (`accept`, `reject` or `either`), size and SHA-256.
-- `corpus.json`: the catalog built from it, with each test's availability, export metadata, axioms and whether it is a seed candidate.
-- `seeds.json` and `provenance.json`: the seed policy and the download receipts.
+- `corpus.json`: the catalog built from Arena's results metadata. For each test it records the expected outcome (`accept`, `reject` or `either`), size and SHA-256, whether the export is available, its format and axioms, and whether it is a seed candidate.
+- `provenance.json`: the download receipts.
 
 A *seed candidate* is a test that Arena expects to be accepted and whose export has format 3.1.0 and no axioms. That gives 122 candidates, 90 of them tutorials. This syntactic selection is not a full analysis of assumptions. An Arena label applies only to the original export.
 
@@ -20,7 +19,7 @@ A *seed candidate* is a test that Arena expects to be accepted and whose export 
 uv run --locked --project arena python arena/download.py --output runs/arena-refresh
 ```
 
-Pass `--revision FULL_GIT_SHA` to require a revision and `--base-url HTTPS_DIRECTORY` for a compatible mirror. The live site may no longer serve an older snapshot.
+Pass `--revision FULL_GIT_SHA` to require a revision and `--base-url HTTPS_DIRECTORY` for a compatible mirror. The live site serves its latest snapshot, which may be newer than the vendored revision.
 
 To develop the downloader, run these in `arena/`:
 

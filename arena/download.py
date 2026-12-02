@@ -21,13 +21,6 @@ LIMIT = 64 * 1024 * 1024
 EXPANDED_LIMIT = 256 * 1024 * 1024
 FILE_LIMIT = 16 * 1024 * 1024
 BUNDLE_TEST_LIMIT = 10 * 1024 * 1024
-POLICY = {
-    "upstream_outcome": "accept",
-    "export_format": "3.1.0",
-    "exported_axioms": "none",
-    "local_calibration": "required",
-    "mutant_expected": "unknown",
-}
 ROLES = {"accept": "seed", "reject": "negative_control", "either": "exploratory"}
 BUCKETS = {"accept": "good", "reject": "bad", "either": "neither"}
 
@@ -228,7 +221,7 @@ def create_corpus(
     for path, data in sorted(source.items()):
         if path.endswith(".ndjson"):
             source_exports.setdefault(info(data)["sha256"], (path, data))
-    cases, seeds, inputs = [], [], {}
+    cases, inputs = [], {}
     for name, case in sorted(by_name.items()):
         availability, source_path, data = "not_distributed", None, None
         if name in available:
@@ -253,17 +246,6 @@ def create_corpus(
         )
         if data is not None:
             inputs[f"{name}.ndjson"] = data
-        if eligible and details is not None:
-            seeds.append(
-                {
-                    "name": name,
-                    "input": input_path,
-                    "sha256": case["sha256"],
-                    "export_metadata": details["metadata"],
-                    "local_calibration": "pending",
-                    "mutant_expected": None,
-                }
-            )
         cases.append(
             {
                 "name": name,
@@ -293,12 +275,6 @@ def create_corpus(
         "source_files": {path: info(data) for path, data in sorted(source.items())},
         "tests": cases,
     }
-    seed_manifest = {
-        "schema": "arena-seeds-v1",
-        "arena_revision": actual_revision,
-        "policy": POLICY,
-        "seeds": seeds,
-    }
     provenance = {
         "schema": "arena-acquisition-v2",
         "materialized_unix_ms": int(time.time() * 1000),
@@ -315,10 +291,8 @@ def create_corpus(
                 path = output / tree / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
-        (output / "results.json").write_bytes(results)
         for name, value in (
             ("corpus.json", corpus),
-            ("seeds.json", seed_manifest),
             ("provenance.json", provenance),
         ):
             (output / name).write_text(
@@ -331,7 +305,7 @@ def create_corpus(
     return {
         "catalog_tests": len(cases),
         "available_tests": len(inputs),
-        "seed_candidates": len(seeds),
+        "seed_candidates": sum(case["seed_candidate"] for case in cases),
     }
 
 
