@@ -1,0 +1,172 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/leanprover/lean-kernel-arena/schemas/test.json",
+  "title": "Lean Kernel Arena Test Configuration",
+  "description": "Schema for test YAML configuration files",
+  "type": "object",
+  "properties": {
+    "description": {
+      "type": "string",
+      "description": "Multi-line description of the test (supports Pandoc Markdown)"
+    },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "description": "Git repository URL to clone"
+    },
+    "ref": {
+      "type": "string",
+      "description": "Git branch or tag to checkout"
+    },
+    "rev": {
+      "type": "string", 
+      "pattern": "^[a-fA-F0-9]{7,40}$",
+      "description": "Git commit hash to checkout"
+    },
+    "dir": {
+      "type": "string",
+      "description": "Local directory path relative to project root"
+    },
+    "file": {
+      "type": "string",
+      "description": "Static file path relative to project root"
+    },
+    "leanfile": {
+      "type": "string",
+      "description": "Lean source file path relative to project root (compiles with lean4export toolchain)"
+    },
+    "module": {
+      "type": "string",
+      "description": "Lean module name to export (requires lean4export)"
+    },
+    "run": {
+      "type": "string",
+      "description": "Shell command to generate test data. $OUT variable points to output file"
+    },
+    "pre-build": {
+      "type": "string", 
+      "description": "Command to run before building (e.g., cache setup)"
+    },
+    "export-decls": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "List of declaration names passed to lean4export after '--' (only valid with module or leanfile)"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["accept", "reject", "either"],
+      "description": "Expected test outcome for correctness checking. Use 'either' for tests where it is not (yet) settled whether a checker should accept or reject: both behaviours are treated as acceptable, and the test is excluded from the completeness and soundness columns."
+    },
+    "compare-perf": {
+      "type": "boolean",
+      "description": "Show performance comparison against official checker on index page"
+    },
+    "skip-on-ci": {
+      "type": "boolean",
+      "description": "Skip this test on CI runs (used with --skip-ci flag)"
+    },
+    "timeout": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Time limit in seconds for running a checker on this test. A checker exceeding it is killed and the result is recorded with status 'timeout' (treated like an error, i.e. as declined). Use set-timeouts.py to derive these from the official checker's wall times."
+    },
+    "multiple": {
+      "type": "boolean", 
+      "description": "Generate multiple tests from single test description. Only valid with 'run' field. Output directory contains good/ and bad/ subdirectories with .ndjson files"
+    }
+  },
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "title": "Git repository with run command",
+      "required": ["url", "run"],
+      "not": { 
+        "anyOf": [
+          { "required": ["module"] },
+          { "required": ["file"] },
+          { "required": ["leanfile"] },
+          { "required": ["dir"] },
+          { "required": ["export-decls"] }
+        ]
+      }
+    },
+    {
+      "title": "Git repository with module export", 
+      "required": ["url", "module"],
+      "not": {
+        "anyOf": [
+          { "required": ["run"] },
+          { "required": ["file"] },
+          { "required": ["leanfile"] },
+          { "required": ["dir"] },
+          { "required": ["multiple"] }
+        ]
+      }
+    },
+    {
+      "title": "Static file",
+      "required": ["file"],
+      "not": {
+        "anyOf": [
+          { "required": ["url"] },
+          { "required": ["dir"] },
+          { "required": ["module"] },
+          { "required": ["run"] },
+          { "required": ["leanfile"] },
+          { "required": ["ref"] },
+          { "required": ["rev"] },
+          { "required": ["pre-build"] },
+          { "required": ["export-decls"] },
+          { "required": ["multiple"] }
+        ]
+      }
+    },
+    {
+      "title": "Lean source file",
+      "required": ["leanfile"],
+      "not": {
+        "anyOf": [
+          { "required": ["url"] },
+          { "required": ["dir"] },
+          { "required": ["module"] },
+          { "required": ["run"] },
+          { "required": ["file"] },
+          { "required": ["ref"] },
+          { "required": ["rev"] },
+          { "required": ["pre-build"] },
+          { "required": ["multiple"] }
+        ]
+      }
+    },
+    {
+      "title": "Local directory with run command",
+      "required": ["dir", "run"],
+      "not": {
+        "anyOf": [
+          { "required": ["url"] },
+          { "required": ["file"] },
+          { "required": ["leanfile"] },
+          { "required": ["module"] },
+          { "required": ["ref"] },
+          { "required": ["rev"] },
+          { "required": ["export-decls"] }
+        ]
+      }
+    },
+    {
+      "title": "Local directory with module export",
+      "required": ["dir", "module"],
+      "not": {
+        "anyOf": [
+          { "required": ["url"] },
+          { "required": ["file"] },
+          { "required": ["leanfile"] },
+          { "required": ["run"] },
+          { "required": ["ref"] },
+          { "required": ["rev"] },
+          { "required": ["multiple"] }
+        ]
+      }
+    }
+  ]
+}

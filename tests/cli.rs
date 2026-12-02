@@ -9,6 +9,7 @@ fn help_describes_the_kernel_workflows() {
     let help = String::from_utf8(output.stdout).unwrap();
     for command in [
         "arena check",
+        "arena verify",
         "arena mutate",
         "arena analyze",
         "arena mutation-plan",
@@ -59,7 +60,14 @@ fn removed_and_unknown_commands_cannot_fall_back_to_source_execution() {
 #[test]
 fn archived_calibration_commands_are_not_live_workflows() {
     let directory = tempfile::tempdir().unwrap();
-    for action in ["witness-plan", "witness-check", "witness-combine"] {
+    for action in [
+        "witness-plan",
+        "witness-check",
+        "witness-combine",
+        "fetch",
+        "import",
+        "bundled",
+    ] {
         let output = Command::new(BINARY)
             .args(["arena", action])
             .current_dir(directory.path())

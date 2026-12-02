@@ -1,0 +1,22 @@
+# Nix
+result
+.direnv
+
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Output directories
+_out/
+_build/
+_results/
+
+# Editor
+.vscode/
+*.swp
+*.swo
+*~

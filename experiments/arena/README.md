@@ -1,145 +1,69 @@
-# Kernel Arena corpus and local mutations
+# Arena corpus and kernel mutations
 
-[Lean Kernel Arena](https://arena.lean-lang.org/) supplies the initial exported environments. Acquisition preserves their provenance without rebuilding upstream proofs or executing downloaded scripts. The calibration and structured mutation commands below run local checkers; see the [main README](../../README.md) for the local Gemma mutation workflow.
+Run commands from the repository root. The [main README](../../README.md) gives a complete first run; this guide describes the data and the two mutation paths.
 
-## Fetch and select
+## Corpus and acquisition
 
-From the crate root:
+The unpacked [corpus](corpus/) is already available: `inputs/` contains 242 exact exports and `source/` contains the Arena source at revision `e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b`. `results.json`, `corpus.json` and `seeds.json` preserve the original labels, metadata, hashes, source inventory and seed policy. Arena's Apache 2.0 license is in `corpus/source/LICENSE`. No archives are needed to use these files.
 
 ```sh
-cargo run --locked -- arena fetch --output-dir runs/arena
-cargo run --locked -- arena seeds \
-  --input-dir runs/arena --group tutorial --output runs/arena/tutorial-seeds.json
+mkdir -p runs
+cargo run --locked -- arena verify --input-dir experiments/arena/corpus
+cargo run --locked -- arena seeds --input-dir experiments/arena/corpus \
+  --group tutorial --output runs/tutorial-seeds.json
 ```
 
-The fetch directory must be new; seed-selection output must be a new file with an existing parent directory. Fetch needs `curl` on `PATH` with HTTPS support. Import, verification and selection need no network, Python, Git, Lean, LLVM or model installation. First Cargo builds need dependency access unless cached.
+Verification compares the unpacked source and input inventories with the saved manifest, rechecks export hashes and sizes against the original metadata, and regenerates the conservative seed policy. The original metadata is hash-bound by the manifest; the discarded download archives cannot be independently rechecked. The inventory and metadata are not an external signature.
 
-`fetch` reads `<base-url>/results.json`, obtains its full Arena Git revision, then downloads the published `lean-arena-tests.tar.gz` and the source archive at that exact revision from GitHub. `--base-url HTTPS_DIRECTORY` selects another compatible distribution (default `https://arena.lean-lang.org/`). The importer requires the current metadata fields, including per-test byte size and SHA-256; distributions without them fail clearly. To reject an unexpected update of the live site:
+To obtain a new copy, use the standard-library Python downloader:
 
 ```sh
-cargo run --locked -- arena fetch \
-  --revision e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b \
-  --output-dir runs/arena-pinned
+python3 experiments/arena/download.py --output runs/arena-refresh
 ```
 
-The live site changes. For exact offline reproduction, retain the downloaded artifacts and use `arena import`, rather than assuming a live URL will always serve an earlier snapshot.
+It downloads the current Arena results, export bundle and matching source into memory, validates archive paths, export hashes and labels, then writes unpacked files and provenance. It never runs upstream scripts or saves the downloaded archives. The output directory must be new. Pass `--revision FULL_GIT_SHA` to reject an unexpected revision, and optionally `--base-url HTTPS_DIRECTORY` for a compatible distribution. A live site may no longer provide an older snapshot.
 
-Each published export must match its metadata's SHA-256, size and `good/` or `bad/` outcome bucket. A wrong/mixed export fails the import. Exact static `.ndjson` copies in the pinned source can recover additional cases by SHA-256 and size, including some omitted `either` cases. Every metadata row remains in the manifest, even when no export is distributed. Files above Arena's 10 MiB bundle limit and other undistributed cases have separate availability states. Missing generated cases are not rebuilt silently.
+The corpus accounts for 278 catalog rows, including 36 unavailable exports. Its format-3.1.0, axiom-free pool has 122 candidate parents, including 90 tutorials. This syntactic selection is not a complete assumption analysis; original labels apply only to original bytes.
 
-## Output
+Calibrate the chosen inputs using the command in the main README. The tutorial selection adds six axiom-free original negatives and a malformed-body control. With 90 seeds, three checkers and two repeats it runs 582 checker processes. It stores inputs, options, binary hashes and observations. Parents qualify for mutation only when accepted by all three checkers in every repeat and the calibration passes.
 
-| Path | Contents |
-| --- | --- |
-| `downloads/results.json` | Full unmodified upstream metadata/results |
-| `downloads/tests.tar.gz`, `downloads/source.tar.gz` | Original published test archive and pinned repository archive |
-| `downloads/*.download.json` | Transport receipts for network acquisition; retained on a download failure |
-| `source/` | Arena source snapshot, including its test definitions, tutorial generator and license |
-| `inputs/<upstream-name>.ndjson` | Exact verified exported inputs, kept in one tree with original names |
-| `corpus.json` | All test metadata, expectations, roles, availability, source links, artifact hashes and source-file inventory |
-| `seeds.json` | Conservative candidates for local calibration and subsequent mutation |
-| `provenance.json` | Importer/lockfile hashes and creation time |
-| `report.json` | Verified counts and explicit statement that local checking has not run |
-| `tutorial-seeds.json` | Optional frozen group selection bound to corpus/seed-manifest hashes |
+Use Lean **4.36.0** revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Nanoda `7aa17cf6d5aca6a298db935f5a317076db2d1e25`, and con-leche from that Lean distribution. Nanoda uses one thread, a 32 MiB worker stack, natural/string extensions and no permitted axioms; con-leche uses `--verified --jobs=1`. Two repeats and a 10-second direct-child deadline are the defaults. `--profiles false` supports an ordinary adapter; profiled studies require the [instrumented build](../nanoda-adapter/README.md#toolchain). Output size and descendant lifetimes are not bounded.
 
-The pinned source is an unpacked source snapshot with regular files, not a Git history or an installed Arena environment. File contents are preserved; executable permissions and upstream dependencies are not installed. It can be inspected or used as source for a separately configured upstream build.
-
-Current acquisition limits are 64 MiB per compressed/downloaded artifact, 16 MiB per regular file, 256 MiB expanded per archive and 50,000 archive entries. Archives with traversal, duplicate paths, links, special files or corrupt compression fail. The importer consumes the gzip trailer, too. HTTPS requests allow 10 seconds to connect and 60 seconds per download. Partial outputs remain for diagnosis; an incomplete import has no valid completed manifests and requires a fresh output directory for another attempt.
-
-## Labels, assumptions and mutation
-
-`corpus.json` keeps three separate original roles:
-
-- `seed`: upstream expected acceptance.
-- `negative_control`: upstream expected rejection.
-- `exploratory`: upstream outcome `either`, with no definite acceptance oracle.
-
-The default `seeds.json` policy additionally requires readable export metadata with format 3.1.0 and zero exported axiom declarations. Other accepted exports remain available in the corpus. This is a conservative syntactic selection for the current pilot, not a proof of validity, implementation compatibility, complete axiom analysis or coverage of all assumptions in Lean's theory.
-
-Each selected seed has `local_calibration: pending` and `mutant_expected: null`. Export metadata preserves the original Lean revision/version rather than rewriting it to the local installation. Recheck originals with the intended checker revisions, axiom policy and resource limits before mutation. Keep unsupported inputs, parser failures, checking panics and timeouts separate from semantic rejection. Existing Arena checker results are contextual evidence and do not replace that local calibration.
-
-`arena seeds --group PREFIX` selects a name prefix such as `tutorial` or `bugs`; omitting `--group` selects the full conservative pool. A selection is immutable by this command and records the parent corpus and seed-manifest hashes. It cannot be written inside the managed `inputs/`, `source/` or `downloads/` trees. Empty selections fail.
-
-Mutation records identify the Arena revision, parent test/input hash, edit site, replacement and actual checker outcomes in a separate run. A mutated positive seed can become invalid; a mutated negative control can become valid. The upstream label applies only to the original bytes. Preserve the downloaded inputs and their labels throughout mutation. `arena check` and `arena mutate` consume the verified corpus through the shared checker-study runner in [`src/arena/study.rs`](../../src/arena/study.rs). The former fixed `kernel-pilot` catalog was removed; commit `da3a3d1` contains it.
-
-## Calibrate the selected parents
-
-Install Lean **4.36.0** at revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9` and build the pinned [Nanoda adapter](../nanoda-adapter/README.md). `leanchecker` and `con-leche` must be beside the supplied `lean` executable. For measured coverage, use the guide's instrumented Nanoda build and matching LLVM tools.
+## Structured baseline
 
 ```sh
-cargo run --locked -- arena check \
-  --input-dir runs/arena --selection runs/arena/tutorial-seeds.json \
+cargo run --locked -- arena mutation-plan --baseline runs/calibration \
+  --max-sites 12 --output runs/structured-plan.json
+cargo run --locked -- arena mutate --baseline runs/calibration \
+  --plan runs/structured-plan.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
-  --output-dir runs/arena-calibration --repeats 2 --timeout-ms 10000 --profiles true
+  --nanoda experiments/nanoda-adapter/target/release/nanoda-probe \
+  --output-dir runs/structured --profiles false
 ```
 
-The selection is regenerated from its corpus and conservative policy before use. Edited selections, input hashes, revisions or policies fail verification. The current calibration adds six axiom-free tutorial negatives (`002_badDef`, `009_forallSortBad`, `010_nonTypeType`, `012_nonPropThm`, `014_selfProof`, `019_tut06_bad01`) and a valid-header/malformed-body control. A distribution missing these controls fails clearly. The frozen 90-tutorial selection therefore requires 97 × 3 × 2 = 582 checker processes, plus two version queries.
+Planning freezes one supported site per selected accepted parent. It prefers explicit let values, then deeper leading lambda bodies paired with the declaration's forall type. It does not infer arbitrary internal application, motive or branch types. It proposes beta and let identity wrappers and up to two in-scope variable replacements. Wrapper acceptance is predicted; variable outcomes are unknown. Replaying regenerates every edit from its parent. Parents and controls are rechecked alongside mutants.
 
-Each checker receives identical export bytes in a fresh process. Nanoda has an empty permitted-axiom list, hard errors for other axioms, natural/string extensions, one thread and a 32 MiB thread stack. Con-leche uses `--verified --jobs=1`. Defaults are two repeats, a 10-second direct-child deadline and Nanoda profiles; repeats must be 1–8. Use `--profiles false` for verdict-only collection. This inherits the executor's limits: output size and descendant lifetimes are unbounded; the stack setting is not a total-memory cap.
+## LLM mutations
 
-`plan.json` freezes cases, original provenance, binary hashes, expectations and limits. Each case has its own `cases/ID/input.ndjson`, Nanoda config and optional profiles. `observations/` contains every process outcome, bound by `index.json`; the index is updated after each process. `report.json` lists operational outcomes, repeated verdicts, disagreements and parents accepted everywhere. It does not rewrite the import's `local_calibration: pending`; readiness belongs to this particular study configuration.
+The main README shows `arena model-plan`, `model-sample` and `model-check`. Defaults are Gemma `gemma4:12b-it-q4_K_M`, three sites and one paired seed per site; `--max-sites`, `--seeds`, `--model` and `--request-timeout-seconds` are fixed in the plan. Odd/even seed ordering alternates which of the two context conditions is sent first. Both arms have the same site and response grammar. The typed arm adds the expected type, binder types and available dependency types as bounded Lean export tables; explicit `truncated` flags indicate omitted rows. Binder types are expressed at their introduction, before the binder itself enters scope.
 
-## Freeze and run structured local edits
+The response schema allows `{"original":true}`, `{"bvar":0}`, `{"app":[EXPR,EXPR]}`, `{"beta":EXPR}` and `{"let":EXPR}`, with at most two operators around leaves. Variables must be in scope. Beta and let wrap an expression using the site's expected type; the kernel still decides whether a candidate type-checks. The schema and prompt are frozen per request and validation is repeated locally. No arbitrary new constants or binders are admitted. Dependency context contains at most 12 referenced declarations' types, not their full definitions. Inspect saved prompt sizes and Ollama token counts for possible context-window truncation before interpreting a study.
 
-```sh
-cargo run --locked -- arena mutation-plan \
-  --baseline runs/arena-calibration --max-sites 12 --output runs/arena-local-plan.json
-cargo run --locked -- arena mutate \
-  --baseline runs/arena-calibration --plan runs/arena-local-plan.json \
-  --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
-  --output-dir runs/arena-mutated --repeats 2 --timeout-ms 10000 --profiles true
-```
+Sampling contacts only the local Ollama API. It records the exact request, model digest and version, raw response, timings and transport errors. The journal is updated before and after each request; an interrupted or changed archive is refused by checking. A failed, truncated, malformed, out-of-scope, unchanged or duplicate reply stays in the attempt ledger. Duplicates point to the first corresponding case. Each candidate starts from the original parent; only the final declaration value changes, with new nodes appended and ancestors reconstructed without changing existing nodes. Model mutants have null expected outcomes.
 
-The baseline must pass its calibration checks. Planning runs no checkers, accepts only parents calibrated in that archive, and requires a new output file. It selects at most one site per parent: prefer an explicit let value, otherwise choose a deep lambda body paired with the declaration's forall type. Parents are ordered by let preference, decreasing binder depth and case ID; `--max-sites` defaults to 12 and permits 1–128. Unsupported parents and the total eligible-parent count are recorded. This traverses leading lambdas and let values; it does not infer arbitrary internal types or reach every recursor motive/branch.
+The checker study embeds the request and disposition ledger and verifies each model edit against its parent and raw reply during offline `arena analyze`. A run with no usable mutations still records every request and checks its parents and controls. This is a bounded development workflow, not an adaptive LibAFL campaign or evidence that one prompt is superior.
 
-Each site tries `(fun x : A => x) t` and `let x : A := t; x`, predicted to preserve acceptance, and up to two replacements by existing in-scope bound variables. Variable replacements have **no predicted verdict**. All proposed opportunities, including unchanged and duplicate results, are recorded. The depth-zero let site has no variable opportunities. The saved proposal binds baseline plan/index hashes, selected paths, expected type IDs, scope depths, parent hashes, operators and resulting input hashes. Mutation regenerates the exact proposal before running any checker.
+## Coverage and outcome interpretation
 
-Only the final ordinary declaration's value can change. Earlier export bytes, declaration type, dependencies, axioms and original expression indices stay fixed. The mutator appends interned expression nodes and reconstructs ancestors by copy-on-write; it never edits a shared original node in place. The beta argument and let value retain their original scope. Selected originals and the same seven controls are rechecked alongside the mutants. This is a finite deterministic baseline, not an adaptive LibAFL campaign or corpus-admission policy.
-
-All checker outcomes remain separate. A null expectation stays null after checking; refusal does not become a successful prediction after the fact. `checks_passed` covers calibration predictions, operational failures, profile completeness and verdict repeatability. Read `accept_refuse_disagreements` and per-row `triage_required` separately: agreement is not a soundness proof and disagreement needs attribution. Nanoda checking-stage panics remain distinct from explicit rejection; invalid typing can trigger assertions.
-
-<a id="calibrate-internal-reflexivity-witnesses"></a>
-
-## Completed fixed-site studies
-
-The saved Boolean/list and product/number calibrations and bounded combination batch contain their original inputs, recipes, observations and coverage reports. The general offline analyzers still verify their saved inputs and observations, but no longer regenerate their fixed-site edits or the pair-comparison section of the original coverage reports. Analyze copies to preserve those reports. The retired replay implementation and fixtures are preserved in commit `fc00866`.
-
-## Measure and replay
+Use at least two profiled repeats and follow the [coverage guide](../nanoda-adapter/README.md#selected-implementation-coverage):
 
 ```sh
-cargo run --locked -- kernel-coverage \
-  --input-dir runs/arena-mutated \
-  --llvm-bin /absolute/path/to/matching/rust/llvm-tools/bin \
-  --output-dir runs/arena-mutated-coverage
-cargo run --locked -- arena analyze --input-dir runs/arena-calibration
-cargo run --locked -- arena analyze --input-dir runs/arena-mutated
+cargo run --locked -- kernel-coverage --input-dir runs/model-checked \
+  --llvm-bin /absolute/path/to/rust/llvm-tools/bin --output-dir runs/model-coverage
 cargo run --locked -- kernel-coverage-analyze \
-  --input-dir runs/arena-mutated --coverage-dir runs/arena-mutated-coverage
+  --input-dir runs/model-checked --coverage-dir runs/model-coverage
 ```
 
-Coverage conversion runs LLVM tools on saved, hash-bound profiles, with no new checker processes. It requires at least two profiled repeats and the original instrumented Nanoda binary. It measures kind-0 code regions in `tc.rs`, `inductive.rs` and `quot.rs`, excluding parsing, adapter and other helper code. The study report uses the union of all selected original parents and common controls as `baseline_regions`; accepted/refused unions use actual Nanoda outcomes, including unknown-mutant refusals. A checking panic is not thereby classified as a semantic defect. Repeatability requires both identical reached sets and identical counter maps. Mapping warnings must be attributable to excluded dependencies.
+This measures selected LLVM kind-0 regions in Nanoda's `tc.rs`, `inductive.rs` and `quot.rs`, not branch or official-kernel coverage. Compare accepted and refused unions separately against the same original-parent/control baseline. Coverage analyzes full environments, so it is not exclusively attributable to the edited declaration.
 
-Both analysis commands run offline without checker binaries or LLVM tools. They validate bound records, inputs, configs and profiles; scoped-mutation replay also regenerates each local transformation from its saved parent. Missing/tampered evidence fails verification. Run output directories must be new; a partial checker run remains diagnostic evidence and is not silently resumed. Coverage conversion alone can resume a compatible partial archive. The separate coverage report is required for a coverage claim; the verdict report always has `native_coverage_measured: false`.
-
-## Offline import and verification
-
-Import previously acquired files without network access:
-
-```sh
-cargo run --locked -- arena import \
-  --results /path/to/results.json \
-  --tests-archive /path/to/lean-arena-tests.tar.gz \
-  --source-archive /path/to/pinned-arena-source.tar.gz \
-  --output-dir runs/arena-offline
-```
-
-Verify a saved corpus:
-
-```sh
-cargo run --locked -- arena verify --input-dir runs/arena
-```
-
-Verification reconstructs the manifests from all three raw artifacts, rechecks the published input hashes, compares manifests, and verifies the exact source/input file inventories, including changed or extra files and symlinks. It regenerates only the derived `report.json`, with deterministic output. Acquisition receipts and creation-time provenance are informational; verification binds corpus contents to the saved raw artifacts, not to an external signature. CLI exit status 2 indicates failed downloads, integrity checks or invalid configuration.
-
-The integration tests construct small synthetic archives locally. They cover source recovery, conservative selection, unknown mutant expectations, mixed snapshots, label mismatch, corrupt compression, path/link rejection, modified/extra files, offline CLI use and non-overwriting group selection. No Lean semantics are asserted by those transport fixtures.
+The verdict report separates acceptance, explicit rejection, parsing/setup failure, unsupported input, Nanoda checking panic, signal, timeout and runner error. `checks_passed` covers integrity, calibration, repeatability and operational completeness; inspect disagreement and triage fields separately. Invalid judgments can trigger Nanoda assertions. Agreement is not proof of soundness, and a panic or disagreement requires replay and attribution before any defect claim.

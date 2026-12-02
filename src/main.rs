@@ -6,8 +6,6 @@ use libafl_llm::{
 };
 
 const USAGE: &str = "Usage:
-  libafl-llm arena fetch --output-dir NEW_DIR [--base-url HTTPS_URL] [--revision GIT_SHA]
-  libafl-llm arena import --results JSON --tests-archive TAR_GZ --source-archive TAR_GZ --output-dir NEW_DIR
   libafl-llm arena verify --input-dir DIR
   libafl-llm arena seeds --input-dir DIR --output NEW_JSON [--group PREFIX]
   libafl-llm arena check --input-dir DIR --selection JSON --lean PATH --nanoda PATH --output-dir NEW_DIR [--repeats N] [--timeout-ms N] [--profiles true|false]
@@ -20,7 +18,7 @@ const USAGE: &str = "Usage:
   libafl-llm kernel-coverage --input-dir DIR --llvm-bin DIR --output-dir NEW_OR_PARTIAL_DIR
   libafl-llm kernel-coverage-analyze --input-dir DIR --coverage-dir DIR
 
-arena: Acquire Arena seeds, calibrate checkers, freeze scoped mutation plans and verify saved studies offline.
+arena: Verify and select Arena seeds, calibrate checkers, freeze scoped mutation plans and verify studies.
 kernel-coverage: Convert bound Nanoda profiles with matching LLVM tools; resume compatible partial output.
 kernel-coverage-analyze: Verify saved region measurements without LLVM tools or checker binaries.
 
@@ -94,13 +92,6 @@ fn run() -> Result<()> {
                 .ok_or("expected an Arena command (see --help)")?
                 .to_owned();
             let allowed: &[&str] = match action.as_str() {
-                "fetch" => &["--output-dir", "--base-url", "--revision"],
-                "import" => &[
-                    "--output-dir",
-                    "--results",
-                    "--tests-archive",
-                    "--source-archive",
-                ],
                 "verify" => &["--input-dir"],
                 "seeds" => &["--input-dir", "--output", "--group"],
                 "check" => &[
@@ -257,22 +248,7 @@ fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let report = match action.as_str() {
-                "fetch" => corpus::fetch(
-                    option(&args, "--base-url", corpus::DEFAULT_BASE)?,
-                    args.get("--revision")
-                        .map(|v| v.to_str().ok_or("invalid Arena revision"))
-                        .transpose()?,
-                    &path(&args, "--output-dir")?,
-                )?,
-                "import" => corpus::import(
-                    &path(&args, "--results")?,
-                    &path(&args, "--tests-archive")?,
-                    &path(&args, "--source-archive")?,
-                    &path(&args, "--output-dir")?,
-                )?,
-                _ => corpus::verify(&path(&args, "--input-dir")?)?,
-            };
+            let report = corpus::verify(&path(&args, "--input-dir")?)?;
             println!(
                 "{} of {} Arena tests available; {} axiom-free seed candidates; local calibration: {}",
                 report["available_tests"],

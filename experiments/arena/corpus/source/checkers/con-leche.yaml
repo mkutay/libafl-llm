@@ -1,0 +1,20 @@
+description: |
+  [**con-leche**](https://github.com/leanprover/con-leche) is an external
+  Lean checker with a consistency proof: if it accepts a set of
+  declarations, then they have a model in set theory (ZFC with enough
+  inaccessibles) — one set per constant under which every constant is a
+  member of its type — and in particular no theorem of `False` is accepted.
+  The proof is done directly against a set-theoretic model, not against
+  an abstract typing relation.
+
+  Written in Lean, entirely by Claude under close human guidance. It
+  runs in verified mode here (the mode the theorem is about) with four
+  worker threads for the check phase. It accepts only the three standard
+  axioms and declines streams that use others.
+language: lean
+url: https://github.com/leanprover/con-leche
+ref: master
+rev: ac26ce1b1888592fb5677145bd033836deb19835
+build: lake build con-leche
+threads: 4
+run: .lake/build/bin/con-leche --verified --jobs=4 "$IN"

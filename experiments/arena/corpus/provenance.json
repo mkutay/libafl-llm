@@ -1,0 +1,42 @@
+{
+  "artifacts": {
+    "results.json": {
+      "bytes": 10130867,
+      "sha256": "a9b6a7ce9e30bb8a2099b4d6a11422056d6fd4ba3dd4a3f28b42507c035f64f2"
+    },
+    "source.tar.gz": {
+      "bytes": 2758830,
+      "sha256": "f0094664e961d6536a7f7622836552d3e82408b9de30f84303d1a29460a3843f"
+    },
+    "tests.tar.gz": {
+      "bytes": 8788623,
+      "sha256": "ec9c09b3042d40723b416b11414edb78e1a1813e71dd0b8920a867afe17d34b8"
+    }
+  },
+  "downloader_sha256": "18cf77207ca619ed1d66ce1a2dc813aeef193d422a767bc4f1cbcf5ea66fb7bf",
+  "downloads": {
+    "results": {
+      "exit_code": 0,
+      "request_url": "https://arena.lean-lang.org/results.json",
+      "started_unix_ms": 1796135718663,
+      "stderr": "",
+      "stdout": "200\n10130867\nhttps://arena.lean-lang.org/results.json\n"
+    },
+    "source": {
+      "exit_code": 0,
+      "request_url": "https://codeload.github.com/leanprover/lean-kernel-arena/tar.gz/e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b",
+      "started_unix_ms": 1796135722692,
+      "stderr": "",
+      "stdout": "200\n2758830\nhttps://codeload.github.com/leanprover/lean-kernel-arena/tar.gz/e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b\n"
+    },
+    "tests": {
+      "exit_code": 0,
+      "request_url": "https://arena.lean-lang.org/lean-arena-tests.tar.gz",
+      "started_unix_ms": 1796135722266,
+      "stderr": "",
+      "stdout": "200\n8788623\nhttps://arena.lean-lang.org/lean-arena-tests.tar.gz\n"
+    }
+  },
+  "materialized_unix_ms": 1796223671167,
+  "schema": "arena-acquisition-v2"
+}
