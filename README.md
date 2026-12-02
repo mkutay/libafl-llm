@@ -1,12 +1,12 @@
-# Local mutation for differential Lean kernel testing
+# Local and context-aware LLM fuzzing of the Lean kernel
 
-This Rust project tests Lean kernel implementations using local mutations of exported core terms. Kernel Arena supplies the initial inputs. Each candidate is checked as identical bytes by official Lean, pinned Nanoda and con-leche through LibAFL's command executor.
+This Rust/LibAFL project investigates whether local types, binder scopes and dependencies help an LLM mutate existing Lean core terms for kernel testing. [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena) supplies the initial exported environments. The actual Lean kernel (`leanchecker`), Nanoda and con-leche check identical bytes; Ollama serves Gemma 4 locally.
 
-The research question is whether local type and dependency context improves the effectiveness and cost of LLM mutation. The current implementation is a deterministic structured baseline: acquisition, calibration, scoped edits, checker evaluation and selected Nanoda coverage. Model mutation and adaptive coverage-guided corpus admission remain future work.
+The repository contains Arena acquisition, calibration, a structured mutation baseline, a bounded LLM mutation workflow and selected Nanoda coverage. It is self-contained and does not require any parent-directory files or sibling checkouts. This is a finite batch workflow; adaptive coverage-guided corpus admission is not implemented.
 
-## Build and test
+## Setup
 
-Requires Rust 1.93.1 or newer and Unix. Tested on macOS arm64 with Rust 1.98.1. LibAFL and LibAFL Bolts 0.16.1 are pinned directly to upstream revision `8cff4abf9e17ecde46365043b1c6ff2395771fbf`; sibling source checkouts and private research files are unnecessary.
+Install Rust 1.93.1 or newer on Unix. The first Rust build needs access to the pinned dependencies; use `--offline` after they are cached.
 
 ```sh
 cargo build --locked
@@ -15,80 +15,47 @@ cargo fmt --package libafl-llm -- --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The first build needs dependency access; add `--offline` when cached. Tests use local synthetic archives and process fixtures, without Lean, LLVM, Python or a model.
+Install Lean **4.36.0** revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, with `leanchecker` and `con-leche` beside `lean`. Build the [Nanoda adapter](experiments/nanoda-adapter/README.md#toolchain), pinned to `7aa17cf6d5aca6a298db935f5a317076db2d1e25`. For model mutation, install [Ollama](https://ollama.com/) and run:
 
-## Acquire Arena parents
+```sh
+ollama serve  # in another terminal, only if the service is not already running
+ollama pull gemma4:12b-it-q4_K_M
+```
 
-The [Arena guide](experiments/arena/README.md) documents provenance, conservative seed selection, controls and the complete calibration/mutation workflow.
+## Run a kernel study
+
+Run from this repository root. Fetch the Arena corpus once and reuse it. All output paths below must be new.
 
 ```sh
 cargo run --locked -- arena fetch --output-dir runs/arena
 cargo run --locked -- arena seeds \
-  --input-dir runs/arena --group tutorial --output runs/arena/tutorial-seeds.json
-cargo run --locked -- arena verify --input-dir runs/arena
-```
-
-`fetch` requires HTTPS-capable `curl` and downloads results metadata, the published export bundle and Arena source at the metadata's exact Git revision. Add `--revision FULL_GIT_SHA` to require a snapshot. Keep those original artifacts for offline `arena import`. Downloaded scripts are never executed.
-
-The 1 December 2026 snapshot at `e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b` provided 242 verified exports: 140 expected accepted, 98 expected rejected and four unspecified cases. All 278 catalog rows are accounted for; ten large and 26 undistributed inputs are unavailable. The conservative axiom-free, format-3.1.0 pool has 122 candidate parents, including 90 tutorial cases. Upstream expectations apply only to original bytes. Readiness requires local calibration under the selected checker settings.
-
-## Calibrate and mutate
-
-Install Lean **4.36.0**, revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, with `leanchecker` and `con-leche` in the same `bin/` directory. Build the [Nanoda adapter](experiments/nanoda-adapter/Cargo.toml), pinned to `7aa17cf6d5aca6a298db935f5a317076db2d1e25`, following the [toolchain guide](experiments/nanoda-adapter/README.md#toolchain). Use an instrumented adapter and matching Rust LLVM tools for coverage.
-
-```sh
+  --input-dir runs/arena --group tutorial --output runs/tutorial-seeds.json
 cargo run --locked -- arena check \
-  --input-dir runs/arena --selection runs/arena/tutorial-seeds.json \
+  --input-dir runs/arena --selection runs/tutorial-seeds.json \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
-  --output-dir runs/arena-calibrated --repeats 2 --timeout-ms 10000 --profiles true
+  --nanoda experiments/nanoda-adapter/target/release/nanoda-probe \
+  --output-dir runs/calibration --repeats 2 --timeout-ms 10000 --profiles false
 
-cargo run --locked -- arena mutation-plan \
-  --baseline runs/arena-calibrated --max-sites 12 --output runs/arena-local-plan.json
-
-cargo run --locked -- arena mutate \
-  --baseline runs/arena-calibrated --plan runs/arena-local-plan.json \
+cargo run --locked -- arena model-plan \
+  --baseline runs/calibration --max-sites 2 --seeds 1 --output runs/model-plan.json
+cargo run --locked -- arena model-sample \
+  --baseline runs/calibration --plan runs/model-plan.json --output-dir runs/model-samples
+cargo run --locked -- arena model-check \
+  --baseline runs/calibration --plan runs/model-plan.json --samples runs/model-samples \
   --lean /absolute/path/to/lean-4.36.0/bin/lean \
-  --nanoda experiments/nanoda-adapter/target-coverage/release/nanoda-probe \
-  --output-dir runs/arena-mutated --repeats 2 --timeout-ms 10000 --profiles true
+  --nanoda experiments/nanoda-adapter/target/release/nanoda-probe \
+  --output-dir runs/model-checked --repeats 2 --timeout-ms 10000 --profiles false
+cargo run --locked -- arena analyze --input-dir runs/model-checked
 ```
 
-Run directories and proposal files must be new. Calibration verifies the selection and adds six original negative controls plus a malformed-body control. Every checker runs in a fresh process. Unknown mutation verdicts remain unpredicted; a refused mutant is not retrospectively assigned a successful negative prediction.
+The example freezes four model requests: two sites, one seed, and minimal and typed context arms. It samples the local model only in `model-sample`. The plan stores exact prompts, site paths, sampling parameters and response schema; the sample archive records the model digest, all replies and failures. Checking replays valid scoped edits, records duplicates and other dispositions, rechecks the selected parents and controls, and runs all three checkers. Unknown mutant verdicts remain unknown until observed. No model is needed for offline analysis.
 
-The planner selects at most one typed path per accepted parent: explicit let values first, otherwise deep lambda bodies paired with the declaration's forall type. It tries beta/let wrappers and up to two in-scope variable replacements. The final declaration type, dependencies and existing expression indices remain fixed; new interned nodes and copied ancestors preserve the original prefix. Arbitrary internal application/motive types are not inferred. This is a finite batch, with no model requests or adaptive fuzzer loop.
+The [Arena guide](experiments/arena/README.md) explains corpus acquisition, the structured baseline and checker assumptions. The [Nanoda guide](experiments/nanoda-adapter/README.md) covers instrumented builds and coverage. Run `cargo run -- --help` for all commands.
 
-The completed tutorial calibration accepted all 90 parents across the three checkers and matched all controls in 582 processes. A twelve-parent follow-up tested 46 distinct mutants: all 24 wrappers were accepted, while all 22 variable substitutions were refused consistently. Including rechecked parents/controls, that phase used 390 processes. These calibration results establish this input domain and harness; they do not establish a superior mutation method or a discovered defect.
+## Interpreting results
 
-## Measure and replay
+An accepted edit is not automatically effective; rejected edits may exercise useful checking paths. The supported model grammar and site walker are deliberately narrow and do not infer arbitrary internal Lean types. Freeze a study design and common parent/control corpus before comparing context conditions or methods.
 
-```sh
-cargo run --locked -- kernel-coverage \
-  --input-dir runs/arena-mutated \
-  --llvm-bin /absolute/path/to/matching/rust/llvm-tools/bin \
-  --output-dir runs/arena-coverage
+Nanoda checking panics, semantic rejection, parser failures, unsupported inputs, signals and timeouts are separate observations. A panic or checker disagreement needs attribution; agreement does not prove soundness. The coverage workflow measures selected LLVM regions in three Nanoda checking files, not branch coverage or official Lean kernel coverage. Two repeats and a 10-second direct-child deadline are the defaults; output size and descendant lifetimes are not bounded.
 
-cargo run --locked -- arena analyze --input-dir runs/arena-calibrated
-cargo run --locked -- arena analyze --input-dir runs/arena-mutated
-cargo run --locked -- kernel-coverage-analyze \
-  --input-dir runs/arena-mutated --coverage-dir runs/arena-coverage
-```
-
-Coverage conversion uses saved, hash-bound Nanoda profiles and launches no checkers. It measures LLVM kind-0 code regions in `tc.rs`, `inductive.rs` and `quot.rs`, excluding parsing, adapter code and other helpers. The baseline is the common original-parent/control union. Accepted and refused unions use actual Nanoda outcomes. This is partial Nanoda implementation coverage; official-kernel and branch coverage are not measured.
-
-In the completed 130-profile follow-up, the common baseline reached 3,668 of 5,887 selected regions. Accepted wrappers added zero regions beyond it; refused substitutions added 88, bringing the union to 3,756. Reached sets and exact counts repeated, and the parser control reached zero. Per-parent gains can already occur elsewhere in the common corpus; acceptance does not guarantee preserved execution.
-
-Offline analysis needs neither checker binaries nor LLVM tools. It validates input, configuration, observation and profile hashes; mutation analysis also regenerates each scoped edit. Missing, changed, duplicate or extra evidence fails verification. The separate coverage report is required for a coverage claim; verdict reports retain `native_coverage_measured: false`.
-
-## Outcome interpretation and limits
-
-Acceptance requires both the expected exit status and checker-specific acceptance evidence. Explicit rejection, Nanoda checking-stage panic, parsing/setup failure, unsupported input, signal, timeout and runner error remain separate. Nanoda uses assertions for invalid judgments; a panic alone does not establish a defect. Disagreements require identical-input replay, assumption checks, minimization and attribution. Agreement is not a proof of soundness.
-
-`checks_passed` covers integrity, calibration predictions, operational failures, profile completeness when requested and repeated verdicts. Inspect disagreement and triage fields separately. Every case and attempted mutation remains in the archive, including rejected, unchanged and duplicate dispositions.
-
-Checking defaults to two repeats and a 10-second deadline on the direct child. Output capture is file-backed, avoiding pipe-buffer deadlock. Output size and descendant lifetimes remain unbounded; Nanoda's 32 MiB thread stack is not a total-memory cap. No campaign throughput or official-kernel coverage claim follows from the current measurements.
-
-## Development scope
-
-Next establish richer typed internal edits and discriminating controls in a small conversion/recursor family. Then compare structured mutation with fixed-site model mutation under minimal and additional context, recording all requests, failures, duplicates, costs and coverage beyond one frozen common corpus. Avoid treating input size or simple rejection as a sufficient measure of testing value.
-
-The repository's active workflows target kernel checking. The initial commit `d355bc3` preserves earlier exploratory workflows; their generated runs remain outside version control. No private historical archive is required to build or use the current commands. The fixed seven-declaration pilot and its `kernel-pilot` and `kernel-analyze` commands were removed; commit `da3a3d1` contains them.
+Tests live under `tests/`: integration tests exercise the public commands and `tests/unit/` holds private invariant tests included by their corresponding modules. They use local inputs and stubs, so the test suite needs neither Lean nor Ollama.

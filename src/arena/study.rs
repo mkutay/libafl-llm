@@ -195,7 +195,8 @@ pub fn run(
             return Err(format!("checker study requires pinned {name} revision").into());
         }
     }
-    let plan = json!({"schema":"kernel-study-v1","repeats":options.repeats,"timeout_ms":options.timeout.as_millis(),"profiles":options.profiles,"binaries":binaries,"provenance":provenance,"model_requests":0,
+    let model_requests = provenance["model_requests"].as_u64().unwrap_or(0);
+    let plan = json!({"schema":"kernel-study-v1","repeats":options.repeats,"timeout_ms":options.timeout.as_millis(),"profiles":options.profiles,"binaries":binaries,"provenance":provenance,"model_requests":model_requests,
         "implementation_sha256":sha256(include_bytes!("study.rs")),"cargo_lock_sha256":sha256(include_bytes!("../../Cargo.lock")),
         "coverage_baseline":cases.iter().filter(|c|c.family!="mutation").map(|c|c.id.clone()).collect::<Vec<_>>(),
         "cases":cases.iter().map(|c|json!({"id":c.id,"family":c.family,"target":c.target,"expected":c.expected,"sha256":sha256(&c.bytes),"origin":c.origin})).collect::<Vec<_>>()});
@@ -412,6 +413,9 @@ pub fn analyze(output: &Path) -> Result<Value> {
     }
     if plan["provenance"]["study"] == "arena_local_mutations" {
         mutations::verify(output, &plan)?;
+    }
+    if plan["provenance"]["study"] == "arena_model_mutations" {
+        super::model::verify(output, &plan)?;
     }
     let report = json!({"schema":"kernel-study-report-v1","checks_passed":all_passed&&all_stable&&missing_profiles==0,"verdicts_repeatable":all_stable,"cases":cases.len(),"distinct_exports":distinct.len(),"checker_executions":index.len(),"version_queries":2,"model_requests":plan["model_requests"],"unknown_expectation_cases":cases.iter().filter(|c|c["expected"].is_null()).count(),"counts":counts,"comparisons":rows,"accept_refuse_disagreements":rows.iter().filter(|r|r["accept_refuse_disagreement"]==true).count(),"missing_observations":0,"missing_profiles":missing_profiles,"ready_seed_count":ready.len(),"ready_seeds":ready,"native_coverage_measured":false,"panic_interpretation":"Nanoda checking-stage panics remain a separate refusal category and require attribution for unknown inputs."});
     write_json(&output.join("report.json"), &report)?;

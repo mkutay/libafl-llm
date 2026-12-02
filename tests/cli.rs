@@ -12,6 +12,9 @@ fn help_describes_the_kernel_workflows() {
         "arena mutate",
         "arena analyze",
         "arena mutation-plan",
+        "arena model-plan",
+        "arena model-sample",
+        "arena model-check",
         "kernel-coverage-analyze",
     ] {
         assert!(help.contains(command), "missing {command}");

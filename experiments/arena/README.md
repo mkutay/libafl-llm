@@ -1,6 +1,6 @@
 # Kernel Arena corpus and local mutations
 
-The initial generation is the existing [Lean Kernel Arena](https://arena.lean-lang.org/) corpus. Models can mutate selected seeds later. Acquisition preserves exact exported environments and their provenance without rebuilding upstream proofs or executing downloaded scripts. The separate calibration and mutation commands below run local checkers; none of these commands requests an LLM.
+[Lean Kernel Arena](https://arena.lean-lang.org/) supplies the initial exported environments. Acquisition preserves their provenance without rebuilding upstream proofs or executing downloaded scripts. The calibration and structured mutation commands below run local checkers; see the [main README](../../README.md) for the local Gemma mutation workflow.
 
 ## Fetch and select
 

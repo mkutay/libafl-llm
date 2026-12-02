@@ -9,23 +9,26 @@ use std::{
 };
 
 #[derive(Clone)]
-struct Site {
-    path: Vec<String>,
-    ty: u64,
-    depth: u32,
-    kind: &'static str,
+pub(super) struct Site {
+    pub(super) path: Vec<String>,
+    pub(super) ty: u64,
+    pub(super) depth: u32,
+    pub(super) kind: &'static str,
 }
 #[derive(Clone)]
-struct Graph {
+pub(super) struct Graph {
     prefix: Vec<u8>,
     declaration: Value,
     kind: &'static str,
     expressions: BTreeMap<u64, Value>,
     added: Vec<Value>,
+    names: BTreeMap<u64, Value>,
+    levels: BTreeMap<u64, Value>,
+    declarations: BTreeMap<u64, Value>,
 }
 
 impl Graph {
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
         let source = std::str::from_utf8(bytes)?.trim_end_matches(['\n', '\r']);
         let split = source.rfind('\n').map_or(0, |i| i + 1);
         let declaration: Value = serde_json::from_str(&source[split..])?;
@@ -34,8 +37,31 @@ impl Graph {
             .find(|k| declaration.get(*k).is_some())
             .ok_or("last export row is not an ordinary declaration")?;
         let mut expressions = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let mut levels = BTreeMap::new();
+        let mut declarations = BTreeMap::new();
         for line in source[..split].lines() {
             let mut row: Value = serde_json::from_str(line)?;
+            if let Some(id) = row["in"].as_u64() {
+                names.insert(id, row.clone());
+            }
+            if let Some(id) = row["il"].as_u64() {
+                levels.insert(id, row.clone());
+            }
+            for kind in ["def", "thm", "opaque", "axiom"] {
+                if let Some(id) = row[kind]["name"].as_u64() {
+                    declarations.insert(id, row[kind].clone());
+                }
+            }
+            for group in ["types", "ctors", "recs"] {
+                if let Some(items) = row["inductive"][group].as_array() {
+                    for item in items {
+                        if let Some(id) = item["name"].as_u64() {
+                            declarations.insert(id, item.clone());
+                        }
+                    }
+                }
+            }
             if let Some(id) = row["ie"].as_u64() {
                 row.as_object_mut()
                     .ok_or("non-object expression")?
@@ -49,6 +75,9 @@ impl Graph {
             kind,
             expressions,
             added: vec![],
+            names,
+            levels,
+            declarations,
         })
     }
     fn expr(&self, id: u64) -> Result<&Value> {
@@ -116,7 +145,7 @@ impl Graph {
         }
         Ok(())
     }
-    fn sites(&self) -> Result<Vec<Site>> {
+    pub(super) fn sites(&self) -> Result<Vec<Site>> {
         let value = self.declaration[self.kind]["value"]
             .as_u64()
             .ok_or("declaration value missing")?;
@@ -174,10 +203,20 @@ impl Graph {
             }
             _ => return Err("unsupported local mutation".into()),
         };
+        self.finish(root, old, &site.path, replacement)
+    }
+
+    fn finish(
+        mut self,
+        root: u64,
+        old: u64,
+        path: &[String],
+        replacement: u64,
+    ) -> Result<Option<Vec<u8>>> {
         if replacement == old {
             return Ok(None);
         }
-        self.declaration[self.kind]["value"] = self.replace(root, &site.path, replacement)?.into();
+        self.declaration[self.kind]["value"] = self.replace(root, path, replacement)?.into();
         let mut bytes = self.prefix;
         for node in self.added {
             bytes.extend(serde_json::to_vec(&node)?);
@@ -187,9 +226,223 @@ impl Graph {
         bytes.push(b'\n');
         Ok(Some(bytes))
     }
+
+    fn compile_recipe(
+        &mut self,
+        value: &Value,
+        old: u64,
+        site: &Site,
+        remaining: &mut usize,
+    ) -> Result<u64> {
+        if *remaining == 0 {
+            return Err("replacement exceeds 32 expression nodes".into());
+        }
+        *remaining -= 1;
+        let object = value
+            .as_object()
+            .ok_or("replacement must be a JSON object")?;
+        if object.len() != 1 {
+            return Err("replacement must have exactly one operator".into());
+        }
+        if value["original"] == true {
+            return Ok(old);
+        }
+        if let Some(index) = value.get("bvar").and_then(Value::as_u64) {
+            if index >= u64::from(site.depth) {
+                return Err("replacement variable would be out of scope".into());
+            }
+            return Ok(self.intern(json!({"bvar":index})));
+        }
+        if let Some(args) = value.get("app").and_then(Value::as_array) {
+            if args.len() != 2 {
+                return Err("application requires two expressions".into());
+            }
+            let function = self.compile_recipe(&args[0], old, site, remaining)?;
+            let argument = self.compile_recipe(&args[1], old, site, remaining)?;
+            return Ok(self.intern(json!({"app":{"fn":function,"arg":argument}})));
+        }
+        for operator in ["beta", "let"] {
+            if let Some(inner) = value.get(operator) {
+                let argument = self.compile_recipe(inner, old, site, remaining)?;
+                let variable = self.intern(json!({"bvar":0}));
+                return Ok(if operator == "beta" {
+                    let lambda = self.intern(json!({"lam":{"name":0,"type":site.ty,"body":variable,"binderInfo":"default"}}));
+                    self.intern(json!({"app":{"fn":lambda,"arg":argument}}))
+                } else {
+                    self.intern(json!({"letE":{"name":0,"type":site.ty,"value":argument,"body":variable,"nondep":false}}))
+                });
+            }
+        }
+        Err("unsupported replacement operator".into())
+    }
+
+    pub(super) fn apply_recipe(mut self, site: &Site, recipe: &Value) -> Result<Option<Vec<u8>>> {
+        if !self
+            .sites()?
+            .iter()
+            .any(|s| s.path == site.path && s.ty == site.ty && s.depth == site.depth)
+        {
+            return Err("site is not a supported typed path in this parent".into());
+        }
+        let root = self.declaration[self.kind]["value"]
+            .as_u64()
+            .ok_or("declaration value missing")?;
+        let old = self.locate(root, &site.path)?;
+        let replacement = self.compile_recipe(recipe, old, site, &mut 32)?;
+        self.finish(root, old, &site.path, replacement)
+    }
+
+    fn name(&self, id: u64) -> String {
+        let mut current = id;
+        let mut parts = Vec::new();
+        for _ in 0..64 {
+            if current == 0 {
+                break;
+            }
+            let Some(row) = self.names.get(&current) else {
+                parts.push(format!("?{current}"));
+                break;
+            };
+            let value = if row.get("str").is_some() {
+                &row["str"]
+            } else {
+                &row["num"]
+            };
+            parts.push(
+                value["str"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value["i"].to_string()),
+            );
+            current = value["pre"].as_u64().unwrap_or(0);
+        }
+        parts.reverse();
+        parts.join(".")
+    }
+
+    // Export tables are kept as IDs: binder types use the scope at their introduction.
+    fn excerpt(&self, roots: &[u64], limit: usize) -> Result<Value> {
+        let mut pending = roots.to_vec();
+        let mut visited = BTreeSet::new();
+        let mut nodes = BTreeMap::new();
+        let mut used_names = BTreeSet::new();
+        let mut level_ids = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if visited.contains(&id) {
+                continue;
+            }
+            if visited.len() == limit {
+                break;
+            }
+            visited.insert(id);
+            let row = self.expr(id)?;
+            if let Some(n) = row["const"]["name"].as_u64() {
+                used_names.insert(n);
+            }
+            if let Some(us) = row["const"]["us"].as_array() {
+                level_ids.extend(us.iter().filter_map(Value::as_u64));
+            }
+            if let Some(l) = row["sort"].as_u64() {
+                level_ids.insert(l);
+            }
+            for kind in ["lam", "forallE", "letE"] {
+                if row.get(kind).is_some() {
+                    if let Some(n) = row[kind]["name"].as_u64() {
+                        used_names.insert(n);
+                    }
+                    for key in ["type", "body", "value"] {
+                        if let Some(child) = row[kind][key].as_u64() {
+                            pending.push(child);
+                        }
+                    }
+                }
+            }
+            for key in ["fn", "arg"] {
+                if let Some(child) = row["app"][key].as_u64() {
+                    pending.push(child);
+                }
+            }
+            if let Some(child) = row["proj"]["expr"].as_u64() {
+                pending.push(child);
+            }
+            if let Some(n) = row["proj"]["typeName"].as_u64() {
+                used_names.insert(n);
+            }
+            nodes.insert(id.to_string(), row.clone());
+        }
+        let mut level_pending: Vec<_> = level_ids.iter().copied().collect();
+        let mut levels = BTreeMap::new();
+        while let Some(id) = level_pending.pop() {
+            if id == 0 || levels.contains_key(&id.to_string()) {
+                continue;
+            }
+            let Some(row) = self.levels.get(&id) else {
+                continue;
+            };
+            if let Some(n) = row["param"].as_u64() {
+                used_names.insert(n);
+            }
+            if let Some(l) = row["succ"].as_u64() {
+                level_pending.push(l);
+            }
+            for key in ["max", "imax"] {
+                if let Some(xs) = row[key].as_array() {
+                    level_pending.extend(xs.iter().filter_map(Value::as_u64));
+                }
+            }
+            levels.insert(id.to_string(), row.clone());
+        }
+        let names = used_names
+            .into_iter()
+            .map(|n| (n.to_string(), self.name(n)))
+            .collect::<BTreeMap<_, _>>();
+        Ok(
+            json!({"roots":roots,"expressions":nodes,"names":names,"levels":levels,"truncated":!pending.is_empty()}),
+        )
+    }
+
+    pub(super) fn prompt_context(&self, site: &Site) -> Result<(Value, Value)> {
+        let mut current = self.declaration[self.kind]["value"]
+            .as_u64()
+            .ok_or("missing value")?;
+        let mut binders = Vec::new();
+        for step in &site.path {
+            let row = self.expr(current)?;
+            if step == "lam.body" {
+                binders.push(json!({"type":row["lam"]["type"],"name":self.name(row["lam"]["name"].as_u64().unwrap_or(0)),"scope_depth_at_introduction":binders.len()}));
+            }
+            let (kind, field) = step.split_once('.').ok_or("invalid site")?;
+            current = row[kind][field].as_u64().ok_or("invalid site edge")?;
+        }
+        let minimal = self.excerpt(&[current], 96)?;
+        let mut roots = vec![site.ty];
+        roots.extend(binders.iter().filter_map(|b| b["type"].as_u64()));
+        let original = self.excerpt(&[current, site.ty], 160)?;
+        let mut dependency_names = BTreeSet::new();
+        if let Some(nodes) = original["expressions"].as_object() {
+            for row in nodes.values() {
+                if let Some(n) = row["const"]["name"].as_u64() {
+                    dependency_names.insert(n);
+                }
+            }
+        }
+        let mut dependencies = Vec::new();
+        for id in dependency_names.into_iter().take(12) {
+            if let Some(decl) = self.declarations.get(&id)
+                && let Some(ty) = decl["type"].as_u64()
+            {
+                roots.push(ty);
+                dependencies.push(
+                    json!({"name":self.name(id),"type":ty,"level_parameters":decl["levelParams"]}),
+                );
+            }
+        }
+        let context = json!({"expected_type":site.ty,"binders_outermost_first":binders,"dependency_types":dependencies,"tables":self.excerpt(&roots, 160)?,"note":"Binder types are expressed at their introduction, before that binder is added; dependency types have their own level parameters."});
+        Ok((minimal, context))
+    }
 }
 
-fn prepare(baseline: &Path, max_sites: usize) -> Result<(Vec<Input>, Value)> {
+pub(super) fn prepare(baseline: &Path, max_sites: usize) -> Result<(Vec<Input>, Value)> {
     if !(1..=128).contains(&max_sites) {
         return Err("max sites must be 1..128".into());
     }

@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, env, ffi::OsString, path::PathBuf, time::Durati
 
 use libafl_llm::{
     Result,
-    arena::{corpus, coverage, mutations, study},
+    arena::{corpus, coverage, model, mutations, study},
 };
 
 const USAGE: &str = "Usage:
@@ -14,6 +14,9 @@ const USAGE: &str = "Usage:
   libafl-llm arena analyze --input-dir STUDY_DIR
   libafl-llm arena mutation-plan --baseline DIR --output NEW_JSON [--max-sites N]
   libafl-llm arena mutate --baseline DIR --plan JSON --lean PATH --nanoda PATH --output-dir NEW_DIR [--repeats N] [--timeout-ms N] [--profiles true|false]
+  libafl-llm arena model-plan --baseline DIR --output NEW_JSON [--max-sites N] [--seeds N] [--model NAME] [--request-timeout-seconds N]
+  libafl-llm arena model-sample --baseline DIR --plan JSON --output-dir NEW_DIR
+  libafl-llm arena model-check --baseline DIR --plan JSON --samples DIR --lean PATH --nanoda PATH --output-dir NEW_DIR [--repeats N] [--timeout-ms N] [--profiles true|false]
   libafl-llm kernel-coverage --input-dir DIR --llvm-bin DIR --output-dir NEW_OR_PARTIAL_DIR
   libafl-llm kernel-coverage-analyze --input-dir DIR --coverage-dir DIR
 
@@ -112,6 +115,26 @@ fn run() -> Result<()> {
                 ],
                 "analyze" => &["--input-dir"],
                 "mutation-plan" => &["--baseline", "--output", "--max-sites"],
+                "model-plan" => &[
+                    "--baseline",
+                    "--output",
+                    "--max-sites",
+                    "--seeds",
+                    "--model",
+                    "--request-timeout-seconds",
+                ],
+                "model-sample" => &["--baseline", "--plan", "--output-dir"],
+                "model-check" => &[
+                    "--baseline",
+                    "--plan",
+                    "--samples",
+                    "--lean",
+                    "--nanoda",
+                    "--output-dir",
+                    "--repeats",
+                    "--timeout-ms",
+                    "--profiles",
+                ],
                 "mutate" => &[
                     "--baseline",
                     "--plan",
@@ -125,6 +148,33 @@ fn run() -> Result<()> {
                 _ => return Err(format!("unknown Arena command: {action} (see --help)").into()),
             };
             let args = parse(args.into_iter().skip(1).collect(), allowed)?;
+            if action == "model-plan" {
+                let plan = model::write_plan(
+                    &path(&args, "--baseline")?,
+                    number(&args, "--max-sites", 3)?.try_into()?,
+                    number(&args, "--seeds", 1)?.try_into()?,
+                    option(&args, "--model", model::DEFAULT_MODEL)?,
+                    number(&args, "--request-timeout-seconds", 300)?.try_into()?,
+                    &path(&args, "--output")?,
+                )?;
+                println!(
+                    "{} frozen model requests",
+                    plan["requests"].as_array().unwrap().len()
+                );
+                return Ok(());
+            }
+            if action == "model-sample" {
+                let summary = model::sample(
+                    &path(&args, "--baseline")?,
+                    &path(&args, "--plan")?,
+                    &path(&args, "--output-dir")?,
+                )?;
+                println!(
+                    "{} completed model requests; model digest {}",
+                    summary["requests"], summary["model_digest"]
+                );
+                return Ok(());
+            }
             if action == "mutation-plan" {
                 let proposal = mutations::write_plan(
                     &path(&args, "--baseline")?,
@@ -139,7 +189,10 @@ fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            if matches!(action.as_str(), "check" | "analyze" | "mutate") {
+            if matches!(
+                action.as_str(),
+                "check" | "analyze" | "mutate" | "model-check"
+            ) {
                 let report = if action == "analyze" {
                     study::analyze(&path(&args, "--input-dir")?)?
                 } else {
@@ -152,6 +205,15 @@ fn run() -> Result<()> {
                         profiles: option(&args, "--profiles", "true")?.parse()?,
                     };
                     match action.as_str() {
+                        "model-check" => model::evaluate(
+                            &path(&args, "--baseline")?,
+                            &path(&args, "--plan")?,
+                            &path(&args, "--samples")?,
+                            &lean,
+                            &nanoda,
+                            &output,
+                            options,
+                        )?,
                         "mutate" => mutations::run(
                             &path(&args, "--baseline")?,
                             &path(&args, "--plan")?,
