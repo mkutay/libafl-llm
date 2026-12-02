@@ -188,12 +188,7 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, FileInfo>> {
 /// Verify the unpacked corpus against its metadata and frozen inventories.
 /// This does not claim that the discarded distribution archives are still available.
 pub fn verify(output: &Path) -> Result<Value> {
-    let metadata_path = if output.join("results.json").exists() {
-        output.join("results.json")
-    } else {
-        // Retain read compatibility with earlier saved corpus runs.
-        output.join("downloads/results.json")
-    };
+    let metadata_path = output.join("results.json");
     let upstream = metadata(&metadata_path)?;
     let results = fs::read(&metadata_path)?;
     let corpus: Value = serde_json::from_slice(&fs::read(output.join("corpus.json"))?)?;

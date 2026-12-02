@@ -127,11 +127,7 @@ pub fn run(
     } else if signal.is_some() {
         Outcome::Signal
     } else {
-        match exit_code {
-            Some(0) => Outcome::ExitZero,
-            Some(1) => Outcome::DiagnosticRejection,
-            _ => Outcome::AbnormalExit,
-        }
+        Outcome::Exited
     };
     let observers = executor.observers();
     Ok(ProcessRecord {
@@ -161,7 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checker_process_preserves_output_environment_and_abnormal_exit() {
+    fn checker_process_preserves_output_environment_and_exit_code() {
         let directory = tempfile::tempdir().unwrap();
         let record = run(
             Path::new("/bin/sh"),
@@ -177,7 +173,7 @@ mod tests {
         assert_eq!(record.stdout, "value with spaces");
         assert_eq!(record.stderr, "diagnostic");
         assert_eq!(record.exit_code, Some(20));
-        assert_eq!(record.outcome, Outcome::AbnormalExit);
+        assert_eq!(record.outcome, Outcome::Exited);
     }
 
     #[test]
@@ -218,7 +214,8 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        assert_eq!(record.outcome, Outcome::ExitZero);
+        assert_eq!(record.outcome, Outcome::Exited);
+        assert_eq!(record.exit_code, Some(0));
         assert_eq!(record.stdout.len(), 262_144);
     }
 }

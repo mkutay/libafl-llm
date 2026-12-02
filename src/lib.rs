@@ -13,15 +13,12 @@ use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, Box<dyn StdError>>;
 
-/// Process outcomes, before interpreting a checker's stage and diagnostics.
-/// The serialized exit-one label is retained for existing kernel archives;
-/// it does not by itself establish semantic rejection.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// How a checker process ended, before interpreting its output.
+/// The exit code and signal number are recorded separately.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    ExitZero,
-    DiagnosticRejection,
-    AbnormalExit,
+    Exited,
     Signal,
     Timeout,
 }

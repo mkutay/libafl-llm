@@ -131,7 +131,7 @@ fn regions(export: &Value) -> Result<BTreeMap<Region, u64>> {
 }
 
 fn validate_tool(record: &ProcessRecord) -> Result<()> {
-    if record.exit_code != Some(0) || record.outcome != crate::Outcome::ExitZero {
+    if record.outcome != crate::Outcome::Exited || record.exit_code != Some(0) {
         return Err(format!("LLVM tool failed: {}", record.stderr).into());
     }
     Ok(())

@@ -213,11 +213,7 @@ fn identity(model: &str) -> Result<Value> {
 }
 
 fn api_request(plan: &Value, request: &Value) -> Value {
-    let format = request
-        .get("format_schema")
-        .cloned()
-        .unwrap_or_else(|| json!("json"));
-    json!({"model":plan["model"],"prompt":request["prompt"],"stream":false,"format":format,"think":false,"options":{"temperature":0.7,"top_p":0.9,"num_ctx":8192,"num_predict":512,"seed":request["seed"]}})
+    json!({"model":plan["model"],"prompt":request["prompt"],"stream":false,"format":request["format_schema"],"think":false,"options":{"temperature":0.7,"top_p":0.9,"num_ctx":8192,"num_predict":512,"seed":request["seed"]}})
 }
 
 pub fn sample(baseline: &Path, plan_file: &Path, output: &Path) -> Result<Value> {
@@ -328,7 +324,7 @@ fn candidate(
     let Ok(recipe) = serde_json::from_str::<Value>(reply) else {
         return ("invalid_recipe".into(), None, None);
     };
-    if record["api_request"]["format"] != "json" && !in_schema(&recipe, site.depth, 2) {
+    if !in_schema(&recipe, site.depth, 2) {
         return ("invalid_or_out_of_scope".into(), Some(recipe), None);
     }
     match graph.clone().apply_recipe(site, &recipe) {

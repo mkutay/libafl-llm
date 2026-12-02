@@ -45,9 +45,7 @@ pub(crate) struct Observation {
     pub(crate) input_sha256: String,
     pub(crate) process: Option<ProcessRecord>,
     pub(crate) runner_error: Option<String>,
-    #[serde(default)]
     pub(crate) config_sha256: Option<String>,
-    #[serde(default)]
     pub(crate) profile_sha256: Option<String>,
 }
 
@@ -512,11 +510,7 @@ mod tests {
             environment: BTreeMap::new(),
             directory: "/tmp".into(),
             timeout_ms: 1000,
-            outcome: if code == 0 {
-                Outcome::ExitZero
-            } else {
-                Outcome::DiagnosticRejection
-            },
+            outcome: Outcome::Exited,
             libafl_exit_kind: "Ok".into(),
             exit_code: Some(code),
             signal: None,
