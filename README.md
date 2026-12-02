@@ -59,4 +59,4 @@ An accepted edit is not automatically effective; rejected edits may exercise use
 
 Nanoda checking panics, semantic rejection, parser failures, unsupported inputs, signals and timeouts are separate observations. A panic or checker disagreement needs attribution; agreement does not prove soundness. The coverage workflow measures selected LLVM regions in three Nanoda checking files, not branch coverage or official Lean kernel coverage. Two repeats and a 10-second direct-child deadline are the defaults; output size and descendant lifetimes are not bounded.
 
-Tests live under `tests/`: integration tests exercise the public commands and `tests/unit/` holds private invariant tests included by their corresponding modules. They use local inputs and stubs, so the test suite needs neither Lean nor Ollama.
+Unit tests live in their modules; integration tests in `tests/` exercise the public API and commands. They use local inputs and stubs, so the test suite needs neither Lean nor Ollama.
