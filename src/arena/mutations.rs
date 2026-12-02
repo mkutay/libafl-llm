@@ -1,4 +1,6 @@
 //! Deterministic, scoped core edits inside already calibrated Arena parents.
+pub(crate) mod replay;
+
 use super::study::{self, Input, Options};
 use crate::{Result, artifacts::sha256};
 use serde_json::{Value, json};
@@ -177,7 +179,15 @@ impl Graph {
         if replacement == old {
             return Ok(None);
         }
-        self.declaration[self.kind]["value"] = self.replace(root, &site.path, replacement)?.into();
+        Ok(Some(self.with_replacement(
+            root,
+            &site.path,
+            replacement,
+        )?))
+    }
+
+    fn with_replacement(mut self, root: u64, path: &[String], replacement: u64) -> Result<Vec<u8>> {
+        self.declaration[self.kind]["value"] = self.replace(root, path, replacement)?.into();
         let mut bytes = self.prefix;
         for node in self.added {
             bytes.extend(serde_json::to_vec(&node)?);
@@ -185,7 +195,7 @@ impl Graph {
         }
         bytes.extend(serde_json::to_vec(&self.declaration)?);
         bytes.push(b'\n');
-        Ok(Some(bytes))
+        Ok(bytes)
     }
 }
 

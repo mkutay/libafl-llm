@@ -99,6 +99,20 @@ Only the final ordinary declaration's value can change. Earlier export bytes, de
 
 All checker outcomes remain separate. A null expectation stays null after checking; refusal does not become a successful prediction after the fact. `checks_passed` covers calibration predictions, operational failures, profile completeness and verdict repeatability. Read `accept_refuse_disagreements` and per-row `triage_required` separately: agreement is not a soundness proof and disagreement needs attribution. Nanoda checking-stage panics remain distinct from explicit rejection; invalid typing can trigger assertions.
 
+<a id="calibrate-internal-reflexivity-witnesses"></a>
+
+## Replay archived fixed-site studies
+
+The completed Boolean/list calibration, bounded combination batch and product/number calibration remain available for offline analysis. Their original [Boolean/list](witnesses-v1.json) and [product/number](witnesses-product-number-v1.json) fixtures describe the fixed occurrences and recipes. The former live collection commands were removed after the studies completed.
+
+The [archive registry](archived-studies-v1.json) binds the three original plan hashes. `arena analyze` checks those exact plans, reconstructs each saved edit and checks every recorded term and disposition in the frozen combination ledger. The plan hash binds the ledger's inventory; the former grammar generator is not re-enumerated. Replay verifies the original telescope, scope and expression references against the parent bytes. `kernel-coverage-analyze` reproduces the accepted direct/computed pair differences in the saved reports. This compatibility path recognizes the three registered archives, not independently created runs of the former commands.
+
+```sh
+cargo run --locked -- arena analyze --input-dir runs/archived-calibration
+cargo run --locked -- kernel-coverage-analyze \
+  --input-dir runs/archived-calibration --coverage-dir runs/archived-coverage
+```
+
 ## Measure and replay
 
 ```sh

@@ -88,7 +88,7 @@ fn run() -> Result<()> {
             let action = args
                 .first()
                 .and_then(|s| s.to_str())
-                .ok_or("expected arena fetch, import, verify, seeds, check, analyze, mutation-plan or mutate")?
+                .ok_or("expected an Arena command (see --help)")?
                 .to_owned();
             let allowed: &[&str] = match action.as_str() {
                 "fetch" => &["--output-dir", "--base-url", "--revision"],
@@ -122,7 +122,7 @@ fn run() -> Result<()> {
                     "--timeout-ms",
                     "--profiles",
                 ],
-                _ => return Err("expected arena fetch, import, verify, seeds, check, analyze, mutation-plan or mutate".into()),
+                _ => return Err(format!("unknown Arena command: {action} (see --help)").into()),
             };
             let args = parse(args.into_iter().skip(1).collect(), allowed)?;
             if action == "mutation-plan" {
@@ -139,35 +139,36 @@ fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            if action == "check" || action == "analyze" || action == "mutate" {
+            if matches!(action.as_str(), "check" | "analyze" | "mutate") {
                 let report = if action == "analyze" {
                     study::analyze(&path(&args, "--input-dir")?)?
-                } else if action == "mutate" {
-                    mutations::run(
-                        &path(&args, "--baseline")?,
-                        &path(&args, "--plan")?,
-                        &path(&args, "--lean")?,
-                        &path(&args, "--nanoda")?,
-                        &path(&args, "--output-dir")?,
-                        study::Options {
-                            repeats: number(&args, "--repeats", 2)?.try_into()?,
-                            timeout: Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
-                            profiles: option(&args, "--profiles", "true")?.parse()?,
-                        },
-                    )?
                 } else {
-                    study::calibrate(
-                        &path(&args, "--input-dir")?,
-                        &path(&args, "--selection")?,
-                        &path(&args, "--lean")?,
-                        &path(&args, "--nanoda")?,
-                        &path(&args, "--output-dir")?,
-                        study::Options {
-                            repeats: number(&args, "--repeats", 2)?.try_into()?,
-                            timeout: Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
-                            profiles: option(&args, "--profiles", "true")?.parse()?,
-                        },
-                    )?
+                    let lean = path(&args, "--lean")?;
+                    let nanoda = path(&args, "--nanoda")?;
+                    let output = path(&args, "--output-dir")?;
+                    let options = study::Options {
+                        repeats: number(&args, "--repeats", 2)?.try_into()?,
+                        timeout: Duration::from_millis(number(&args, "--timeout-ms", 10000)?),
+                        profiles: option(&args, "--profiles", "true")?.parse()?,
+                    };
+                    match action.as_str() {
+                        "mutate" => mutations::run(
+                            &path(&args, "--baseline")?,
+                            &path(&args, "--plan")?,
+                            &lean,
+                            &nanoda,
+                            &output,
+                            options,
+                        )?,
+                        _ => study::calibrate(
+                            &path(&args, "--input-dir")?,
+                            &path(&args, "--selection")?,
+                            &lean,
+                            &nanoda,
+                            &output,
+                            options,
+                        )?,
+                    }
                 };
                 println!(
                     "{} checker executions; {} ready seeds; checks passed: {}",

@@ -413,6 +413,9 @@ pub fn analyze(output: &Path) -> Result<Value> {
     if plan["provenance"]["study"] == "arena_local_mutations" {
         mutations::verify(output, &plan)?;
     }
+    if mutations::replay::recognized(&plan)? {
+        mutations::replay::verify(output, &plan, &plan_bytes)?;
+    }
     let report = json!({"schema":"kernel-study-report-v1","checks_passed":all_passed&&all_stable&&missing_profiles==0,"verdicts_repeatable":all_stable,"cases":cases.len(),"distinct_exports":distinct.len(),"checker_executions":index.len(),"version_queries":2,"model_requests":plan["model_requests"],"unknown_expectation_cases":cases.iter().filter(|c|c["expected"].is_null()).count(),"counts":counts,"comparisons":rows,"accept_refuse_disagreements":rows.iter().filter(|r|r["accept_refuse_disagreement"]==true).count(),"missing_observations":0,"missing_profiles":missing_profiles,"ready_seed_count":ready.len(),"ready_seeds":ready,"native_coverage_measured":false,"panic_interpretation":"Nanoda checking-stage panics remain a separate refusal category and require attribution for unknown inputs."});
     write_json(&output.join("report.json"), &report)?;
     Ok(report)

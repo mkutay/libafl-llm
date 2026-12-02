@@ -52,3 +52,18 @@ fn removed_and_unknown_commands_cannot_fall_back_to_source_execution() {
     }
     assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn archived_calibration_commands_are_not_live_workflows() {
+    let directory = tempfile::tempdir().unwrap();
+    for action in ["witness-plan", "witness-check", "witness-combine"] {
+        let output = Command::new(BINARY)
+            .args(["arena", action])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{action}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown Arena command"));
+    }
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+}
