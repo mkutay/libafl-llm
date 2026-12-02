@@ -1,0 +1,350 @@
+//! End-to-end campaigns with stub checkers and a stub Ollama server.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use libafl_llm::{
+    fuzz::{self, Arm, Config},
+    ollama, sha256,
+};
+use serde_json::{Value, json};
+
+const CONTROLS: [&str; 6] = [
+    "tutorial/002_badDef",
+    "tutorial/009_forallSortBad",
+    "tutorial/010_nonTypeType",
+    "tutorial/012_nonPropThm",
+    "tutorial/014_selfProof",
+    "tutorial/019_tut06_bad01",
+];
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Stub checkers: a malformed last row is a parse error and `REJECT` is
+/// refused by all three. The official kernel and con-leche also reject any
+/// `letE`, which Nanoda accepts, so let-wrapped mutants are disagreements.
+fn checkers(root: &Path) -> (PathBuf, PathBuf) {
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    script(
+        &bin.join("lean"),
+        "echo 'Lean (version 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9)'",
+    );
+    script(
+        &bin.join("leanchecker"),
+        r#"if tail -n 1 input.ndjson | grep -qx '{'; then echo 'uncaught exception: Invalid JSON' >&2; exit 1; fi
+if grep -q -e REJECT -e letE input.ndjson; then printf "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n"; exit 1; fi
+echo 'Lean default kernel accepts the solution'"#,
+    );
+    script(
+        &bin.join("con-leche"),
+        r#"if tail -n 1 input.ndjson | grep -qx '{'; then echo 'con-leche: input.ndjson:2: parse error' >&2; exit 3; fi
+if grep -q -e REJECT -e letE input.ndjson; then echo 'con-leche: invalid: type mismatch' >&2; exit 1; fi
+echo 'con-leche: accepted 1 declarations'"#,
+    );
+    script(
+        &bin.join("nanoda"),
+        r#"if [ "$1" = --version ]; then echo 'nanoda-probe 0.1.0 nanoda 7aa17cf6d5aca6a298db935f5a317076db2d1e25'; exit 0; fi
+if tail -n 1 input.ndjson | grep -qx '{'; then echo 'EOF while parsing' >&2; exit 11; fi
+echo 'NANODA_PROBE parsed'
+if grep -q REJECT input.ndjson; then echo 'NANODA_PROBE checking_panic'; exit 20; fi
+echo 'NANODA_PROBE accepted'"#,
+    );
+    (bin.join("lean"), bin.join("nanoda"))
+}
+
+/// Export rows as ndjson.
+fn ndjson(rows: &[Value]) -> String {
+    rows.iter().map(|row| format!("{row}\n")).collect()
+}
+
+/// `def f : Type → Type := fun α => α`, which has one site.
+fn one_site() -> String {
+    ndjson(&[
+        json!({"meta": {"format": {"version": "3.1.0"}}}),
+        json!({"il": 1, "succ": 0}),
+        json!({"ie": 0, "sort": 1}),
+        json!({"ie": 1, "bvar": 0}),
+        json!({"ie": 2, "forallE": {"name": 0, "type": 0, "body": 0, "binderInfo": "default"}}),
+        json!({"ie": 3, "lam": {"name": 0, "type": 0, "body": 1, "binderInfo": "default"}}),
+        json!({"def": {"name": 0, "type": 2, "value": 3}}),
+    ])
+}
+
+/// `def f : ∀ (α : Type), α → α := fun α a => a`, which has two sites.
+fn two_sites() -> String {
+    ndjson(&[
+        json!({"meta": {"format": {"version": "3.1.0"}}}),
+        json!({"il": 1, "succ": 0}),
+        json!({"ie": 0, "sort": 1}),
+        json!({"ie": 1, "bvar": 0}),
+        json!({"ie": 2, "bvar": 1}),
+        json!({"ie": 3, "forallE": {"name": 0, "type": 1, "body": 2, "binderInfo": "default"}}),
+        json!({"ie": 4, "forallE": {"name": 0, "type": 0, "body": 3, "binderInfo": "default"}}),
+        json!({"ie": 5, "lam": {"name": 0, "type": 1, "body": 1, "binderInfo": "default"}}),
+        json!({"ie": 6, "lam": {"name": 0, "type": 0, "body": 5, "binderInfo": "default"}}),
+        json!({"def": {"name": 0, "type": 4, "value": 6}}),
+    ])
+}
+
+/// A corpus of the given seeds and the six oracle controls.
+fn corpus(root: &Path, seeds: &[String]) -> PathBuf {
+    let directory = root.join("corpus");
+    fs::create_dir(&directory).unwrap();
+    let control = ndjson(&[
+        json!({"meta": {"format": {"version": "3.1.0"}}}),
+        json!({"REJECT": true}),
+    ]);
+    let seeds = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| (format!("tutorial/seed-{i}"), bytes, true));
+    let controls = CONTROLS.map(|name| (name.to_owned(), &control, false));
+    let mut tests = Vec::new();
+    for (index, (name, bytes, seed)) in seeds.chain(controls).enumerate() {
+        let input = format!("{index}.ndjson");
+        fs::write(directory.join(&input), bytes).unwrap();
+        tests.push(json!({"name": name, "input": input, "seed_candidate": seed, "upstream": {"sha256": sha256(bytes.as_bytes())}}));
+    }
+    let catalog = json!({"arena_revision": "fixture", "tests": tests});
+    fs::write(directory.join("corpus.json"), catalog.to_string()).unwrap();
+    directory
+}
+
+/// Serves `/api/tags` and answers each `/api/generate` with the next reply;
+/// `ERROR` is an HTTP error.
+fn ollama(replies: Vec<&'static str>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let mut replies = replies.into_iter();
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let (mut request, mut length) = (String::new(), 0);
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.strip_prefix("Content-Length: ") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let (status, body) = if request.starts_with("GET /api/tags") {
+                (
+                    "200 OK",
+                    json!({"models": [{"name": ollama::DEFAULT_MODEL, "digest": "stub"}]}),
+                )
+            } else {
+                match replies.next().unwrap() {
+                    "ERROR" => ("500 Internal Server Error", json!({"error": "stub"})),
+                    reply => (
+                        "200 OK",
+                        json!({"done": true, "done_reason": "stop", "response": reply, "prompt_eval_count": 10, "eval_count": 3}),
+                    ),
+                }
+            };
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(response.as_bytes()).unwrap();
+        }
+    });
+    address
+}
+
+fn config(
+    root: &Path,
+    seeds: &[String],
+    arm: Arm,
+    requests: u64,
+    grow: bool,
+    address: String,
+) -> Config {
+    let (lean, nanoda) = checkers(root);
+    Config {
+        corpus: corpus(root, seeds),
+        group: "tutorial/".into(),
+        lean,
+        nanoda,
+        output: root.join("runs/run"),
+        arm,
+        requests,
+        seed: 1,
+        grow,
+        model: ollama::DEFAULT_MODEL.into(),
+        ollama: address,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(path).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn every_model_request_is_accounted_for() {
+    let root = tempfile::tempdir().unwrap();
+    let replies = vec![
+        r#"{"beta":"original"}"#,
+        r#"{"let":"original"}"#,
+        r#""original""#,
+        "not json",
+        r#"{"bvar":9}"#,
+        "ERROR",
+        r#"{"beta":"original"}"#,
+    ];
+    let config = config(
+        root.path(),
+        &[one_site()],
+        Arm::Typed,
+        7,
+        false,
+        ollama(replies),
+    );
+    let summary = fuzz::run(&config).unwrap();
+    let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 1, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
+    assert_eq!(summary["dispositions"], dispositions);
+    assert_eq!(
+        summary["verdicts"],
+        json!({"Accepted/Accepted/Accepted": 1, "Rejected/Accepted/Rejected": 1})
+    );
+    assert_eq!(
+        summary["kernel_errors"],
+        json!({"(kernel) type mismatch": 1})
+    );
+    assert_eq!(
+        (summary["admitted"].as_u64(), summary["corpus"].as_u64()),
+        (Some(0), Some(1))
+    );
+    assert_eq!(
+        (
+            summary["leads"].as_u64(),
+            summary["reproduced_leads"].as_u64()
+        ),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (
+            summary["prompt_tokens"].as_u64(),
+            summary["model_unchanged"].as_bool()
+        ),
+        (Some(60), Some(true))
+    );
+
+    let attempts = lines(&config.output.join("attempts.jsonl"));
+    assert_eq!(attempts.len(), 7);
+    assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt["parent"] == attempts[0]["parent"])
+    );
+    for attempt in &attempts[..2] {
+        let mutant = attempt["mutant"].as_str().unwrap();
+        assert!(
+            config
+                .output
+                .join(format!("inputs/{mutant}.ndjson"))
+                .exists()
+        );
+    }
+    let prompt = attempts[0]["prompt"].as_str().unwrap();
+    let prompt = fs::read_to_string(config.output.join(format!("prompts/{prompt}.txt"))).unwrap();
+    assert!(prompt.contains("local context"));
+    let calibration: Value =
+        serde_json::from_slice(&fs::read(config.output.join("calibration.json")).unwrap()).unwrap();
+    assert_eq!(calibration["seeds"][0]["admitted"], true);
+    assert_eq!(calibration["controls"].as_array().unwrap().len(), 7);
+    assert!(!config.output.join("work").exists());
+}
+
+#[test]
+fn accepted_random_mutants_grow_the_corpus() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(
+        root.path(),
+        &[one_site()],
+        Arm::Random,
+        12,
+        true,
+        String::new(),
+    );
+    let summary = fuzz::run(&config).unwrap();
+    assert_eq!(summary["requests"], 12);
+    assert!(summary["admitted"].as_u64().unwrap() > 0);
+    assert_eq!(
+        summary["corpus"].as_u64(),
+        summary["admitted"].as_u64().map(|admitted| admitted + 1)
+    );
+    assert_eq!(summary["prompt_tokens"], 0);
+    assert_eq!(
+        fs::read_dir(config.output.join("prompts")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_broken_oracle_stops_the_run_before_fuzzing() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(
+        root.path(),
+        &[one_site()],
+        Arm::Random,
+        1,
+        true,
+        String::new(),
+    );
+    script(
+        &root.path().join("bin/leanchecker"),
+        "echo 'Lean default kernel accepts the solution'",
+    );
+    let error = fuzz::run(&config).unwrap_err().to_string();
+    assert!(error.contains("oracle control"), "{error}");
+    assert!(!config.output.join("attempts.jsonl").exists());
+}
+
+#[test]
+fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
+    let visits = |arm, address: String| {
+        let root = tempfile::tempdir().unwrap();
+        let seeds = [one_site(), two_sites()];
+        let config = config(root.path(), &seeds, arm, 8, false, address);
+        fuzz::run(&config).unwrap();
+        let attempts = lines(&config.output.join("attempts.jsonl"));
+        let visit = |attempt: &Value| {
+            (
+                attempt["parent"].clone(),
+                attempt["site"].clone(),
+                attempt["seed"].clone(),
+            )
+        };
+        attempts.iter().map(visit).collect::<Vec<_>>()
+    };
+    let random = visits(Arm::Random, String::new());
+    let typed = visits(Arm::Typed, ollama(vec![r#""original""#; 8]));
+    assert_eq!(random.len(), 8);
+    assert_eq!(random, typed);
+    assert!(
+        random.iter().any(|visit| visit.0 != random[0].0),
+        "both seeds are visited"
+    );
+}

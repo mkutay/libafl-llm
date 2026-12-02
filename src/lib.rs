@@ -1,24 +1,28 @@
-//! Local mutation and differential checking of exported Lean core terms.
-//! Checker processes use LibAFL's command executor and observers.
+//! Local, context-aware LLM fuzzing of the Lean kernel.
+//!
+//! A LibAFL loop replaces one local subterm of an exported Lean declaration,
+//! using a random recipe or a local Ollama model, and checks every new export
+//! with the official Lean kernel, Nanoda and con-leche.
 
 #![cfg(unix)]
 
 pub mod arena;
+pub mod checkers;
+pub mod export;
+pub mod fuzz;
+pub mod mutator;
+pub mod ollama;
+mod process;
+pub mod recipe;
 
-mod artifacts;
+use sha2::{Digest, Sha256};
 
-use std::error::Error as StdError;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-use serde::{Deserialize, Serialize};
-
-pub type Result<T> = std::result::Result<T, Box<dyn StdError>>;
-
-/// How a checker process ended, before interpreting its output.
-/// The exit code and signal number are recorded separately.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Exited,
-    Signal,
-    Timeout,
+/// The lowercase hexadecimal SHA-256 of `bytes`.
+pub fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
