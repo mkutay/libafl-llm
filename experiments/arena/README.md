@@ -101,17 +101,9 @@ All checker outcomes remain separate. A null expectation stays null after checki
 
 <a id="calibrate-internal-reflexivity-witnesses"></a>
 
-## Replay archived fixed-site studies
+## Completed fixed-site studies
 
-The completed Boolean/list calibration, bounded combination batch and product/number calibration remain available for offline analysis. Their original [Boolean/list](witnesses-v1.json) and [product/number](witnesses-product-number-v1.json) fixtures describe the fixed occurrences and recipes. The former live collection commands were removed after the studies completed.
-
-The [archive registry](archived-studies-v1.json) binds the three original plan hashes. `arena analyze` checks those exact plans, reconstructs each saved edit and checks every recorded term and disposition in the frozen combination ledger. The plan hash binds the ledger's inventory; the former grammar generator is not re-enumerated. Replay verifies the original telescope, scope and expression references against the parent bytes. `kernel-coverage-analyze` reproduces the accepted direct/computed pair differences in the saved reports. This compatibility path recognizes the three registered archives, not independently created runs of the former commands.
-
-```sh
-cargo run --locked -- arena analyze --input-dir runs/archived-calibration
-cargo run --locked -- kernel-coverage-analyze \
-  --input-dir runs/archived-calibration --coverage-dir runs/archived-coverage
-```
+The saved Boolean/list and product/number calibrations and bounded combination batch contain their original inputs, recipes, observations and coverage reports. The general offline analyzers still verify their saved inputs and observations, but no longer regenerate their fixed-site edits or the pair-comparison section of the original coverage reports. Analyze copies to preserve those reports. The retired replay implementation and fixtures are preserved in commit `fc00866`.
 
 ## Measure and replay
 
@@ -128,7 +120,7 @@ cargo run --locked -- kernel-coverage-analyze \
 
 Coverage conversion runs LLVM tools on saved, hash-bound profiles, with no new checker processes. It requires at least two profiled repeats and the original instrumented Nanoda binary. It measures kind-0 code regions in `tc.rs`, `inductive.rs` and `quot.rs`, excluding parsing, adapter and other helper code. The study report uses the union of all selected original parents and common controls as `baseline_regions`; accepted/refused unions use actual Nanoda outcomes, including unknown-mutant refusals. A checking panic is not thereby classified as a semantic defect. Repeatability requires both identical reached sets and identical counter maps. Mapping warnings must be attributable to excluded dependencies.
 
-Both analysis commands run offline without checker binaries or LLVM tools. They validate bound records, inputs, configs and profiles; mutation replay also regenerates each local transformation from its saved parent. Missing/tampered evidence fails verification. Run output directories must be new; a partial checker run remains diagnostic evidence and is not silently resumed. Coverage conversion alone can resume a compatible partial archive. The separate coverage report is required for a coverage claim; the verdict report always has `native_coverage_measured: false`.
+Both analysis commands run offline without checker binaries or LLVM tools. They validate bound records, inputs, configs and profiles; scoped-mutation replay also regenerates each local transformation from its saved parent. Missing/tampered evidence fails verification. Run output directories must be new; a partial checker run remains diagnostic evidence and is not silently resumed. Coverage conversion alone can resume a compatible partial archive. The separate coverage report is required for a coverage claim; the verdict report always has `native_coverage_measured: false`.
 
 ## Offline import and verification
 

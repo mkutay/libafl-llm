@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    mutations::replay,
     process::{self, ProcessRecord},
     study::{self, Observation},
 };
@@ -400,7 +399,7 @@ fn indexed(output: &Path, entry: &Value) -> Result<Vec<u8>> {
 
 /// Verify archived tool output and profiles; no tools or target processes run.
 pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
-    let checker_report = validate_input(input)?;
+    validate_input(input)?;
     let plan: Value = serde_json::from_slice(&fs::read(output.join("plan.json"))?)?;
     if plan["schema"] != "kernel-coverage-v1"
         || plan["input_plan_sha256"] != sha256(&fs::read(input.join("plan.json"))?)
@@ -503,17 +502,6 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
         return Err("seed did not reach selected checking code".into());
     }
     let repeats = input_plan["repeats"].as_u64().ok_or("missing repeats")?;
-    let pair_reached = |name: &str, repeat: u64| {
-        let counts = observations
-            .get(&(name.to_owned(), repeat))
-            .ok_or("missing witness pair profile")?;
-        Ok(counts
-            .iter()
-            .filter(|(_, n)| **n > 0)
-            .map(|(r, _)| ids[r])
-            .collect())
-    };
-    let archived_pairs = replay::pairs(&input_plan, &checker_report, repeats, pair_reached)?;
     let mut rows = vec![];
     let mut all = BTreeSet::<usize>::new();
     let mut valid = BTreeSet::<usize>::new();
@@ -573,7 +561,7 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
         return Err("extra coverage observations".into());
     }
     write_json(&output.join("regions.json"), &catalog)?;
-    let mut report = json!({"schema":"kernel-study-coverage-report-v1","checks_passed":stable&&stable_counts&&parser_zero,
+    let report = json!({"schema":"kernel-study-coverage-report-v1","checks_passed":stable&&stable_counts&&parser_zero,
         "selected_files":FILES,"metric":"executed LLVM code regions by file, function and source coordinates; kind 0 only",
         "baseline_cases":baseline,"total_regions":catalog.len(),"baseline_regions":seed.len(),"union_regions":all.len(),
         "accepted_union_regions":valid.len(),"refused_union_regions":invalid.len(),
@@ -584,9 +572,6 @@ pub fn analyze(input: &Path, output: &Path) -> Result<Value> {
         "families":families.into_iter().map(|(family,regions)|(family,json!({"regions":regions.len(),"new_vs_baseline":regions.difference(&seed).count()}))).collect::<BTreeMap<_,_>>(),
         "profiles":index.len(),"new_target_executions":0,"indexed_llvm_tool_executions":2+3*index.len(),"observations":rows,
         "outcome_grouping":"actual Nanoda verdict; checking panics are refused, not automatically semantically invalid"});
-    if let Some(pairs) = archived_pairs {
-        report["witness_pairs"] = pairs;
-    }
     write_json(&output.join("report.json"), &report)?;
     Ok(report)
 }
