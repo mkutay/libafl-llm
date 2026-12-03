@@ -55,7 +55,7 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     script(&llvm.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     script(
         &bin.join("lean"),
-        "echo 'Lean (version 4.36.0, commit 449f629acee339523eabda960dce3b3f243b4ea2)'",
+        "echo 'Lean (version 4.36.0, commit 01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11)'",
     );
     script(
         &bin.join("leanchecker"),

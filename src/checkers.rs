@@ -21,7 +21,7 @@ use crate::{
 /// `leanchecker --brief-errors`: the `kernel-coverage` branch of
 /// <https://github.com/mkutay/lean4>. Its build also provides `leanchecker`
 /// and `con-leche`.
-pub const LEAN_REVISION: &str = "449f629acee339523eabda960dce3b3f243b4ea2";
+pub const LEAN_REVISION: &str = "01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11";
 pub const NANODA_REVISION: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 /// Checker names, in the order of [`Checked::verdicts`].
 pub const NAMES: [&str; 3] = ["official", "nanoda", "con-leche"];

@@ -14,7 +14,7 @@ The question is whether local context improves mutation per unit of inference co
 
 ## Setup
 
-Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `449f629acee339523eabda960dce3b3f243b4ea2`, which adds the `KERNEL_COVERAGE` build option and `leanchecker --brief-errors` to v4.36.0. Build it with Clang, including con-leche:
+Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11`, which adds the `KERNEL_COVERAGE` build option and `leanchecker --brief-errors` to v4.36.0. Build it with Clang, including con-leche:
 
 ```sh
 git clone --branch kernel-coverage https://github.com/mkutay/lean4
