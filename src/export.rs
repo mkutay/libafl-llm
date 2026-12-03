@@ -154,51 +154,91 @@ impl Graph {
         Ok(Some(bytes))
     }
 
-    /// The original subterm and its local context, as export tables: the
-    /// expected type, the binders in scope and the types of the constants used.
-    pub fn context(&self, site: &Site) -> Result<(Value, Value)> {
+    /// The original subterm and its local context, as Lean-like text: the
+    /// expected type, the binders in scope and the types of the constants
+    /// that the subterm and its type use. A variable bound outside the
+    /// subterm is written `#N`, its de Bruijn index at the site.
+    pub fn context(&self, site: &Site) -> Result<(String, String)> {
         let mut current = self.field("value")?;
         let mut binders = Vec::new();
         for step in &site.path {
-            let row = self.expr(current)?;
+            let row = &self.expr(current)?["lam"];
             if step == "lam.body" {
-                let name = self.name(row["lam"]["name"].as_u64().unwrap_or(0));
-                binders.push(json!({"name": name, "type": row["lam"]["type"]}));
+                binders.push((id_of(row, "name")?, id_of(row, "type")?));
             }
             current = self.child(current, step)?;
         }
-        let original = self.excerpt(&[current], 96)?;
-        let nearby = self.excerpt(&[current, site.ty], 160)?;
-        let constants: BTreeSet<u64> = nearby["expressions"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, row)| row["const"]["name"].as_u64())
-            .collect();
-        let mut roots = vec![site.ty];
-        roots.extend(binders.iter().filter_map(|binder| binder["type"].as_u64()));
-        let mut dependencies = Vec::new();
-        for (id, declaration) in constants
+        let original = self.render(current, 0, 1200)?;
+        let mut context = format!("Expected type: {}\n", self.render(site.ty, 0, 600)?);
+        if !binders.is_empty() {
+            context += "Bound variables, nearest first:\n";
+        }
+        let depth = binders.len();
+        for (i, (name, ty)) in binders.iter().enumerate().rev() {
+            // Binder i's type lies outside binders i and later, so its free
+            // variables are shifted to their index at the site.
+            let ty = self.render(*ty, (depth - i) as u64, 400)?;
+            context += &format!("#{} {} : {ty}\n", depth - 1 - i, self.binder(*name));
+        }
+        let mut constants = Vec::new();
+        for (id, declaration) in self
+            .constants(&[current, site.ty], 160)?
             .iter()
-            .filter_map(|id| Some((id, self.declarations.get(id)?)))
+            .filter_map(|id| Some((*id, self.declarations.get(id)?)))
             .take(12)
         {
-            if let Some(ty) = declaration["type"].as_u64() {
-                roots.push(ty);
-                let universes = &declaration["levelParams"];
-                dependencies.push(
-                    json!({"name": self.name(*id), "type": ty, "universe_params": universes}),
-                );
+            let params: Vec<String> = declaration["levelParams"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|name| Some(self.name(name.as_u64()?)))
+                .collect();
+            let universes = if params.is_empty() {
+                String::new()
+            } else {
+                format!(".{{{}}}", params.join(", "))
+            };
+            let ty = self.render(id_of(declaration, "type")?, 0, 400)?;
+            constants.push(format!("{}{universes} : {ty}\n", self.name(id)));
+        }
+        if !constants.is_empty() {
+            context += "Constants used:\n";
+            context += &constants.concat();
+        }
+        Ok((original, context))
+    }
+
+    /// Lean-like text for an expression, cut off after about `limit` bytes.
+    /// Variables bound outside it are written `#N`, with `shift` added to N.
+    pub fn render(&self, id: u64, shift: u64, limit: usize) -> Result<String> {
+        let mut printer = Printer {
+            graph: self,
+            bound: Vec::new(),
+            shift,
+            limit,
+            text: String::new(),
+            cut: false,
+        };
+        printer.expr(id, false)?;
+        Ok(printer.text)
+    }
+
+    /// The constants used by the expressions reachable from `roots`, visiting
+    /// at most `limit` expressions.
+    fn constants(&self, roots: &[u64], limit: usize) -> Result<BTreeSet<u64>> {
+        let (mut seen, mut constants) = (BTreeSet::new(), BTreeSet::new());
+        let mut pending = roots.to_vec();
+        while let Some(id) = pending.pop() {
+            if seen.len() == limit {
+                break;
+            }
+            if seen.insert(id) {
+                let row = self.expr(id)?;
+                constants.extend(row["const"]["name"].as_u64());
+                pending.extend(children(row));
             }
         }
-        let context = json!({
-            "expected_type": site.ty,
-            "binders": binders,
-            "dependencies": dependencies,
-            "tables": self.excerpt(&roots, 160)?,
-            "note": "Each binder type is in the scope where its binder is introduced; dependency types have their own universe parameters.",
-        });
-        Ok((original, context))
+        Ok(constants)
     }
 
     fn field(&self, name: &str) -> Result<u64> {
@@ -279,68 +319,6 @@ impl Graph {
         Ok(self.intern(row))
     }
 
-    /// The rows reachable from `roots`, keeping at most `limit` expressions.
-    fn excerpt(&self, roots: &[u64], limit: usize) -> Result<Value> {
-        let mut expressions = BTreeMap::new();
-        let mut names = BTreeSet::new();
-        let mut levels = BTreeSet::new();
-        let mut pending: Vec<u64> = roots.iter().rev().copied().collect();
-        let mut truncated = false;
-        while let Some(id) = pending.pop() {
-            if expressions.contains_key(&id) {
-                continue;
-            }
-            if expressions.len() == limit {
-                truncated = true;
-                break;
-            }
-            let row = self.expr(id)?;
-            for kind in ["lam", "forallE", "letE", "const"] {
-                names.extend(row[kind]["name"].as_u64());
-            }
-            names.extend(row["proj"]["typeName"].as_u64());
-            levels.extend(row["sort"].as_u64());
-            levels.extend(
-                row["const"]["us"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_u64),
-            );
-            pending.extend(children(row).into_iter().rev());
-            expressions.insert(id, row.clone());
-        }
-        let mut level_rows = BTreeMap::new();
-        let mut pending: Vec<u64> = levels.into_iter().collect();
-        while let Some(id) = pending.pop() {
-            let Some(row) = self.levels.get(&id) else {
-                continue;
-            };
-            if level_rows.insert(id, row.clone()).is_some() {
-                continue;
-            }
-            names.extend(row["param"].as_u64());
-            pending.extend(row["succ"].as_u64());
-            for key in ["max", "imax"] {
-                pending.extend(
-                    row[key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_u64),
-                );
-            }
-        }
-        let names: BTreeMap<u64, String> = names
-            .into_iter()
-            .filter(|id| *id != 0)
-            .map(|id| (id, self.name(id)))
-            .collect();
-        Ok(
-            json!({"roots": roots, "expressions": expressions, "names": names, "levels": level_rows, "truncated": truncated}),
-        )
-    }
-
     /// The dotted form of a name id; 0 is the anonymous name.
     fn name(&self, mut id: u64) -> String {
         let mut parts = Vec::new();
@@ -364,6 +342,184 @@ impl Graph {
         parts.reverse();
         parts.join(".")
     }
+
+    /// A binder's name without macro scopes; `x` if it is anonymous.
+    fn binder(&self, id: u64) -> String {
+        match self.name(id).split("._@").next() {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => "x".to_owned(),
+        }
+    }
+}
+
+/// Writes expressions as Lean-like text for prompts.
+struct Printer<'a> {
+    graph: &'a Graph,
+    /// The names of the binders entered so far, innermost last.
+    bound: Vec<String>,
+    /// Added to the index of a variable bound outside the expression.
+    shift: u64,
+    limit: usize,
+    text: String,
+    /// Whether the text reached the limit; nothing more is written then.
+    cut: bool,
+}
+
+impl Printer<'_> {
+    fn write(&mut self, text: &str) {
+        if !self.cut {
+            self.text += text;
+        }
+    }
+
+    /// Writes expression `id`, in parentheses if `atom` and it is not atomic.
+    fn expr(&mut self, id: u64, atom: bool) -> Result<()> {
+        if self.text.len() >= self.limit {
+            self.write("…");
+            self.cut = true;
+            return Ok(());
+        }
+        let row = self.graph.expr(id)?;
+        let (kind, node) = row
+            .as_object()
+            .and_then(|row| row.iter().next())
+            .ok_or("empty expression row")?;
+        let leaf = match kind.as_str() {
+            "bvar" => {
+                let index = node.as_u64().ok_or("invalid bound variable")?;
+                let depth = self.bound.len() as u64;
+                Some(match index.checked_sub(depth) {
+                    None => self.bound[(depth - 1 - index) as usize].clone(),
+                    Some(outside) => format!("#{}", outside + self.shift),
+                })
+            }
+            "sort" => Some(match self.level(node.as_u64().ok_or("invalid sort")?) {
+                level if level == "0" => "Prop".to_owned(),
+                level if level == "1" => "Type".to_owned(),
+                level => {
+                    let sort = format!("Sort {}", parenthesize(level));
+                    if atom { format!("({sort})") } else { sort }
+                }
+            }),
+            "const" => {
+                let levels: Vec<String> = node["us"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|level| Some(self.level(level.as_u64()?)))
+                    .collect();
+                let name = self.graph.name(id_of(node, "name")?);
+                Some(if levels.is_empty() {
+                    name
+                } else {
+                    format!("{name}.{{{}}}", levels.join(", "))
+                })
+            }
+            "natVal" => Some(
+                node.as_str()
+                    .map_or_else(|| node.to_string(), str::to_owned),
+            ),
+            "strVal" => Some(node.to_string()),
+            "mdata" => return self.expr(id_of(node, "expr")?, atom),
+            _ => None,
+        };
+        if let Some(leaf) = leaf {
+            self.write(&leaf);
+            return Ok(());
+        }
+        let wrap = atom && kind != "proj";
+        if wrap {
+            self.write("(");
+        }
+        match kind.as_str() {
+            "app" => {
+                let function = id_of(node, "fn")?;
+                let curried = self.graph.expr(function)?.get("app").is_some();
+                self.expr(function, !curried)?;
+                self.write(" ");
+                self.expr(id_of(node, "arg")?, true)?;
+            }
+            "lam" | "forallE" | "letE" => {
+                let name = self.graph.binder(id_of(node, "name")?);
+                let (open, close) = match kind.as_str() {
+                    "lam" => ("fun (", ") => "),
+                    "forallE" => ("∀ (", "), "),
+                    _ => ("let ", "; "),
+                };
+                self.write(&format!("{open}{name} : "));
+                self.expr(id_of(node, "type")?, false)?;
+                if kind == "letE" {
+                    self.write(" := ");
+                    self.expr(id_of(node, "value")?, false)?;
+                }
+                self.write(close);
+                self.bound.push(name);
+                self.expr(id_of(node, "body")?, false)?;
+                self.bound.pop();
+            }
+            "proj" => {
+                self.expr(id_of(node, "struct")?, true)?;
+                self.write(&format!(".{}", id_of(node, "idx")? + 1));
+            }
+            _ => return Err(format!("unknown expression kind {kind}").into()),
+        }
+        if wrap {
+            self.write(")");
+        }
+        Ok(())
+    }
+
+    /// A universe level: `0`, `u`, `u+1`, `max u v` or `imax u v`.
+    fn level(&self, mut id: u64) -> String {
+        let mut successors = 0;
+        while let Some(inner) = self
+            .graph
+            .levels
+            .get(&id)
+            .and_then(|row| row["succ"].as_u64())
+        {
+            successors += 1;
+            id = inner;
+        }
+        if id == 0 {
+            return successors.to_string();
+        }
+        let row = &self.graph.levels[&id];
+        let base = if let Some(name) = row["param"].as_u64() {
+            self.graph.name(name)
+        } else {
+            let (operator, pair) = match row.get("max") {
+                Some(pair) => ("max", pair),
+                None => ("imax", &row["imax"]),
+            };
+            let pair: Vec<String> = pair
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|level| Some(parenthesize(self.level(level.as_u64()?))))
+                .collect();
+            format!("{operator} {}", pair.join(" "))
+        };
+        match successors {
+            0 => base,
+            n => format!("{}+{n}", parenthesize(base)),
+        }
+    }
+}
+
+/// `text` in parentheses if it contains a space or a `+`.
+fn parenthesize(text: String) -> String {
+    if text.contains([' ', '+']) {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// The expression, name or index that `field` of `node` refers to.
+fn id_of(node: &Value, field: &str) -> Result<u64> {
+    let id = node[field].as_u64();
+    id.ok_or_else(|| format!("missing {field} in {node}").into())
 }
 
 /// The expression ids an expression row refers to.
@@ -472,19 +628,49 @@ mod tests {
     }
 
     #[test]
-    fn context_lists_the_expected_type_and_binders_in_order() {
+    fn context_names_bound_variables_by_their_index_at_the_site() {
         let graph = Graph::parse(&identity()).unwrap();
         let (original, context) = graph.context(&innermost(&graph)).unwrap();
-        assert_eq!(original["expressions"]["1"], json!({"bvar": 0}));
-        assert_eq!(context["expected_type"], 2);
+        assert_eq!(original, "#0");
         assert_eq!(
-            context["binders"],
-            json!([{"name": "α", "type": 0}, {"name": "a", "type": 1}])
+            context,
+            "Expected type: #1\nBound variables, nearest first:\n#0 a : #1\n#1 α : Type\n"
         );
-        assert_eq!(context["tables"]["truncated"], false);
         assert_eq!(
-            children(&json!({"proj": {"typeName": 1, "idx": 0, "struct": 7}})),
-            [7]
+            graph.render(4, 0, 100).unwrap(),
+            "∀ (α : Type), ∀ (a : α), α"
+        );
+        assert_eq!(
+            graph.render(6, 0, 100).unwrap(),
+            "fun (α : Type) => fun (a : α) => a"
+        );
+        assert_eq!(graph.render(6, 0, 5).unwrap(), "fun (α : …");
+    }
+
+    #[test]
+    fn rendering_covers_constants_levels_projections_and_literals() {
+        let rows = [
+            json!({"in": 1, "str": {"pre": 0, "str": "Prod"}}),
+            json!({"in": 2, "str": {"pre": 0, "str": "u"}}),
+            json!({"il": 1, "param": 2}),
+            json!({"il": 2, "succ": 1}),
+            json!({"il": 3, "max": [1, 2]}),
+            json!({"ie": 0, "const": {"name": 1, "us": [1, 2]}}),
+            json!({"ie": 1, "sort": 3}),
+            json!({"ie": 2, "natVal": "7"}),
+            json!({"ie": 3, "app": {"fn": 0, "arg": 1}}),
+            json!({"ie": 4, "app": {"fn": 3, "arg": 2}}),
+            json!({"ie": 5, "proj": {"typeName": 1, "idx": 0, "struct": 4}}),
+            json!({"ie": 6, "letE": {"name": 2, "type": 1, "value": 5, "body": 6, "nondep": false}}),
+            json!({"ie": 7, "bvar": 0}),
+            json!({"ie": 8, "letE": {"name": 2, "type": 1, "value": 5, "body": 7, "nondep": false}}),
+            json!({"def": {"name": 1, "type": 1, "value": 8}}),
+        ];
+        let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        let graph = Graph::parse(bytes.as_bytes()).unwrap();
+        assert_eq!(
+            graph.render(8, 0, 200).unwrap(),
+            "let u : Sort (max u (u+1)) := (Prod.{u, u+1} (Sort (max u (u+1))) 7).1; u"
         );
     }
 }

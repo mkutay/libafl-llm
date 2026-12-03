@@ -27,7 +27,6 @@ use libafl_bolts::{
     rands::{Rand, StdRand},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
     Result,
@@ -111,30 +110,29 @@ impl Attempt {
     }
 }
 
-/// The model prompt: the grammar, the original subterm and, for the typed
-/// arm, its local context.
-fn prompt(original: &Value, context: Option<&Value>, depth: u32) -> String {
+/// The model prompt: the goal, the grammar, the original subterm and, for the
+/// typed arm, its local context.
+fn prompt(original: &str, context: Option<&str>, depth: u32) -> String {
     let scope = match depth {
         0 => "No bound variables are in scope.".to_owned(),
         _ => format!(
-            "Bound variables 0 to {} are in scope; 0 is the nearest binder.",
+            "Bound variables #0 to #{} are in scope; #0 is the nearest binder.",
             depth - 1
         ),
     };
     let mut prompt = format!(
-        "You are mutating one subterm of the last declaration in a Lean 4 kernel export, to test the kernel's type checker. Reply with one JSON value and no prose, built from:\n\
+        "You are testing the Lean 4 kernel's type checker. Replace one subterm of a declaration with a different term of the same type; the kernel then checks the declaration again. The best replacement is well typed and makes the kernel do work that the original did not, such as reducing an application, unfolding a definition or deciding that two different terms are definitionally equal. An ill-typed replacement is simply rejected.\n\n\
+         Reply with one JSON value and no prose, built from:\n\
          - \"original\": the original subterm;\n\
-         - {{\"bvar\": N}}: the bound variable N;\n\
+         - {{\"bvar\": N}}: the bound variable #N;\n\
          - {{\"app\": [F, A]}}: F applied to A;\n\
-         - {{\"beta\": E}}: (fun x : T => x) E, where T is the subterm's expected type;\n\
+         - {{\"beta\": E}}: (fun x : T => x) E, where T is the subterm's type;\n\
          - {{\"let\": E}}: let x : T := E; x.\n\
-         {scope} Use at most two operators above any leaf. Prefer a term that differs from the original and makes the kernel work; it may be ill-typed.\n\n\
-         The original subterm, as export tables whose expressions, names and universe levels refer to each other by id:\n{original}\n"
+         Use at most two operators above any leaf. {scope}\n\n\
+         The original subterm:\n{original}\n"
     );
     if let Some(context) = context {
-        prompt += &format!(
-            "\nIts local context in the same form: the expected type, the binders in scope from outermost to innermost, and the types of the constants it uses:\n{context}\n"
-        );
+        prompt += &format!("\nIts local context:\n{context}");
     }
     prompt
 }
@@ -199,7 +197,7 @@ impl Local {
         let (original, context) = graph.context(&attempt.site)?;
         let prompt = prompt(
             &original,
-            (self.arm == Arm::Typed).then_some(&context),
+            (self.arm == Arm::Typed).then_some(context.as_str()),
             depth,
         );
         let hash = sha256(prompt.as_bytes());
@@ -309,23 +307,21 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
     fn only_the_typed_arm_sees_the_context() {
-        let original = json!({"expressions": {"1": {"bvar": 0}}});
-        let context = json!({"expected_type": 2});
-        let minimal = prompt(&original, None, 2);
-        let typed = prompt(&original, Some(&context), 2);
+        let context = "Expected type: #1\n#0 a : #1\n#1 α : Type\n";
+        let minimal = prompt("#0", None, 2);
+        let typed = prompt("#0", Some(context), 2);
         assert!(
             typed.starts_with(&minimal),
             "the arms share instructions and subterm"
         );
         assert!(!minimal.contains("local context"));
-        assert!(typed.contains(r#"{"expected_type":2}"#));
-        assert!(minimal.contains("Bound variables 0 to 1 are in scope"));
-        assert!(prompt(&original, None, 0).contains("No bound variables are in scope"));
+        assert!(typed.ends_with(context));
+        assert!(minimal.contains("The original subterm:\n#0\n"));
+        assert!(minimal.contains("Bound variables #0 to #1 are in scope"));
+        assert!(prompt("#0", None, 0).contains("No bound variables are in scope"));
     }
 }
