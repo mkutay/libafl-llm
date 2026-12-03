@@ -17,10 +17,11 @@ use crate::{
     sha256,
 };
 
-/// Lean 4.36.0 with the `KERNEL_COVERAGE` build option: the `kernel-coverage`
-/// branch of <https://github.com/mkutay/lean4>. Its build also provides
-/// `leanchecker` and `con-leche`.
-pub const LEAN_REVISION: &str = "ed26c192b1edf4d85239958807da96df1207116a";
+/// Lean 4.36.0 with the `KERNEL_COVERAGE` build option and
+/// `leanchecker --brief-errors`: the `kernel-coverage` branch of
+/// <https://github.com/mkutay/lean4>. Its build also provides `leanchecker`
+/// and `con-leche`.
+pub const LEAN_REVISION: &str = "449f629acee339523eabda960dce3b3f243b4ea2";
 pub const NANODA_REVISION: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 /// Checker names, in the order of [`Checked::verdicts`].
 pub const NAMES: [&str; 3] = ["official", "nanoda", "con-leche"];
@@ -131,7 +132,8 @@ impl Checkers {
         self.profiler.clear(dir)?;
         let official = process::run(
             &self.programs[0],
-            &["--from-export", "input.ndjson"],
+            // Pretty-printing a rejection would reach kernel code that checking did not.
+            &["--from-export", "--brief-errors", "input.ndjson"],
             &[("LLVM_PROFILE_FILE", coverage::PROFILE)],
             dir,
             self.timeout,

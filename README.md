@@ -14,7 +14,7 @@ The question is whether local context improves mutation per unit of inference co
 
 ## Setup
 
-Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `ed26c192b1edf4d85239958807da96df1207116a`, which adds the `KERNEL_COVERAGE` build option to v4.36.0. Build it with Clang, including con-leche:
+Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `449f629acee339523eabda960dce3b3f243b4ea2`, which adds the `KERNEL_COVERAGE` build option and `leanchecker --brief-errors` to v4.36.0. Build it with Clang, including con-leche:
 
 ```sh
 git clone --branch kernel-coverage https://github.com/mkutay/lean4
@@ -61,7 +61,7 @@ Each request then picks the next corpus entry and one of its edit sites, asks th
 ## Limits
 
 - An edit replaces the value of a leading lambda body, paired with the declared type's forall, or of a `let`. The grammar is the original subterm, a bound variable, an application, and identity wrappers (`beta`, `let`) at the site's expected type, at most two operators deep. The walker does not infer arbitrary internal types.
-- Coverage is LLVM region coverage of the official kernel's C++ sources and headers under `src/kernel/`: code regions, not branches, and not Nanoda or con-leche. It counts kernel code whichever Lean code calls it: declaration checking, but also the export parser, the replay's own checks and, when the official kernel rejects an export, the pretty-printing of its error. The last makes new regions from rejected exports overstate checking, so corpus growth and the primary measure use accepted exports only.
+- Coverage is LLVM region coverage of the official kernel's C++ sources and headers under `src/kernel/`: code regions, not branches, and not Nanoda or con-leche. It counts kernel code whichever Lean code calls it: declaration checking, but also the export parser and the replay's own checks. `leanchecker` runs with `--brief-errors`, which reports a rejection by the first line of its error, because pretty-printing the error would also reach kernel code. Corpus growth and the primary measure use accepted exports only.
 - A checker that is stopped at its deadline leaves partial counts (continuous mode), which can claim a region it did not reach. Partial counts are recorded but neither admit an export nor count as new regions.
 - Verdicts stay distinct: acceptance, typed rejection, parse error, unsupported input, Nanoda checking panic (how Nanoda refuses an ill-typed term), signal and timeout. A lead or a panic is not by itself a kernel bug, and agreement does not prove soundness.
 - Arena labels apply to the original exports only. A mutant's verdict is unknown until it is observed.

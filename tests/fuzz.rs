@@ -55,12 +55,13 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     script(&llvm.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     script(
         &bin.join("lean"),
-        "echo 'Lean (version 4.36.0, commit ed26c192b1edf4d85239958807da96df1207116a)'",
+        "echo 'Lean (version 4.36.0, commit 449f629acee339523eabda960dce3b3f243b4ea2)'",
     );
     script(
         &bin.join("leanchecker"),
         &format!(
             r#"{PROFILE}
+[ "$2" = --brief-errors ] || exit 2
 if tail -n 1 input.ndjson | grep -qx '{{'; then echo 'uncaught exception: Invalid JSON' >&2; exit 1; fi
 if grep -q -e REJECT -e letE input.ndjson; then printf "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n"; exit 1; fi
 echo 'Lean default kernel accepts the solution'"#

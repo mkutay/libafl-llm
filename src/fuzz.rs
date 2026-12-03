@@ -327,9 +327,8 @@ fn calibrate(
 /// Counts dispositions, verdicts, kernel errors, coverage, tokens and time.
 ///
 /// New regions are those reached beyond the seeds by runs that the official
-/// kernel accepted. When it rejects an export, `leanchecker` pretty-prints the
-/// error, which reaches kernel utilities too, so regions that rejected runs
-/// add are counted separately.
+/// kernel accepted. Regions that only rejected runs reach are counted
+/// separately.
 fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> Value {
     let mut dispositions = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
