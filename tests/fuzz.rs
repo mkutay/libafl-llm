@@ -258,7 +258,7 @@ fn every_model_request_is_accounted_for() {
     );
     // The seed reaches one region; the accepted beta mutant adds `app` and
     // the rejected let mutant `letE`.
-    let coverage = json!({"kernel_regions": 3, "seed_regions": 1, "new_regions": 2, "new_regions_official_accepted": 1, "partial_runs": 0});
+    let coverage = json!({"kernel_regions": 3, "seed_regions": 1, "new_regions": 1, "new_regions_only_rejected": 1, "partial_runs": 0});
     assert_eq!(summary["coverage"], coverage);
     assert_eq!(
         (

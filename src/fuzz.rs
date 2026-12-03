@@ -325,15 +325,16 @@ fn calibrate(
 }
 
 /// Counts dispositions, verdicts, kernel errors, coverage, tokens and time.
-/// New regions are those that completed runs reached beyond the seeds. When
-/// the official kernel rejects an export, `leanchecker` pretty-prints the
-/// error, which reaches kernel utilities as well; runs that the official
-/// kernel accepts are counted on their own too.
+///
+/// New regions are those reached beyond the seeds by runs that the official
+/// kernel accepted. When it rejects an export, `leanchecker` pretty-prints the
+/// error, which reaches kernel utilities too, so regions that rejected runs
+/// add are counted separately.
 fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> Value {
     let mut dispositions = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
     let mut kernel_errors = BTreeMap::new();
-    let (mut reached, mut accepted, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
+    let (mut accepted, mut rejected, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
     let (mut tokens, mut request_seconds, mut checker_seconds) = ([0; 2], 0.0, 0.0);
     for attempt in attempts {
         *dispositions.entry(attempt.disposition).or_insert(0) += 1;
@@ -354,10 +355,12 @@ fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> 
             checker_seconds += checked.seconds.iter().sum::<f64>();
             match &checked.coverage {
                 Some(coverage) if coverage.complete => {
+                    let reached = if checked.verdicts[0] == Verdict::Accepted {
+                        &mut accepted
+                    } else {
+                        &mut rejected
+                    };
                     reached.extend(&coverage.regions);
-                    if checked.verdicts[0] == Verdict::Accepted {
-                        accepted.extend(&coverage.regions);
-                    }
                 }
                 _ => partial += 1,
             }
@@ -372,8 +375,8 @@ fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> 
         "coverage": {
             "kernel_regions": regions,
             "seed_regions": baseline.len(),
-            "new_regions": reached.difference(baseline).count(),
-            "new_regions_official_accepted": accepted.difference(baseline).count(),
+            "new_regions": accepted.difference(baseline).count(),
+            "new_regions_only_rejected": rejected.difference(baseline).filter(|r| !accepted.contains(r)).count(),
             "partial_runs": partial,
         },
         "prompt_tokens": tokens[0],
