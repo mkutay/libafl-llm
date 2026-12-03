@@ -2,7 +2,7 @@
 
 Local, context-aware LLM fuzzing of the Lean kernel, written in Rust with [LibAFL](https://github.com/AFLplusplus/LibAFL).
 
-Each request replaces one local subterm of an exported Lean declaration. The replacement comes from a random sampler or from [Gemma 4](https://ollama.com/library/gemma4) running locally under [Ollama](https://ollama.com/). The model sees either the original subterm or, in addition, its expected type, the binders in scope and the types of the constants it uses. Every new export is checked by the official Lean kernel, [Nanoda](https://github.com/ammkrn/nanoda_lib) and con-leche. The starting exports come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena) and are vendored in [`arena/`](arena/README.md).
+Each request replaces one local subterm of an exported Lean declaration. The replacement comes from a random sampler or from [Gemma 4](https://ollama.com/library/gemma4) running locally under [Ollama](https://ollama.com/). The model sees either the original subterm or, in addition, its expected type, the binders in scope and the types of the constants it uses. Every new export is checked by the official Lean kernel, [Nanoda](https://github.com/ammkrn/nanoda_lib) and con-leche, and the official kernel's region coverage is measured. The starting exports come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena) and are vendored in [`arena/`](arena/README.md).
 
 The question is whether local context improves mutation per unit of inference cost. The three arms share one edit grammar and one request budget:
 
@@ -14,7 +14,16 @@ The question is whether local context improves mutation per unit of inference co
 
 ## Setup
 
-Install Rust 1.93.1 or newer on Unix, and Lean **4.36.0** (revision `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`), whose `bin/` holds `lean`, `leanchecker` and `con-leche`. Build the pinned Nanoda adapter ([guide](nanoda/README.md)) and, for the model arms, install Ollama:
+Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `ed26c192b1edf4d85239958807da96df1207116a`, which adds the `KERNEL_COVERAGE` build option to v4.36.0. Build it with Clang, including con-leche:
+
+```sh
+git clone --branch kernel-coverage https://github.com/mkutay/lean4
+cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON
+make -C lean4/build/release -j"$(nproc || sysctl -n hw.logicalcpu)"
+make -C lean4/build/release/stage1 con-leche
+```
+
+`lean4/build/release/stage1/bin/` then holds `lean`, `leanchecker` and `con-leche`. The coverage tools are the `llvm-profdata` and `llvm-cov` that match that Clang; on macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`. Build the pinned Nanoda adapter ([guide](nanoda/README.md)) and, for the model arms, install Ollama:
 
 ```sh
 cargo build --release --locked
@@ -26,8 +35,9 @@ ollama pull gemma4:12b-it-q4_K_M && ollama serve   # model arms only
 
 ```sh
 cargo run --release --locked -- fuzz --arm typed \
-  --lean /path/to/lean-4.36.0/bin/lean \
+  --lean lean4/build/release/stage1/bin/lean \
   --nanoda nanoda/target/release/nanoda-probe \
+  --llvm "$(dirname "$(xcrun --find llvm-cov)")" \
   --output runs/typed --requests 100
 ```
 
@@ -35,22 +45,24 @@ Run `cargo run -- --help` for the options. To compare arms, give them the same `
 
 Before fuzzing, the run checks the Arena seeds and controls: each seed that has an edit site must be accepted by all three checkers, six Arena negatives must be refused by all, and a malformed export must be a parse error everywhere. Otherwise it stops.
 
-Each request then picks the next corpus entry and one of its edit sites, asks the arm for a replacement and applies it. A new export is checked by all three checkers. With `--grow true`, exports that all three accept join the corpus. Acceptance disagreements and unexplained outcomes are *leads*, and each is checked twice more.
+Each request then picks the next corpus entry and one of its edit sites, asks the arm for a replacement and applies it. A new export is checked by all three checkers, and the official checker's coverage profile is converted into the kernel regions it reached. With `--grow true`, an export joins the corpus when all three checkers accept it and it reaches a kernel region that no corpus entry reached. Acceptance disagreements and unexplained outcomes are *leads*, and each is checked twice more.
 
 ## Output
 
 `--output` must be a new directory. It receives:
 
-- `run.json`: configuration, model digest, checker binaries and their hashes.
-- `calibration.json`: verdicts for every seed and control.
-- `attempts.jsonl`: one line per request, with its parent, site, seed, prompt, model reply, tokens, recipe, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), mutant hash and verdicts.
+- `run.json`: configuration, model digest, checker binaries, the kernel library and LLVM tools, and their hashes.
+- `calibration.json`: verdicts and coverage for every seed and control.
+- `attempts.jsonl`: one line per request, with its parent, site, seed, prompt, model reply, tokens, recipe, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), mutant hash, verdicts and coverage.
+- `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.
-- `leads.json` and `summary.json`: the leads with their repeat checks, and the totals.
+- `leads.json` and `summary.json`: the leads with their repeat checks, and the totals. Coverage totals are the kernel's regions, those the seeds reach, those that completed runs reach beyond the seeds, the same for runs the official kernel accepts, and the number of runs that left only partial or no counts.
 
 ## Limits
 
 - An edit replaces the value of a leading lambda body, paired with the declared type's forall, or of a `let`. The grammar is the original subterm, a bound variable, an application, and identity wrappers (`beta`, `let`) at the site's expected type, at most two operators deep. The walker does not infer arbitrary internal types.
-- The loop is not guided by coverage. It admits exports that all checkers accept.
+- Coverage is LLVM region coverage of the official kernel's C++ sources and headers under `src/kernel/`: code regions, not branches, and not Nanoda or con-leche. It counts kernel code whichever Lean code calls it: declaration checking, but also the export parser, the replay's own checks and, when the official kernel rejects an export, the pretty-printing of its error. The last makes new regions from rejected exports overstate checking. Corpus growth uses accepted exports only.
+- A checker that is stopped at its deadline leaves partial counts (continuous mode), which can claim a region it did not reach. Partial counts are recorded but neither admit an export nor count as new regions.
 - Verdicts stay distinct: acceptance, typed rejection, parse error, unsupported input, Nanoda checking panic (how Nanoda refuses an ill-typed term), signal and timeout. A lead or a panic is not by itself a kernel bug, and agreement does not prove soundness.
 - Arena labels apply to the original exports only. A mutant's verdict is unknown until it is observed.
 - Each checker process has a 10-second deadline by default. Output size and descendant processes are not bounded.
@@ -63,4 +75,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Unit tests live in their modules and integration tests in `tests/`. The tests use stub checkers and a stub Ollama server, so they need neither Lean nor Ollama.
+Unit tests live in their modules and integration tests in `tests/`. The tests use stub checkers, stub LLVM tools and a stub Ollama server, so they need neither Lean, LLVM nor Ollama.

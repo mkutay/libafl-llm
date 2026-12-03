@@ -1,6 +1,7 @@
 //! The official Lean kernel and the Nanoda and con-leche checkers.
 
 use std::{
+    env::consts::DLL_SUFFIX,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -10,13 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Result,
+    Result, canonical,
+    coverage::{self, Coverage, Profiler},
     process::{self, Outcome, Record},
     sha256,
 };
 
-/// Lean 4.36.0, whose distribution also provides `leanchecker` and `con-leche`.
-pub const LEAN_REVISION: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
+/// Lean 4.36.0 with the `KERNEL_COVERAGE` build option: the `kernel-coverage`
+/// branch of <https://github.com/mkutay/lean4>. Its build also provides
+/// `leanchecker` and `con-leche`.
+pub const LEAN_REVISION: &str = "ed26c192b1edf4d85239958807da96df1207116a";
 pub const NANODA_REVISION: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 /// Checker names, in the order of [`Checked::verdicts`].
 pub const NAMES: [&str; 3] = ["official", "nanoda", "con-leche"];
@@ -50,6 +54,8 @@ pub struct Checked {
     /// The official kernel's `(kernel) …` error line when it rejects the export.
     pub kernel_error: Option<String>,
     pub seconds: [f64; 3],
+    /// The official kernel's coverage; absent when a stopped run left no profile.
+    pub coverage: Option<Coverage>,
 }
 
 impl Checked {
@@ -78,26 +84,34 @@ impl Checked {
 pub struct Checkers {
     programs: [PathBuf; 3],
     timeout: Duration,
+    pub profiler: Profiler,
 }
 
 impl Checkers {
-    /// Finds `leanchecker` and `con-leche` beside `lean` and requires the pinned revisions.
-    pub fn new(lean: &Path, nanoda: &Path, timeout: Duration) -> Result<Self> {
-        let lean = fs::canonicalize(lean)?;
+    /// Finds `leanchecker`, `con-leche` and the kernel library beside `lean`,
+    /// requires the pinned revisions and reads coverage with the LLVM tools in `llvm`.
+    pub fn new(lean: &Path, nanoda: &Path, llvm: &Path, timeout: Duration) -> Result<Self> {
+        let lean = canonical(lean)?;
         let bin = lean.parent().ok_or("lean has no parent directory")?;
         let programs = [
-            bin.join("leanchecker"),
-            fs::canonicalize(nanoda)?,
-            bin.join("con-leche"),
+            canonical(&bin.join("leanchecker"))?,
+            canonical(nanoda)?,
+            canonical(&bin.join("con-leche"))?,
         ];
+        let library = bin.join(format!("../lib/lean/libleanshared{DLL_SUFFIX}"));
         let scratch = tempfile::tempdir()?;
         for (program, revision) in [(&lean, LEAN_REVISION), (&programs[1], NANODA_REVISION)] {
-            let version = process::run(program, &["--version"], scratch.path(), timeout)?;
+            let version = process::run(program, &["--version"], &[], scratch.path(), timeout)?;
             if version.exit_code != Some(0) || !version.stdout.contains(revision) {
                 return Err(format!("{} is not at revision {revision}", program.display()).into());
             }
         }
-        Ok(Self { programs, timeout })
+        let profiler = Profiler::new(llvm, &library)?;
+        Ok(Self {
+            programs,
+            timeout,
+            profiler,
+        })
     }
 
     /// The path and SHA-256 of each checker binary.
@@ -114,28 +128,35 @@ impl Checkers {
     pub fn check(&self, export: &[u8], dir: &Path) -> Result<Checked> {
         fs::write(dir.join("input.ndjson"), export)?;
         fs::write(dir.join("nanoda.json"), NANODA_CONFIG)?;
+        self.profiler.clear(dir)?;
+        let official = process::run(
+            &self.programs[0],
+            &["--from-export", "input.ndjson"],
+            &[("LLVM_PROFILE_FILE", coverage::PROFILE)],
+            dir,
+            self.timeout,
+        )?;
+        let coverage = self
+            .profiler
+            .read(dir, official.outcome == Outcome::Exited)?;
         let runs = [
-            process::run(
-                &self.programs[0],
-                &["--from-export", "input.ndjson"],
-                dir,
-                self.timeout,
-            )?,
-            process::run(&self.programs[1], &["nanoda.json"], dir, self.timeout)?,
+            official,
+            process::run(&self.programs[1], &["nanoda.json"], &[], dir, self.timeout)?,
             process::run(
                 &self.programs[2],
                 &["--verified", "--jobs=1", "input.ndjson"],
+                &[],
                 dir,
                 self.timeout,
             )?,
         ];
         let verdicts = [0, 1, 2].map(|i| verdict(NAMES[i], &runs[i]));
-        let official = &runs[0].stdout;
+        let stdout = &runs[0].stdout;
         let kernel_error = (verdicts[0] == Verdict::Rejected).then(|| {
-            official
+            stdout
                 .lines()
                 .find(|line| line.starts_with("(kernel)"))
-                .or_else(|| official.lines().next())
+                .or_else(|| stdout.lines().next())
                 .unwrap_or_default()
                 .to_owned()
         });
@@ -143,6 +164,7 @@ impl Checkers {
             verdicts,
             kernel_error,
             seconds: runs.map(|run| run.seconds),
+            coverage,
         })
     }
 }
@@ -245,6 +267,7 @@ mod tests {
             verdicts,
             kernel_error: None,
             seconds: [0.0; 3],
+            coverage: None,
         };
         assert!(checked([Accepted; 3]).accepted());
         assert!(!checked([Accepted; 3]).lead());

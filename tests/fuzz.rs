@@ -1,6 +1,7 @@
 //! End-to-end campaigns with stub checkers and a stub Ollama server.
 
 use std::{
+    env::consts::DLL_SUFFIX,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -25,6 +26,14 @@ const CONTROLS: [&str; 6] = [
     "tutorial/019_tut06_bad01",
 ];
 
+/// The stub kernel's profile: three regions, one that every run reaches, one
+/// for exports with an `app` and one for exports with a `letE`. The raw
+/// profile is an `llvm-cov export`, which the stub `llvm-profdata` copies and
+/// the stub `llvm-cov` prints.
+const PROFILE: &str = r#"app=0; grep -q '"app"' input.ndjson && app=1
+lete=0; grep -q letE input.ndjson && lete=1
+printf '{"data":[{"functions":[{"name":"check","filenames":["/src/kernel/type_checker.cpp"],"regions":[[1,1,1,9,1,0,0,0],[2,1,2,9,%s,0,0,0],[3,1,3,9,%s,0,0,0]]}]}]}' $app $lete > "$(echo "$LLVM_PROFILE_FILE" | sed 's/%c//')""#;
+
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -33,18 +42,29 @@ fn script(path: &Path, body: &str) {
 /// Stub checkers: a malformed last row is a parse error and `REJECT` is
 /// refused by all three. The official kernel and con-leche also reject any
 /// `letE`, which Nanoda accepts, so let-wrapped mutants are disagreements.
-fn checkers(root: &Path) -> (PathBuf, PathBuf) {
+/// Returns `lean`, `nanoda` and the LLVM directory.
+fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let bin = root.join("bin");
-    fs::create_dir(&bin).unwrap();
+    let llvm = root.join("llvm");
+    let lib = root.join("lib/lean");
+    for directory in [&bin, &llvm, &lib] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(lib.join(format!("libleanshared{DLL_SUFFIX}")), "").unwrap();
+    script(&llvm.join("llvm-profdata"), r#"cp "$3" "$5""#);
+    script(&llvm.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     script(
         &bin.join("lean"),
-        "echo 'Lean (version 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9)'",
+        "echo 'Lean (version 4.36.0, commit ed26c192b1edf4d85239958807da96df1207116a)'",
     );
     script(
         &bin.join("leanchecker"),
-        r#"if tail -n 1 input.ndjson | grep -qx '{'; then echo 'uncaught exception: Invalid JSON' >&2; exit 1; fi
+        &format!(
+            r#"{PROFILE}
+if tail -n 1 input.ndjson | grep -qx '{{'; then echo 'uncaught exception: Invalid JSON' >&2; exit 1; fi
 if grep -q -e REJECT -e letE input.ndjson; then printf "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n"; exit 1; fi
-echo 'Lean default kernel accepts the solution'"#,
+echo 'Lean default kernel accepts the solution'"#
+        ),
     );
     script(
         &bin.join("con-leche"),
@@ -60,7 +80,7 @@ echo 'NANODA_PROBE parsed'
 if grep -q REJECT input.ndjson; then echo 'NANODA_PROBE checking_panic'; exit 20; fi
 echo 'NANODA_PROBE accepted'"#,
     );
-    (bin.join("lean"), bin.join("nanoda"))
+    (bin.join("lean"), bin.join("nanoda"), llvm)
 }
 
 /// Export rows as ndjson.
@@ -176,12 +196,13 @@ fn config(
     grow: bool,
     address: String,
 ) -> Config {
-    let (lean, nanoda) = checkers(root);
+    let (lean, nanoda, llvm) = checkers(root);
     Config {
         corpus: corpus(root, seeds),
         group: "tutorial/".into(),
         lean,
         nanoda,
+        llvm,
         output: root.join("runs/run"),
         arm,
         requests,
@@ -235,6 +256,10 @@ fn every_model_request_is_accounted_for() {
         (summary["admitted"].as_u64(), summary["corpus"].as_u64()),
         (Some(0), Some(1))
     );
+    // The seed reaches one region; the accepted beta mutant adds `app` and
+    // the rejected let mutant `letE`.
+    let coverage = json!({"kernel_regions": 3, "seed_regions": 1, "new_regions": 2, "new_regions_official_accepted": 1, "partial_runs": 0});
+    assert_eq!(summary["coverage"], coverage);
     assert_eq!(
         (
             summary["leads"].as_u64(),
@@ -274,11 +299,18 @@ fn every_model_request_is_accounted_for() {
         serde_json::from_slice(&fs::read(config.output.join("calibration.json")).unwrap()).unwrap();
     assert_eq!(calibration["seeds"][0]["admitted"], true);
     assert_eq!(calibration["controls"].as_array().unwrap().len(), 7);
+    let regions: Value =
+        serde_json::from_slice(&fs::read(config.output.join("regions.json")).unwrap()).unwrap();
+    assert_eq!(
+        regions[1],
+        json!(["type_checker.cpp", "check", [2, 1, 2, 9]])
+    );
+    assert_eq!(attempts[0]["checked"]["coverage"]["regions"], json!([0, 1]));
     assert!(!config.output.join("work").exists());
 }
 
 #[test]
-fn accepted_random_mutants_grow_the_corpus() {
+fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let root = tempfile::tempdir().unwrap();
     let config = config(
         root.path(),
@@ -290,10 +322,12 @@ fn accepted_random_mutants_grow_the_corpus() {
     );
     let summary = fuzz::run(&config).unwrap();
     assert_eq!(summary["requests"], 12);
-    assert!(summary["admitted"].as_u64().unwrap() > 0);
+    // Every accepted mutant reaches the `app` region, so only the first is new.
+    let accepted = summary["verdicts"]["Accepted/Accepted/Accepted"].as_u64();
+    assert!(accepted.unwrap() > 1, "{summary}");
     assert_eq!(
-        summary["corpus"].as_u64(),
-        summary["admitted"].as_u64().map(|admitted| admitted + 1)
+        (summary["admitted"].as_u64(), summary["corpus"].as_u64()),
+        (Some(1), Some(2))
     );
     assert_eq!(summary["prompt_tokens"], 0);
     assert_eq!(
@@ -315,7 +349,7 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
     );
     script(
         &root.path().join("bin/leanchecker"),
-        "echo 'Lean default kernel accepts the solution'",
+        &format!("{PROFILE}\necho 'Lean default kernel accepts the solution'"),
     );
     let error = fuzz::run(&config).unwrap_err().to_string();
     assert!(error.contains("oracle control"), "{error}");

@@ -8,12 +8,14 @@ use libafl_llm::{
 
 const USAGE: &str = "\
 Usage:
-  libafl-llm fuzz --arm random|minimal|typed --lean PATH --nanoda PATH --output NEW_DIR
-                  [--corpus DIR] [--group PREFIX] [--requests N] [--seed N] [--grow true|false]
-                  [--model NAME] [--ollama HOST:PORT] [--timeout-ms N]
+  libafl-llm fuzz --arm random|minimal|typed --lean PATH --nanoda PATH --llvm DIR
+                  --output NEW_DIR [--corpus DIR] [--group PREFIX] [--requests N] [--seed N]
+                  [--grow true|false] [--model NAME] [--ollama HOST:PORT] [--timeout-ms N]
 
 fuzz: check the Arena seeds and oracle controls, then replace one local subterm per
-request and check every new export with the official Lean kernel, Nanoda and con-leche.
+request, check every new export with the official Lean kernel, Nanoda and con-leche,
+and measure the official kernel's region coverage. --lean must come from a
+KERNEL_COVERAGE build; --llvm holds the matching llvm-profdata and llvm-cov.
 
 Defaults: --corpus arena/corpus --group tutorial/ --requests 100 --seed 1 --grow true
           --model gemma4:12b-it-q4_K_M --ollama 127.0.0.1:11434 --timeout-ms 10000";
@@ -42,6 +44,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     "--arm",
                     "--lean",
                     "--nanoda",
+                    "--llvm",
                     "--output",
                     "--corpus",
                     "--group",
@@ -57,6 +60,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 arm: flags.required("--arm")?.parse()?,
                 lean: flags.required("--lean")?.into(),
                 nanoda: flags.required("--nanoda")?.into(),
+                llvm: flags.required("--llvm")?.into(),
                 output: flags.required("--output")?.into(),
                 corpus: flags.or("--corpus", "arena/corpus").into(),
                 group: flags.or("--group", "tutorial/").into(),
@@ -68,10 +72,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 timeout: Duration::from_millis(flags.or("--timeout-ms", "10000").parse()?),
             })?;
             println!(
-                "{} requests, {} checked, {} admitted, {} leads ({} reproduced)",
+                "{} requests, {} checked, {} admitted, {} new kernel regions, {} leads ({} reproduced)",
                 summary["requests"],
                 summary["dispositions"]["checked"].as_u64().unwrap_or(0),
                 summary["admitted"],
+                summary["coverage"]["new_regions"],
                 summary["leads"],
                 summary["reproduced_leads"]
             );

@@ -2,15 +2,16 @@
 //!
 //! Each iteration takes the next corpus entry, picks one of its sites, asks
 //! the arm for one replacement and checks a new export with all three
-//! checkers. Exports that every checker accepts join the corpus. Acceptance
-//! disagreements and unexplained outcomes are objectives ("leads") and are
-//! checked twice more at the end. Every request is one line of
-//! `attempts.jsonl`.
+//! checkers, recording the official kernel's region coverage. When the corpus
+//! grows, exports that every checker accepts and that reach a kernel region
+//! no corpus entry reached join it. Acceptance disagreements and unexplained
+//! outcomes are objectives ("leads") and are checked twice more at the end.
+//! Every request is one line of `attempts.jsonl`.
 
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -92,16 +93,21 @@ pub struct Config {
     pub corpus: PathBuf,
     /// Seeds are the Arena seed candidates whose names start with this.
     pub group: String,
+    /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
     pub lean: PathBuf,
     pub nanoda: PathBuf,
+    /// The directory of the `llvm-profdata` and `llvm-cov` that match the
+    /// Clang that built Lean.
+    pub llvm: PathBuf,
     /// A new directory for the run.
     pub output: PathBuf,
     pub arm: Arm,
     /// The number of requests: model calls, or random recipes.
     pub requests: u64,
     pub seed: u64,
-    /// Whether accepted mutants join the corpus. Without growth, every arm
-    /// with the same seed mutates the same parents at the same sites.
+    /// Whether accepted mutants that reach new kernel regions join the corpus.
+    /// Without growth, every arm with the same seed mutates the same parents
+    /// at the same sites.
     pub grow: bool,
     pub model: String,
     /// The Ollama server's `host:port`.
@@ -117,7 +123,7 @@ pub fn run(config: &Config) -> Result<Value> {
     }
     let started = Instant::now();
     let arena = Arena::open(&config.corpus)?;
-    let checkers = Checkers::new(&config.lean, &config.nanoda, config.timeout)?;
+    let checkers = Checkers::new(&config.lean, &config.nanoda, &config.llvm, config.timeout)?;
     let ollama = (config.arm != Arm::Random)
         .then(|| Ollama::new(&config.ollama, &config.model, MODEL_TIMEOUT));
     let digest = ollama.as_ref().map(Ollama::digest).transpose()?;
@@ -143,25 +149,29 @@ pub fn run(config: &Config) -> Result<Value> {
             "model_digest": digest,
             "sampling": ollama.is_some().then(ollama::sampling),
             "checkers": checkers.binaries()?,
+            "coverage": checkers.profiler.describe()?,
             "checker_timeout_ms": config.timeout.as_millis(),
             "version": env!("CARGO_PKG_VERSION"),
         }),
     )?;
-    let seeds = calibrate(&arena, &config.group, &checkers, output)?;
+    let (seeds, baseline) = calibrate(&arena, &config.group, &checkers, output)?;
 
-    // Accepted mutants join the corpus; leads are solutions.
-    let admit: fn(&Checked) -> bool = if config.grow {
-        Checked::accepted
-    } else {
-        |_| false
-    };
+    // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
+    let (grow, mut covered) = (config.grow, baseline.clone());
     let mut feedback = Judge {
-        name: Cow::Borrowed("accepted"),
-        test: admit,
+        name: Cow::Borrowed("accepted_new_regions"),
+        test: Box::new(move |checked: &Checked| match &checked.coverage {
+            Some(coverage) if grow && checked.accepted() => {
+                let before = covered.len();
+                covered.extend(&coverage.regions);
+                covered.len() > before
+            }
+            _ => false,
+        }),
     };
     let mut objective = Judge {
         name: Cow::Borrowed("lead"),
-        test: Checked::lead,
+        test: Box::new(Checked::lead),
     };
     let mut state = StdState::new(
         StdRand::with_seed(config.seed),
@@ -230,9 +240,14 @@ pub fn run(config: &Config) -> Result<Value> {
         leads.push(json!({"request": attempt.request, "mutant": mutant, "checked": attempt.checked, "repeats": repeats, "reproduced": reproduced}));
     }
     write(&output.join("leads.json"), &leads)?;
+    write(
+        &output.join("regions.json"),
+        executor.checkers.profiler.regions(),
+    )?;
     fs::remove_dir_all(&executor.work)?;
 
-    let mut summary = summarize(journal.attempts());
+    let regions = executor.checkers.profiler.regions().len();
+    let mut summary = summarize(journal.attempts(), &baseline, regions);
     summary["arm"] = json!(config.arm);
     summary["corpus"] = state.corpus().count().into();
     summary["leads"] = leads.len().into();
@@ -248,16 +263,16 @@ pub fn run(config: &Config) -> Result<Value> {
     Ok(summary)
 }
 
-/// Checks the seeds and the oracle controls, and returns the seeds that have a
-/// site and that every checker accepts.
+/// Checks the seeds and the oracle controls. Returns the seeds that have a
+/// site and that every checker accepts, and the kernel regions they reach.
 fn calibrate(
     arena: &Arena,
     group: &str,
     checkers: &Checkers,
     output: &Path,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<(Vec<Vec<u8>>, BTreeSet<u32>)> {
     let work = output.join("work");
-    let (mut seeds, mut corpus) = (Vec::new(), Vec::new());
+    let (mut seeds, mut corpus, mut baseline) = (Vec::new(), Vec::new(), BTreeSet::new());
     for seed in arena.seeds(group)? {
         let sites = Graph::parse(&seed.bytes).and_then(|graph| graph.sites());
         let sites = sites.map_or(0, |sites| sites.len());
@@ -268,6 +283,8 @@ fn calibrate(
         let hash = sha256(&seed.bytes);
         seeds.push(json!({"name": seed.name, "sha256": hash, "sites": sites, "checked": checked, "admitted": admitted}));
         if admitted {
+            let coverage = checked.as_ref().and_then(|c| c.coverage.as_ref());
+            baseline.extend(coverage.into_iter().flat_map(|c| &c.regions));
             let input = output.join("inputs").join(format!("{hash}.ndjson"));
             fs::write(input, &seed.bytes)?;
             corpus.push(seed.bytes);
@@ -304,14 +321,19 @@ fn calibrate(
     if !sound {
         return Err("an oracle control was not refused as expected; see calibration.json".into());
     }
-    Ok(corpus)
+    Ok((corpus, baseline))
 }
 
-/// Counts dispositions, verdicts, kernel errors, tokens and time.
-fn summarize(attempts: &[Attempt]) -> Value {
+/// Counts dispositions, verdicts, kernel errors, coverage, tokens and time.
+/// New regions are those that completed runs reached beyond the seeds. When
+/// the official kernel rejects an export, `leanchecker` pretty-prints the
+/// error, which reaches kernel utilities as well; runs that the official
+/// kernel accepts are counted on their own too.
+fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> Value {
     let mut dispositions = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
     let mut kernel_errors = BTreeMap::new();
+    let (mut reached, mut accepted, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
     let (mut tokens, mut request_seconds, mut checker_seconds) = ([0; 2], 0.0, 0.0);
     for attempt in attempts {
         *dispositions.entry(attempt.disposition).or_insert(0) += 1;
@@ -330,6 +352,15 @@ fn summarize(attempts: &[Attempt]) -> Value {
                 *kernel_errors.entry(error.clone()).or_insert(0) += 1;
             }
             checker_seconds += checked.seconds.iter().sum::<f64>();
+            match &checked.coverage {
+                Some(coverage) if coverage.complete => {
+                    reached.extend(&coverage.regions);
+                    if checked.verdicts[0] == Verdict::Accepted {
+                        accepted.extend(&coverage.regions);
+                    }
+                }
+                _ => partial += 1,
+            }
         }
     }
     json!({
@@ -338,6 +369,13 @@ fn summarize(attempts: &[Attempt]) -> Value {
         "verdicts": verdicts,
         "kernel_errors": kernel_errors,
         "admitted": attempts.iter().filter(|attempt| attempt.admitted).count(),
+        "coverage": {
+            "kernel_regions": regions,
+            "seed_regions": baseline.len(),
+            "new_regions": reached.difference(baseline).count(),
+            "new_regions_official_accepted": accepted.difference(baseline).count(),
+            "partial_runs": partial,
+        },
         "prompt_tokens": tokens[0],
         "output_tokens": tokens[1],
         "request_seconds": request_seconds,
@@ -345,7 +383,7 @@ fn summarize(attempts: &[Attempt]) -> Value {
     })
 }
 
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+fn write(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
     Ok(fs::write(path, serde_json::to_vec_pretty(value)?)?)
 }
 
@@ -420,7 +458,7 @@ impl<I, S> Observer<I, S> for Verdicts {
 /// Judges an execution by its verdicts, for corpus admission or objectives.
 struct Judge {
     name: Cow<'static, str>,
-    test: fn(&Checked) -> bool,
+    test: Box<dyn FnMut(&Checked) -> bool>,
 }
 
 impl<S> StateInitializer<S> for Judge {}
@@ -440,6 +478,6 @@ impl<EM, I, S> Feedback<EM, I, (Verdicts, ()), S> for Judge {
         observers: &(Verdicts, ()),
         _exit_kind: &ExitKind,
     ) -> std::result::Result<bool, Error> {
-        Ok(observers.0.0.as_ref().is_some_and(self.test))
+        Ok(observers.0.0.as_ref().is_some_and(&mut self.test))
     }
 }

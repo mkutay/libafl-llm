@@ -1,19 +1,26 @@
 //! Local, context-aware LLM fuzzing of the Lean kernel.
 //!
 //! A LibAFL loop replaces one local subterm of an exported Lean declaration,
-//! using a random recipe or a local Ollama model, and checks every new export
-//! with the official Lean kernel, Nanoda and con-leche.
+//! using a random recipe or a local Ollama model, checks every new export
+//! with the official Lean kernel, Nanoda and con-leche, and measures the
+//! official kernel's region coverage.
 
 #![cfg(unix)]
 
 pub mod arena;
 pub mod checkers;
+pub mod coverage;
 pub mod export;
 pub mod fuzz;
 pub mod mutator;
 pub mod ollama;
 mod process;
 pub mod recipe;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -25,4 +32,9 @@ pub fn sha256(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The canonical form of a path that must exist, naming it on error.
+pub(crate) fn canonical(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()).into())
 }

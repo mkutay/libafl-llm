@@ -46,6 +46,7 @@ pub struct Record {
 struct Process {
     program: PathBuf,
     args: Vec<String>,
+    env: Vec<(String, String)>,
     directory: PathBuf,
     stdout: File,
     stderr: File,
@@ -68,6 +69,7 @@ impl CommandConfigurator<Child> for Process {
         }
         Ok(Command::new(&self.program)
             .args(&self.args)
+            .envs(self.env.iter().cloned())
             .current_dir(&self.directory)
             .stdin(Stdio::null())
             .stdout(self.stdout.try_clone()?)
@@ -85,9 +87,16 @@ impl CommandConfigurator<Child> for Process {
     }
 }
 
-/// Runs `program` in `directory`, killing it after `timeout`. Output goes to
-/// temporary files, so a large output cannot block the child on a full pipe.
-pub fn run(program: &Path, args: &[&str], directory: &Path, timeout: Duration) -> Result<Record> {
+/// Runs `program` in `directory` with extra environment variables, killing it
+/// after `timeout`. Output goes to temporary files, so a large output cannot
+/// block the child on a full pipe.
+pub fn run(
+    program: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    directory: &Path,
+    timeout: Duration,
+) -> Result<Record> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
     let observers = tuple_list!(
@@ -98,6 +107,10 @@ pub fn run(program: &Path, args: &[&str], directory: &Path, timeout: Duration) -
     let process = Process {
         program: fs::canonicalize(program)?,
         args: args.iter().map(|arg| arg.to_string()).collect(),
+        env: env
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
         directory: fs::canonicalize(directory)?,
         stdout,
         stderr,
@@ -145,6 +158,7 @@ mod tests {
         run(
             Path::new("/bin/sh"),
             &["-c", script],
+            &[("GREETING", "output")],
             directory.path(),
             timeout,
         )
@@ -152,9 +166,9 @@ mod tests {
     }
 
     #[test]
-    fn keeps_output_and_exit_code() {
+    fn keeps_output_and_exit_code_and_passes_the_environment() {
         let record = shell(
-            "printf 'output'; printf 'diagnostic' >&2; exit 20",
+            "printf \"$GREETING\"; printf 'diagnostic' >&2; exit 20",
             Duration::from_secs(1),
         );
         assert_eq!(record.stdout, "output");
