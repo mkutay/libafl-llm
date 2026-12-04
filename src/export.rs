@@ -252,7 +252,7 @@ impl Graph {
         for step in &site.path {
             let row = &self.expr(current)?["lam"];
             if step == "lam.body" {
-                binders.push((id_of(row, "name")?, id_of(row, "type")?));
+                binders.push(id_of(row, "type")?);
             }
             current = self.child(current, step)?;
         }
@@ -262,11 +262,11 @@ impl Graph {
             context += "Bound variables, nearest first:\n";
         }
         let depth = binders.len();
-        for (i, (name, ty)) in binders.iter().enumerate().rev() {
+        for (i, ty) in binders.iter().enumerate().rev() {
             // Binder i's type lies outside binders i and later, so its free
             // variables are shifted to their index at the site.
             let ty = self.render(*ty, (depth - i) as u64, 400)?;
-            context += &format!("#{} {} : {ty}\n", depth - 1 - i, self.binder(*name));
+            context += &format!("#{} : {ty}\n", depth - 1 - i);
         }
         let mut constants = Vec::new();
         for (id, declaration) in self
@@ -935,7 +935,7 @@ mod tests {
         assert_eq!(original, "#0");
         assert_eq!(
             context,
-            "Expected type: #1\nBound variables, nearest first:\n#0 a : #1\n#1 α : Type\n"
+            "Expected type: #1\nBound variables, nearest first:\n#0 : #1\n#1 : Type\n"
         );
         assert_eq!(
             graph.render(4, 0, 100).unwrap(),
