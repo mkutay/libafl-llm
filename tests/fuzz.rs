@@ -94,21 +94,19 @@ fn ndjson(rows: &[Value]) -> String {
     rows.iter().map(|row| format!("{row}\n")).collect()
 }
 
-/// `def f : Type → Type := fun α => α`, which has one site.
+/// `def f : Type := Prop`, whose one site is its value.
 fn one_site() -> String {
     ndjson(&[
         json!({"meta": {"format": {"version": "3.1.0"}}}),
         json!({"il": 1, "succ": 0}),
         json!({"ie": 0, "sort": 1}),
-        json!({"ie": 1, "bvar": 0}),
-        json!({"ie": 2, "forallE": {"name": 0, "type": 0, "body": 0, "binderInfo": "default"}}),
-        json!({"ie": 3, "lam": {"name": 0, "type": 0, "body": 1, "binderInfo": "default"}}),
-        json!({"def": {"name": 0, "type": 2, "value": 3}}),
+        json!({"ie": 1, "sort": 0}),
+        json!({"def": {"name": 0, "type": 0, "value": 1}}),
     ])
 }
 
-/// `def f : ∀ (α : Type), α → α := fun α a => a`, which has two sites.
-fn two_sites() -> String {
+/// `def f : ∀ (α : Type), α → α := fun α a => a`, with sites under binders.
+fn identity() -> String {
     ndjson(&[
         json!({"meta": {"format": {"version": "3.1.0"}}}),
         json!({"il": 1, "succ": 0}),
@@ -232,13 +230,13 @@ fn lines(path: &Path) -> Vec<Value> {
 fn every_model_request_is_accounted_for() {
     let root = tempfile::tempdir().unwrap();
     let replies = vec![
-        r##"{"replacement": "(fun (x : Type) => x) #0"}"##,
-        r##"{"replacement": "let x : Type := #0; x"}"##,
-        r##"{"replacement": "#0"}"##,
+        r#"{"replacement": "(fun (x : Type) => x) Prop"}"#,
+        r#"{"replacement": "let x : Type := Prop; x"}"#,
+        r#"{"replacement": "Prop"}"#,
         r#"{"replacement": "fun x => x"}"#,
         r#"{"replacement": "List.nil"}"#,
         "ERROR",
-        r##"{"replacement": "(fun (y : Type) => y) #0"}"##,
+        r#"{"replacement": "(fun (y : Type) => y) Prop"}"#,
     ];
     let config = config(
         root.path(),
@@ -288,7 +286,7 @@ fn every_model_request_is_accounted_for() {
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts.len(), 7);
     assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
-    assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) #0");
+    assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) Prop");
     assert_eq!(attempts[4]["error"], "unknown constant List.nil");
     assert!(
         attempts
@@ -372,7 +370,7 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
 fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     let visits = |arm, address: String| {
         let root = tempfile::tempdir().unwrap();
-        let seeds = [one_site(), two_sites()];
+        let seeds = [one_site(), identity()];
         let config = config(root.path(), &seeds, arm, 8, false, address);
         fuzz::run(&config).unwrap();
         let attempts = lines(&config.output.join("attempts.jsonl"));
@@ -386,9 +384,18 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         attempts.iter().map(visit).collect::<Vec<_>>()
     };
     let random = visits(Arm::Random, String::new());
-    let typed = visits(Arm::Typed, ollama(vec![r#"{"replacement": "Prop"}"#; 8]));
     assert_eq!(random.len(), 8);
-    assert_eq!(random, typed);
+    for arm in [Arm::Minimal, Arm::Typed] {
+        assert_eq!(
+            random,
+            visits(arm, ollama(vec![r#"{"replacement": "Prop"}"#; 8]))
+        );
+    }
+    assert!(
+        random
+            .iter()
+            .any(|visit| !visit.1["path"].as_array().unwrap().is_empty())
+    );
     assert!(
         random.iter().any(|visit| visit.0 != random[0].0),
         "both seeds are visited"

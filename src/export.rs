@@ -22,15 +22,18 @@ use crate::{
 /// How deeply rendered expressions may nest before the text is cut off.
 const MAX_NESTING: usize = 256;
 
-/// A subterm of the last declaration's value with a known expected type.
+mod typing;
+
+/// A subterm of the last declaration's value with a known type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Site {
-    /// Edges from the value to the subterm, each `lam.body` or `letE.value`.
+    /// Edges from the value to the subterm, such as `lam.body` or `app.arg`.
     pub path: Vec<String>,
-    /// The expression id of the expected type, valid in the site's scope.
-    pub ty: u64,
     /// The number of bound variables in scope.
     pub depth: u32,
+    /// The type a replacement must have, in the site's scope.
+    /// A parent row is recorded by id; an inferred type is recorded as a term.
+    pub ty: Term,
 }
 
 /// A replacement names a variable, constant or universe that is not in scope.
@@ -167,56 +170,6 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Sites reached through leading lambdas, paired with the foralls of the
-    /// declared type, and through let values.
-    pub fn sites(&self) -> Result<Vec<Site>> {
-        let mut sites = Vec::new();
-        self.walk(
-            self.field("value")?,
-            self.field("type")?,
-            &[],
-            0,
-            &mut sites,
-        )?;
-        Ok(sites)
-    }
-
-    fn walk(
-        &self,
-        value: u64,
-        ty: u64,
-        path: &[String],
-        depth: u32,
-        sites: &mut Vec<Site>,
-    ) -> Result<()> {
-        if depth > 64 || sites.len() > 128 {
-            return Ok(());
-        }
-        let (row, ty_row) = (self.expr(value)?, self.expr(ty)?);
-        let mut visit = |step: &str, value: u64, ty: u64, depth: u32| {
-            let mut path = path.to_vec();
-            path.push(step.to_owned());
-            sites.push(Site {
-                path: path.clone(),
-                ty,
-                depth,
-            });
-            self.walk(value, ty, &path, depth, sites)
-        };
-        if let (Some(body), Some(body_ty)) = (
-            row["lam"]["body"].as_u64(),
-            ty_row["forallE"]["body"].as_u64(),
-        ) {
-            visit("lam.body", body, body_ty, depth + 1)?;
-        }
-        if let (Some(value), Some(value_ty)) =
-            (row["letE"]["value"].as_u64(), row["letE"]["type"].as_u64())
-        {
-            visit("letE.value", value, value_ty, depth)?;
-        }
-        Ok(())
-    }
-
     /// The expression id of the subterm at `site`.
     pub fn original(&self, site: &Site) -> Result<u64> {
         if !self.sites()?.contains(site) {
@@ -250,14 +203,25 @@ impl Graph {
         let mut current = self.field("value")?;
         let mut binders = Vec::new();
         for step in &site.path {
-            let row = &self.expr(current)?["lam"];
-            if step == "lam.body" {
-                binders.push(id_of(row, "type")?);
+            // Entering a body puts its binder in scope.
+            if let Some(kind) = step.strip_suffix(".body") {
+                binders.push(id_of(&self.expr(current)?[kind], "type")?);
             }
             current = self.child(current, step)?;
         }
         let original = self.render(current, 0, 1200)?;
-        let mut context = format!("Expected type: {}\n", self.render(site.ty, 0, 600)?);
+        // Inference can produce a type absent from the parent. Render it in a
+        // scratch graph so preparing a prompt adds no rows to the mutant.
+        let mut scratch;
+        let (types, ty) = match &site.ty {
+            Term::Row(row) => (self, *row),
+            ty => {
+                scratch = self.clone();
+                let row = scratch.insert(ty, site.depth.into())?;
+                (&scratch, row)
+            }
+        };
+        let mut context = format!("Expected type: {}\n", types.render(ty, 0, 600)?);
         if !binders.is_empty() {
             context += "Bound variables, nearest first:\n";
         }
@@ -269,8 +233,8 @@ impl Graph {
             context += &format!("#{} : {ty}\n", depth - 1 - i);
         }
         let mut constants = Vec::new();
-        for (id, declaration) in self
-            .used_constants(&[current, site.ty], 160)?
+        for (id, declaration) in types
+            .used_constants(&[current, ty], 160)?
             .iter()
             .filter_map(|id| Some((*id, self.declarations.get(id)?)))
             .take(12)
@@ -847,14 +811,134 @@ mod tests {
             .unwrap()
     }
 
+    /// Each site's path, depth and expected type as text.
+    fn shown(graph: &Graph) -> Vec<(String, u32, String)> {
+        let sites = graph.sites().unwrap();
+        let show = |site: &Site| {
+            let mut copy = graph.clone();
+            let ty = copy.insert(&site.ty, site.depth.into()).unwrap();
+            (
+                site.path.join(" "),
+                site.depth,
+                copy.render(ty, 0, 200).unwrap(),
+            )
+        };
+        sites.iter().map(show).collect()
+    }
+
     #[test]
-    fn sites_pair_lambda_bodies_with_forall_bodies() {
-        let sites = Graph::parse(&identity()).unwrap().sites().unwrap();
-        let paths: Vec<_> = sites
-            .iter()
-            .map(|site| (site.path.len(), site.ty, site.depth))
+    fn sites_are_the_subterms_whose_type_is_known() {
+        let graph = Graph::parse(&identity()).unwrap();
+        let sites = shown(&graph);
+        let expected = [
+            ("", 0, "∀ (α : Type), ∀ (a : α), α"),
+            ("lam.type", 0, "Sort 2"),
+            ("lam.body", 1, "∀ (a : #0), #0"),
+            ("lam.body lam.type", 1, "Type"),
+            ("lam.body lam.body", 2, "#1"),
+        ];
+        let expected = expected.map(|(path, depth, ty)| (path.to_owned(), depth, ty.to_owned()));
+        assert_eq!(sites, expected);
+        let recorded: Site =
+            serde_json::from_value(json!({"path":["lam.body"], "ty":3, "depth":1})).unwrap();
+        assert_eq!(graph.original(&recorded).unwrap(), 5);
+        assert_eq!(serde_json::to_value(&recorded).unwrap()["ty"], 3);
+    }
+
+    /// `def f : P (idf.{1} N z) := h (idf.{1} N z)` with axioms `N : Type`,
+    /// `z : N`, `P : N → Prop`, `h : ∀ (n : N), P n` and
+    /// `idf.{u} : ∀ (α : Sort u), ∀ (x : α), α`.
+    fn applications() -> Graph {
+        let names = ["N", "z", "P", "h", "idf", "u", "α", "x", "n", "f"];
+        let mut rows: Vec<Value> = (1..)
+            .zip(names)
+            .map(|(id, name)| json!({"in": id, "str": {"pre": 0, "str": name}}))
             .collect();
-        assert_eq!(paths, [(1, 3, 1), (2, 2, 2)]);
+        rows.extend([
+            json!({"il": 1, "succ": 0}),
+            json!({"il": 2, "param": 6}),
+            json!({"ie": 0, "sort": 1}),
+            json!({"ie": 1, "const": {"name": 1, "us": []}}),
+            json!({"ie": 2, "sort": 0}),
+            json!({"ie": 3, "forallE": {"name": 0, "type": 1, "body": 2, "binderInfo": "default"}}),
+            json!({"ie": 4, "const": {"name": 3, "us": []}}),
+            json!({"ie": 5, "bvar": 0}),
+            json!({"ie": 6, "app": {"fn": 4, "arg": 5}}),
+            json!({"ie": 7, "forallE": {"name": 9, "type": 1, "body": 6, "binderInfo": "default"}}),
+            json!({"ie": 8, "sort": 2}),
+            json!({"ie": 9, "bvar": 1}),
+            json!({"ie": 10, "forallE": {"name": 8, "type": 5, "body": 9, "binderInfo": "default"}}),
+            json!({"ie": 11, "forallE": {"name": 7, "type": 8, "body": 10, "binderInfo": "default"}}),
+            json!({"ie": 12, "const": {"name": 5, "us": [1]}}),
+            json!({"ie": 13, "const": {"name": 2, "us": []}}),
+            json!({"ie": 14, "app": {"fn": 12, "arg": 1}}),
+            json!({"ie": 15, "app": {"fn": 14, "arg": 13}}),
+            json!({"ie": 16, "app": {"fn": 4, "arg": 15}}),
+            json!({"ie": 17, "const": {"name": 4, "us": []}}),
+            json!({"ie": 18, "app": {"fn": 17, "arg": 15}}),
+        ]);
+        for (name, ty, params) in [
+            (1, 0, json!([])),
+            (2, 1, json!([])),
+            (3, 3, json!([])),
+            (4, 7, json!([])),
+            (5, 11, json!([6])),
+        ] {
+            rows.push(json!({"axiom": {"name": name, "type": ty, "levelParams": params}}));
+        }
+        rows.push(json!({"def": {"name": 10, "type": 16, "value": 18, "levelParams": []}}));
+        let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        Graph::parse(bytes.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn application_heads_and_arguments_are_sites_with_instantiated_types() {
+        let graph = applications();
+        let expected = [
+            ("", 0, "P (idf.{1} N z)"),
+            ("app.fn", 0, "∀ (n : N), P n"),
+            ("app.arg", 0, "N"),
+            ("app.arg app.fn app.fn", 0, "∀ (α : Type), ∀ (x : α), α"),
+            ("app.arg app.fn app.arg", 0, "Type"),
+            ("app.arg app.arg", 0, "N"),
+        ];
+        let expected = expected.map(|(path, depth, ty)| (path.to_owned(), depth, ty.to_owned()));
+        assert_eq!(shown(&graph), expected);
+        let arg = graph
+            .sites()
+            .unwrap()
+            .into_iter()
+            .find(|site| site.path == ["app.arg"])
+            .unwrap();
+        let (original, context) = graph.context(&arg).unwrap();
+        assert_eq!(original, "idf.{1} N z");
+        assert!(context.starts_with("Expected type: N\n"));
+        assert_eq!(
+            serde_json::from_slice::<Site>(&serde_json::to_vec(&arg).unwrap()).unwrap(),
+            arg
+        );
+        let mut copy = graph.clone();
+        let inferred = graph
+            .infer(
+                graph.field("value").unwrap(),
+                &[],
+                &mut term::TypeBudget::new(),
+            )
+            .unwrap();
+        let ty = copy.insert(&inferred, 0).unwrap();
+        assert_eq!(copy.render(ty, 0, 200).unwrap(), "P (idf.{1} N z)");
+    }
+
+    #[test]
+    fn a_polymorphic_relation_gets_the_simplified_product_sort() {
+        let mut graph = applications();
+        // Under A : Sort u (row 8), form the type of a binary relation on A.
+        let relation = term::parse("∀ (a : #0), ∀ (b : #0), Prop").unwrap();
+        let row = graph.insert(&relation, 1).unwrap();
+        let ty = graph
+            .infer(row, &[8], &mut term::TypeBudget::new())
+            .unwrap();
+        assert_eq!(ty, term::parse("Sort (max u 1)").unwrap());
     }
 
     /// Adds `term` at `site` and returns the edited export, if it changed.
@@ -865,6 +949,71 @@ mod tests {
     }
 
     #[test]
+    fn shared_variables_are_typed_and_edited_at_one_occurrence() {
+        let mut graph = Graph::parse(&identity()).unwrap();
+        let term = term::parse("fun (A : Type) => fun (a : A) => (fun (b : A) => b) a").unwrap();
+        let root = graph.insert(&term, 0).unwrap();
+        graph.declaration["def"]["value"] = root.into();
+        let sites = graph.sites().unwrap();
+        let site = |path: &[&str]| sites.iter().find(|s| s.path == path).unwrap();
+        let body = site(&["lam.body", "lam.body", "app.fn", "lam.body"]);
+        let argument = site(&["lam.body", "lam.body", "app.arg"]);
+        assert_eq!(
+            graph.original(body).unwrap(),
+            graph.original(argument).unwrap()
+        );
+        assert!(
+            graph
+                .context(body)
+                .unwrap()
+                .1
+                .starts_with("Expected type: #2\n")
+        );
+        assert!(
+            graph
+                .context(argument)
+                .unwrap()
+                .1
+                .starts_with("Expected type: #1\n")
+        );
+
+        let wrapper = term::parse("let x : #1 := #0; x").unwrap();
+        let bytes = edit(&graph, argument, &wrapper).unwrap().unwrap();
+        let edited = Graph::parse(&bytes).unwrap();
+        let root = edited.field("value").unwrap();
+        assert_eq!(
+            edited.subterm(root, &body.path).unwrap(),
+            graph.original(body).unwrap()
+        );
+        let value = edited.subterm(root, &argument.path).unwrap();
+        assert_eq!(edited.render(value, 0, 100).unwrap(), "let x : #1 := #0; x");
+    }
+
+    #[test]
+    fn let_value_and_body_get_types_in_their_own_scope() {
+        let mut graph = Graph::parse(&identity()).unwrap();
+        let term = term::parse("fun (A : Type) => fun (a : A) => let x : A := a; x").unwrap();
+        let root = graph.insert(&term, 0).unwrap();
+        graph.declaration["def"]["value"] = root.into();
+        let sites = graph.sites().unwrap();
+        let context = |field| {
+            let path = ["lam.body", "lam.body", field];
+            graph
+                .context(sites.iter().find(|s| s.path == path).unwrap())
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            context("letE.value"),
+            "Expected type: #1\nBound variables, nearest first:\n#0 : #1\n#1 : Type\n"
+        );
+        assert_eq!(
+            context("letE.body"),
+            "Expected type: #2\nBound variables, nearest first:\n#0 : #2\n#1 : #2\n#2 : Type\n"
+        );
+    }
+
+    #[test]
     fn edits_append_rows_and_keep_the_prefix_type_and_scope() {
         let graph = Graph::parse(&identity()).unwrap();
         let site = innermost(&graph);
@@ -872,7 +1021,7 @@ mod tests {
             Box::new(Term::Lam(term::Binder {
                 name: Name::default(),
                 info: BinderInfo::Default,
-                ty: Box::new(Term::Row(site.ty)),
+                ty: Box::new(site.ty.clone()),
                 body: Box::new(Term::Bvar(0)),
             })),
             Box::new(Term::Row(graph.original(&site).unwrap())),
@@ -907,13 +1056,10 @@ mod tests {
         let site = innermost(&graph);
         let same = |text| edit(&graph, &site, &term::parse(text).unwrap()).unwrap();
         assert_eq!(same("#0"), None);
-        let outer = Site {
-            path: vec!["lam.body".into()],
-            ty: 3,
-            depth: 1,
-        };
+        let sites = graph.sites().unwrap();
+        let outer = sites.iter().find(|site| site.path == ["lam.body"]).unwrap();
         let renamed = term::parse("fun (b : #0) => b").unwrap();
-        assert_eq!(edit(&graph, &outer, &renamed).unwrap(), None);
+        assert_eq!(edit(&graph, outer, &renamed).unwrap(), None);
         assert!(same("#1").is_some());
         assert!(edit(&graph, &site, &term::parse("#2").unwrap()).is_err());
         let row_under_binder = term::parse("fun (b : #0) => b").map(|term| match term {

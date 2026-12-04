@@ -22,6 +22,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::Result;
 
 /// Words that a plain name part cannot be.
@@ -30,16 +32,16 @@ const KEYWORDS: [&str; 8] = ["fun", "let", "have", "Prop", "Type", "Sort", "max"
 const MAX_NUMERAL: u64 = 64;
 
 /// A hierarchical name; the anonymous name has no parts.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Name(pub Vec<Part>);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Part {
     Str(String),
     Num(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level {
     Zero,
     Succ(Box<Level>),
@@ -48,7 +50,60 @@ pub enum Level {
     Param(Name),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Level {
+    /// Product sorts use the simplified universe constructors of Lean's
+    /// `infer_pi`. Export rows carry the level expression literally.
+    pub(crate) fn imax(domain: Self, codomain: Self) -> Self {
+        if codomain.positive() {
+            Self::max(domain, codomain)
+        } else if codomain == Self::Zero
+            || domain == Self::Zero
+            || domain == codomain
+            || matches!(&domain, Self::Succ(l) if **l == Self::Zero)
+        {
+            codomain
+        } else {
+            Self::IMax(Box::new(domain), Box::new(codomain))
+        }
+    }
+
+    fn positive(&self) -> bool {
+        match self {
+            Self::Zero | Self::Param(_) => false,
+            Self::Succ(_) => true,
+            Self::Max(a, b) => a.positive() || b.positive(),
+            Self::IMax(_, b) => b.positive(),
+        }
+    }
+
+    fn max(a: Self, b: Self) -> Self {
+        let contains = |l: &Self, x: &Self| matches!(l, Self::Max(p, q) if **p == *x || **q == *x);
+        if a == Self::Zero || contains(&b, &a) {
+            return b;
+        }
+        if b == Self::Zero || contains(&a, &b) {
+            return a;
+        }
+        let (base_a, offset_a) = a.offset();
+        let (base_b, offset_b) = b.offset();
+        if base_a == base_b {
+            if offset_a >= offset_b { a } else { b }
+        } else {
+            Self::Max(Box::new(a), Box::new(b))
+        }
+    }
+
+    fn offset(&self) -> (&Self, usize) {
+        let (mut base, mut count) = (self, 0);
+        while let Self::Succ(inner) = base {
+            base = inner;
+            count += 1;
+        }
+        (base, count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinderInfo {
     Default,
     Implicit,
@@ -56,7 +111,7 @@ pub enum BinderInfo {
     InstImplicit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Term {
     /// A de Bruijn index.
     Bvar(u64),
@@ -72,10 +127,11 @@ pub enum Term {
     Proj(Name, u64, Box<Term>),
     /// An expression of the export, valid where the term is placed. Text
     /// cannot name one; replacements drawn without a model use it.
+    #[serde(untagged)]
     Row(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binder {
     pub name: Name,
     pub info: BinderInfo,
@@ -83,7 +139,7 @@ pub struct Binder {
     pub body: Box<Term>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Let {
     pub name: Name,
     pub ty: Box<Term>,
@@ -109,7 +165,133 @@ impl fmt::Display for Name {
     }
 }
 
+/// Limits the size and nesting of trees materialized during type inference.
+/// Export rows can share children, and substitution can copy its argument.
+pub(crate) struct TypeBudget {
+    remaining: usize,
+    depth: usize,
+}
+
+impl TypeBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: 1024,
+            depth: 0,
+        }
+    }
+
+    pub(crate) fn visit<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= 48 {
+            return None;
+        }
+        self.remaining = self.remaining.checked_sub(1)?;
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Substitution<'a> {
+    /// Raise loose variables by this many binders.
+    Lift(u64),
+    /// Instantiate the nearest enclosing binder.
+    Value(&'a Term),
+    /// Instantiate a declaration's universe parameters simultaneously.
+    Levels(&'a [Name], &'a [Level]),
+}
+
+impl Substitution<'_> {
+    pub(crate) fn apply(self, term: &Term, budget: &mut TypeBudget) -> Option<Term> {
+        self.under(term, 0, budget)
+    }
+
+    fn under(self, term: &Term, binders: u64, budget: &mut TypeBudget) -> Option<Term> {
+        budget.visit(|budget| {
+            let mut sub = |t: &Term, extra| self.under(t, binders + extra, budget).map(Box::new);
+            Some(match term {
+                Term::Bvar(i) if *i < binders => Term::Bvar(*i),
+                Term::Bvar(i) => match self {
+                    Self::Lift(by) => Term::Bvar(i.checked_add(by)?),
+                    Self::Value(value) if *i == binders => {
+                        return Self::Lift(binders).apply(value, budget);
+                    }
+                    Self::Value(_) => Term::Bvar(i - 1),
+                    Self::Levels(..) => Term::Bvar(*i),
+                },
+                Term::Sort(l) => Term::Sort(self.level(l, budget)?),
+                Term::Const(name, levels) => Term::Const(
+                    name.clone(),
+                    levels
+                        .iter()
+                        .map(|l| self.level(l, budget))
+                        .collect::<Option<_>>()?,
+                ),
+                Term::App(f, a) => Term::App(sub(f, 0)?, sub(a, 0)?),
+                Term::Lam(b) | Term::Pi(b) => {
+                    let binder = Binder {
+                        name: b.name.clone(),
+                        info: b.info,
+                        ty: sub(&b.ty, 0)?,
+                        body: sub(&b.body, 1)?,
+                    };
+                    if matches!(term, Term::Lam(_)) {
+                        Term::Lam(binder)
+                    } else {
+                        Term::Pi(binder)
+                    }
+                }
+                Term::Let(l) => Term::Let(Let {
+                    name: l.name.clone(),
+                    ty: sub(&l.ty, 0)?,
+                    value: sub(&l.value, 0)?,
+                    body: sub(&l.body, 1)?,
+                    nondep: l.nondep,
+                }),
+                Term::Proj(name, i, value) => Term::Proj(name.clone(), *i, sub(value, 0)?),
+                Term::Nat(_) | Term::Str(_) => term.clone(),
+                // A referenced row may itself contain loose variables or level parameters.
+                Term::Row(_) => return None,
+            })
+        })
+    }
+
+    fn level(self, level: &Level, budget: &mut TypeBudget) -> Option<Level> {
+        budget.visit(|budget| {
+            let mut sub = |l| self.level(l, budget);
+            Some(match level {
+                Level::Zero => Level::Zero,
+                Level::Succ(l) => Level::Succ(Box::new(sub(l)?)),
+                Level::Max(a, b) => Level::max(sub(a)?, sub(b)?),
+                Level::IMax(a, b) => Level::imax(sub(a)?, sub(b)?),
+                Level::Param(name) => {
+                    if let Self::Levels(params, levels) = self
+                        && let Some(i) = params.iter().position(|p| p == name)
+                    {
+                        // The supplied level is already in the caller's universe scope.
+                        return Self::Lift(0).level(levels.get(i)?, budget);
+                    }
+                    Level::Param(name.clone())
+                }
+            })
+        })
+    }
+}
+
 impl Term {
+    /// Whether this decoded term refers to the binder at `index`.
+    pub(crate) fn uses(&self, index: u64) -> bool {
+        match self {
+            Self::Bvar(i) => *i == index,
+            Self::App(function, argument) => function.uses(index) || argument.uses(index),
+            Self::Lam(b) | Self::Pi(b) => b.ty.uses(index) || b.body.uses(index + 1),
+            Self::Let(l) => l.ty.uses(index) || l.value.uses(index) || l.body.uses(index + 1),
+            Self::Proj(_, _, value) => value.uses(index),
+            _ => false,
+        }
+    }
+
     /// The term with every binder name anonymous. The kernel ignores binder
     /// names, so terms that differ only in them make the same mutant.
     pub fn anonymous(self) -> Self {
@@ -555,6 +737,44 @@ mod tests {
         let one = || Box::new(Level::Succ(Box::new(Level::Zero)));
         assert_eq!(universe("Sort (max u 1)"), Level::Max(u(), one()));
         assert_eq!(universe("c.{imax 1 u, 0}"), Level::IMax(one(), u()));
+    }
+
+    #[test]
+    fn substitution_lifts_values_under_binders() {
+        let body = app(Term::Bvar(0), Term::Bvar(1));
+        assert_eq!(
+            Substitution::Value(&Term::Bvar(3))
+                .apply(&body, &mut TypeBudget::new())
+                .unwrap(),
+            app(Term::Bvar(3), Term::Bvar(0))
+        );
+        let Term::Lam(lambda) = parse("fun (y : #0) => #0 y").unwrap() else {
+            panic!("a lambda");
+        };
+        let Term::Lam(result) = Substitution::Value(&Term::Bvar(3))
+            .apply(&Term::Lam(lambda.clone()), &mut TypeBudget::new())
+            .unwrap()
+        else {
+            panic!("a lambda");
+        };
+        assert_eq!(*result.ty, Term::Bvar(3));
+        assert_eq!(*result.body, app(Term::Bvar(4), Term::Bvar(0)));
+        assert_eq!(
+            Substitution::Lift(2)
+                .apply(&Term::Lam(lambda.clone()), &mut TypeBudget::new())
+                .unwrap(),
+            parse("fun (y : #2) => #2 y").unwrap()
+        );
+        assert!(Term::Lam(lambda).uses(0));
+        assert!(!parse("fun (y : Prop) => y").unwrap().uses(0));
+        let sort = parse("Sort u").unwrap();
+        let one = Level::Succ(Box::new(Level::Zero));
+        assert_eq!(
+            Substitution::Levels(&[name(&["u"])], std::slice::from_ref(&one))
+                .apply(&sort, &mut TypeBudget::new())
+                .unwrap(),
+            Term::Sort(one)
+        );
     }
 
     #[test]

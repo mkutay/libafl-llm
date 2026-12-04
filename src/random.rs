@@ -23,7 +23,7 @@ pub const MAX_NESTING: u32 = 2;
 pub fn replacement<R: Rand>(rand: &mut R, graph: &Graph, site: &Site) -> Result<Term> {
     let pool = Pool {
         original: graph.original(site)?,
-        ty: site.ty,
+        ty: site.ty.clone(),
         depth: site.depth.into(),
         constants: graph.environment(),
         universes: graph.universes(),
@@ -35,7 +35,7 @@ pub fn replacement<R: Rand>(rand: &mut R, graph: &Graph, site: &Site) -> Result<
 struct Pool {
     original: u64,
     /// The expected type at the site.
-    ty: u64,
+    ty: Term,
     depth: u64,
     constants: Vec<(Name, usize)>,
     universes: Vec<Name>,
@@ -64,14 +64,14 @@ impl Pool {
                 Box::new(Term::Lam(Binder {
                     name: Name::default(),
                     info: BinderInfo::Default,
-                    ty: Box::new(Term::Row(self.ty)),
+                    ty: Box::new(self.ty.clone()),
                     body: Box::new(Term::Bvar(0)),
                 })),
                 inner(rand),
             ),
             _ => Term::Let(Let {
                 name: Name::default(),
-                ty: Box::new(Term::Row(self.ty)),
+                ty: Box::new(self.ty.clone()),
                 value: inner(rand),
                 body: Box::new(Term::Bvar(0)),
                 nondep: false,
@@ -126,11 +126,12 @@ mod tests {
     #[test]
     fn replacements_are_shallow_in_scope_and_use_every_leaf() {
         let graph = graph();
-        let site = graph.sites().unwrap().remove(0);
+        let sites = graph.sites().unwrap();
+        let site = sites.iter().find(|site| site.path == ["lam.body"]).unwrap();
         let mut rand = StdRand::with_seed(7);
         let mut leaves = [false; 3];
         for _ in 0..300 {
-            let term = replacement(&mut rand, &graph, &site).unwrap();
+            let term = replacement(&mut rand, &graph, site).unwrap();
             assert!(operators(&term) <= MAX_NESTING, "{term:?}");
             graph.clone().insert(&term, 1).unwrap();
             let text = format!("{term:?}");
