@@ -8,10 +8,12 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashSet,
+    fmt,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
     rc::Rc,
+    str::FromStr,
     time::Instant,
 };
 
@@ -35,9 +37,56 @@ use crate::{
     export::{Graph, OutOfScope, Site},
     fuzz::{Arm, failure},
     ollama::Ollama,
-    random, sha256,
+    random, sha256, structured,
     term::{self, Term},
 };
+
+/// What a request's edit is meant to do. Each request draws one; the
+/// structured arm follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    /// The same value by a route the kernel must check: accepted, and
+    /// measured by the new regions of accepted runs.
+    Same,
+    /// A nearly equal value: usually rejected, and measured by checking regions.
+    Near,
+    /// A value at a typing rule's boundary, here universe levels: measured
+    /// by checking regions and verdicts.
+    Boundary,
+    /// A value that costs more to check: measured by checker time.
+    Cost,
+}
+
+impl Intent {
+    pub const ALL: [Self; 4] = [Self::Same, Self::Near, Self::Boundary, Self::Cost];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Near => "near",
+            Self::Boundary => "boundary",
+            Self::Cost => "cost",
+        }
+    }
+}
+
+impl fmt::Display for Intent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for Intent {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|intent| intent.name() == text)
+            .ok_or_else(|| format!("unknown intent {text}; use same, near, boundary or cost"))
+    }
+}
 
 /// What became of one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -49,7 +98,8 @@ pub enum Disposition {
     Invalid,
     /// The term names a variable, constant or universe that is not in scope.
     OutOfScope,
-    /// The term equals the original subterm up to binder names.
+    /// The term equals the original subterm up to binder names, or no
+    /// structured edit of the request's intent applies at the site.
     Unchanged,
     /// The mutant was already checked in this run.
     Duplicate,
@@ -65,6 +115,9 @@ pub struct Attempt {
     pub parent: String,
     pub site: Site,
     pub seed: u32,
+    pub intent: Intent,
+    /// The structured arm's edit family, such as `beta` or `leaf`.
+    pub edit: Option<String>,
     /// The SHA-256 of the prompt, saved in `prompts/`.
     pub prompt: Option<String>,
     pub reply: Option<String>,
@@ -84,12 +137,14 @@ pub struct Attempt {
 }
 
 impl Attempt {
-    fn new(request: usize, parent: String, site: Site, seed: u32) -> Self {
+    fn new(request: usize, parent: String, site: Site, seed: u32, intent: Intent) -> Self {
         Self {
             request,
             parent,
             site,
             seed,
+            intent,
+            edit: None,
             prompt: None,
             reply: None,
             tokens: None,
@@ -195,15 +250,36 @@ pub(crate) struct Local {
     pub(crate) journal: Rc<RefCell<Journal>>,
     /// Hashes of the seeds and of every checked mutant.
     pub(crate) seen: HashSet<String>,
+    /// The intents that requests draw from.
+    pub(crate) intents: Vec<Intent>,
 }
 
 impl Local {
     /// Proposes a replacement, or records in `attempt` why there is none.
     fn propose(&self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
         let (depth, seed) = (attempt.site.depth, attempt.seed);
-        let Some(ollama) = &self.ollama else {
-            let mut rand = StdRand::with_seed(seed.into());
-            return random::replacement(&mut rand, graph, &attempt.site).map(Some);
+        let mut rand = StdRand::with_seed(seed.into());
+        let ollama = match (self.arm, &self.ollama) {
+            (Arm::Random, _) => {
+                return random::replacement(&mut rand, graph, &attempt.site).map(Some);
+            }
+            (Arm::Structured, _) => {
+                let intent = attempt.intent;
+                return Ok(
+                    match structured::replacement(&mut rand, graph, &attempt.site, intent)? {
+                        Some(edit) => {
+                            attempt.edit = Some(edit.family.to_owned());
+                            Some(edit.term.anonymous())
+                        }
+                        None => attempt.refuse(
+                            Disposition::Unchanged,
+                            format!("no {intent} edit applies at the site"),
+                        ),
+                    },
+                );
+            }
+            (_, Some(ollama)) => ollama,
+            (_, None) => return Err("a model arm has no Ollama client".into()),
         };
         let (original, context) = graph.context(&attempt.site)?;
         let prompt = prompt(
@@ -274,11 +350,15 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local {
         if index >= sites.len() {
             return Err(Error::illegal_state("a corpus entry has no site"));
         }
+        let site = sites.swap_remove(index);
+        let seed = (state.rand_mut().next() >> 32) as u32;
+        let intent = self.intents[state.rand_mut().below_or_zero(self.intents.len())];
         let mut attempt = Attempt::new(
             self.journal.borrow().attempts.len(),
             sha256(input.as_ref()),
-            sites.swap_remove(index),
-            (state.rand_mut().next() >> 32) as u32,
+            site,
+            seed,
+            intent,
         );
         let started = Instant::now();
         let term = self.propose(&graph, &mut attempt).map_err(failure)?;

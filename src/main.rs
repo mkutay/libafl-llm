@@ -8,18 +8,22 @@ use libafl_llm::{
 
 const USAGE: &str = "\
 Usage:
-  libafl-llm fuzz --arm random|minimal|typed --lean PATH --nanoda PATH --con-leche PATH
-                  --llvm DIR --output NEW_DIR [--corpus DIR] [--group PREFIX] [--requests N] [--seed N]
-                  [--grow true|false] [--model NAME] [--ollama HOST:PORT] [--timeout-ms N]
+  libafl-llm fuzz --arm random|structured|minimal|typed --lean PATH --nanoda PATH
+                  --con-leche PATH --llvm DIR --output NEW_DIR [--corpus DIR] [--group PREFIX]
+                  [--intents LIST] [--requests N] [--seed N] [--grow true|false] [--model NAME]
+                  [--ollama HOST:PORT] [--timeout-ms N]
 
 fuzz: check the Arena seeds and oracle controls, then replace one local subterm per
 request, check every new export with the official Lean kernel, Nanoda and con-leche,
-and measure the official kernel's region coverage. --lean must come from a
-KERNEL_COVERAGE build; --con-leche is the one in the Lean 4.36.0 release; --llvm
-holds the llvm-profdata and llvm-cov that match the Clang that built Lean.
+and measure the official kernel's region coverage. Each request draws an intent
+from --intents, a comma-separated list of same, near, boundary and cost. --lean
+must come from a KERNEL_COVERAGE build; --con-leche is the one in the Lean 4.36.0
+release; --llvm holds the llvm-profdata and llvm-cov that match the Clang that
+built Lean.
 
-Defaults: --corpus arena/corpus --group tutorial/ --requests 100 --seed 1 --grow true
-          --model gemma4:12b-it-q4_K_M --ollama 127.0.0.1:11434 --timeout-ms 10000";
+Defaults: --corpus arena/corpus --group tutorial/ --intents same,near,boundary,cost
+          --requests 100 --seed 1 --grow true --model gemma4:12b-it-q4_K_M
+          --ollama 127.0.0.1:11434 --timeout-ms 10000";
 
 fn main() {
     if let Err(error) = run(env::args().skip(1).collect()) {
@@ -50,6 +54,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     "--output",
                     "--corpus",
                     "--group",
+                    "--intents",
                     "--requests",
                     "--seed",
                     "--grow",
@@ -67,6 +72,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 output: flags.required("--output")?.into(),
                 corpus: flags.or("--corpus", "arena/corpus").into(),
                 group: flags.or("--group", "tutorial/").into(),
+                intents: flags
+                    .or("--intents", "same,near,boundary,cost")
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<std::result::Result<_, _>>()?,
                 requests: flags.or("--requests", "100").parse()?,
                 seed: flags.or("--seed", "1").parse()?,
                 grow: flags.or("--grow", "true").parse()?,

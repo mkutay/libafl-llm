@@ -13,6 +13,7 @@ use std::{
 
 use libafl_llm::{
     fuzz::{self, Arm, Config},
+    mutator::Intent,
     ollama, sha256,
 };
 use serde_json::{Value, json};
@@ -210,6 +211,7 @@ fn config(
         llvm,
         output: root.join("runs/run"),
         arm,
+        intents: Intent::ALL.to_vec(),
         requests,
         seed: 1,
         grow,
@@ -379,12 +381,14 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
                 attempt["parent"].clone(),
                 attempt["site"].clone(),
                 attempt["seed"].clone(),
+                attempt["intent"].clone(),
             )
         };
         attempts.iter().map(visit).collect::<Vec<_>>()
     };
     let random = visits(Arm::Random, String::new());
     assert_eq!(random.len(), 8);
+    assert_eq!(random, visits(Arm::Structured, String::new()));
     for arm in [Arm::Minimal, Arm::Typed] {
         assert_eq!(
             random,
@@ -400,4 +404,39 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         random.iter().any(|visit| visit.0 != random[0].0),
         "both seeds are visited"
     );
+    assert!(
+        random.iter().any(|visit| visit.3 != random[0].3),
+        "requests draw different intents"
+    );
+}
+
+#[test]
+fn the_structured_arm_follows_each_request_intent() {
+    let root = tempfile::tempdir().unwrap();
+    let seeds = [identity()];
+    let mut config = config(
+        root.path(),
+        &seeds,
+        Arm::Structured,
+        24,
+        false,
+        String::new(),
+    );
+    config.intents = vec![Intent::Same, Intent::Cost];
+    let summary = fuzz::run(&config).unwrap();
+    let attempts = lines(&config.output.join("attempts.jsonl"));
+    assert_eq!(attempts.len(), 24);
+    for attempt in &attempts {
+        let family = attempt["edit"].as_str().unwrap();
+        let families: &[&str] = match attempt["intent"].as_str().unwrap() {
+            "same" => &["beta", "zeta", "eta"],
+            "cost" => &["beta_ladder", "let_ladder"],
+            intent => panic!("unexpected intent {intent}"),
+        };
+        assert!(families.contains(&family), "{attempt}");
+        assert!(attempt["prompt"].is_null() && attempt["tokens"].is_null());
+    }
+    let requests = |intent: &str| summary["intents"][intent]["requests"].as_u64().unwrap();
+    assert_eq!(requests("same") + requests("cost"), 24);
+    assert!(summary["intents"].get("near").is_none());
 }

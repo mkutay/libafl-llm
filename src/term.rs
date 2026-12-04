@@ -67,7 +67,8 @@ impl Level {
         }
     }
 
-    fn positive(&self) -> bool {
+    /// Whether the level is at least 1 for every value of its parameters.
+    pub(crate) fn positive(&self) -> bool {
         match self {
             Self::Zero | Self::Param(_) => false,
             Self::Succ(_) => true,
@@ -170,6 +171,7 @@ impl fmt::Display for Name {
 pub(crate) struct TypeBudget {
     remaining: usize,
     depth: usize,
+    max_depth: usize,
 }
 
 impl TypeBudget {
@@ -177,11 +179,21 @@ impl TypeBudget {
         Self {
             remaining: 1024,
             depth: 0,
+            max_depth: 48,
+        }
+    }
+
+    /// A budget for copying a whole subterm or definition to edit it.
+    pub(crate) fn large() -> Self {
+        Self {
+            remaining: 16_384,
+            depth: 0,
+            max_depth: 512,
         }
     }
 
     pub(crate) fn visit<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        if self.depth >= 48 {
+        if self.depth >= self.max_depth {
             return None;
         }
         self.remaining = self.remaining.checked_sub(1)?;

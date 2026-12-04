@@ -125,6 +125,8 @@ pub struct Graph {
     added: Vec<Value>,
     /// Declared constants by name id.
     declarations: BTreeMap<u64, Value>,
+    /// The name ids of definitions and theorems, which the kernel can unfold.
+    unfoldable: BTreeSet<u64>,
 }
 
 impl Graph {
@@ -145,6 +147,7 @@ impl Graph {
             expressions: Table::new("ie", 0),
             added: Vec::new(),
             declarations: BTreeMap::new(),
+            unfoldable: BTreeSet::new(),
         };
         for line in text[..split].lines() {
             let mut row: Value = serde_json::from_str(line)?;
@@ -152,6 +155,11 @@ impl Graph {
             let inductives = ["types", "ctors", "recs"]
                 .into_iter()
                 .flat_map(|group| row["inductive"][group].as_array().into_iter().flatten());
+            graph.unfoldable.extend(
+                ["def", "thm"]
+                    .iter()
+                    .filter_map(|kind| row[kind]["name"].as_u64()),
+            );
             for constant in constants.into_iter().chain(inductives) {
                 if let Some(id) = constant["name"].as_u64() {
                     graph.declarations.insert(id, constant.clone());
@@ -285,6 +293,31 @@ impl Graph {
         constants
             .map(|(id, constant)| (self.name(*id), params(constant)))
             .collect()
+    }
+
+    /// The universe parameters and value of the definition or theorem `name`.
+    pub(crate) fn definition(&self, name: &Name) -> Option<(Vec<Name>, u64)> {
+        let id = self
+            .find_name(name)
+            .filter(|id| self.unfoldable.contains(id))?;
+        let declaration = self.declarations.get(&id)?;
+        let params = declaration["levelParams"].as_array()?;
+        let params = params.iter().map(|p| Some(self.name(p.as_u64()?)));
+        Some((
+            params.collect::<Option<_>>()?,
+            declaration["value"].as_u64()?,
+        ))
+    }
+
+    /// The head of application `id` and its arguments in order.
+    pub(crate) fn spine(&self, mut id: u64) -> Result<(u64, Vec<u64>)> {
+        let mut arguments = Vec::new();
+        while let Some(app) = self.expr(id)?.get("app") {
+            arguments.push(id_of(app, "arg")?);
+            id = id_of(app, "fn")?;
+        }
+        arguments.reverse();
+        Ok((id, arguments))
     }
 
     /// The universe parameters of the last declaration.
@@ -507,7 +540,7 @@ impl Graph {
         name
     }
 
-    fn is_constant(&self, name: &Name) -> bool {
+    pub(crate) fn is_constant(&self, name: &Name) -> bool {
         self.find_name(name)
             .is_some_and(|id| self.declarations.contains_key(&id))
     }

@@ -9,7 +9,8 @@ fn help_describes_the_fuzz_command() {
     let help = String::from_utf8(output.stdout).unwrap();
     for text in [
         "libafl-llm fuzz",
-        "--arm random|minimal|typed",
+        "--arm random|structured|minimal|typed",
+        "--intents LIST",
         "--grow true|false",
     ] {
         assert!(help.contains(text), "missing {text}");

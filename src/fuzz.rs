@@ -47,7 +47,7 @@ use crate::{
     checkers::{Checked, Checkers, Verdict},
     coverage::{self, Region},
     export::Graph,
-    mutator::{Attempt, Journal, Local},
+    mutator::{Attempt, Intent, Journal, Local},
     ollama::{self, Ollama},
     sha256,
 };
@@ -70,6 +70,8 @@ const MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum Arm {
     /// Random replacements, without a model.
     Random,
+    /// A mechanical edit of the request's intent, without a model.
+    Structured,
     /// The model sees the original subterm.
     Minimal,
     /// The model also sees the expected type, the binders in scope and the
@@ -83,9 +85,12 @@ impl FromStr for Arm {
     fn from_str(text: &str) -> std::result::Result<Self, String> {
         match text {
             "random" => Ok(Self::Random),
+            "structured" => Ok(Self::Structured),
             "minimal" => Ok(Self::Minimal),
             "typed" => Ok(Self::Typed),
-            _ => Err(format!("unknown arm {text}; use random, minimal or typed")),
+            _ => Err(format!(
+                "unknown arm {text}; use random, structured, minimal or typed"
+            )),
         }
     }
 }
@@ -105,7 +110,9 @@ pub struct Config {
     /// A new directory for the run.
     pub output: PathBuf,
     pub arm: Arm,
-    /// The number of requests: model calls, or random replacements.
+    /// The intents that requests draw from uniformly.
+    pub intents: Vec<Intent>,
+    /// The number of requests: model calls, or replacements drawn without a model.
     pub requests: u64,
     pub seed: u64,
     /// Whether accepted mutants that reach new kernel regions join the corpus.
@@ -124,6 +131,9 @@ pub fn run(config: &Config) -> Result<Value> {
     if config.requests == 0 {
         return Err("the number of requests must be positive".into());
     }
+    if config.intents.is_empty() {
+        return Err("at least one intent is needed".into());
+    }
     let started = Instant::now();
     let arena = Arena::open(&config.corpus)?;
     let checkers = Checkers::new(
@@ -133,7 +143,7 @@ pub fn run(config: &Config) -> Result<Value> {
         &config.llvm,
         config.timeout,
     )?;
-    let ollama = (config.arm != Arm::Random)
+    let ollama = matches!(config.arm, Arm::Minimal | Arm::Typed)
         .then(|| Ollama::new(&config.ollama, &config.model, MODEL_TIMEOUT));
     let digest = ollama.as_ref().map(Ollama::digest).transpose()?;
 
@@ -149,6 +159,7 @@ pub fn run(config: &Config) -> Result<Value> {
         &output.join("run.json"),
         &json!({
             "arm": config.arm,
+            "intents": config.intents,
             "requests": config.requests,
             "seed": config.seed,
             "grow": config.grow,
@@ -214,6 +225,7 @@ pub fn run(config: &Config) -> Result<Value> {
         output: output.clone(),
         journal: journal.clone(),
         seen,
+        intents: config.intents.clone(),
     };
     // One iteration per stage run, so each corpus entry yields one request.
     let mut stages = tuple_list!(StdMutationalStage::with_max_iterations(
@@ -256,7 +268,18 @@ pub fn run(config: &Config) -> Result<Value> {
     fs::remove_dir_all(&executor.work)?;
 
     let catalog = executor.checkers.profiler.regions();
-    let mut summary = summarize(journal.attempts(), &baseline, catalog);
+    let attempts: Vec<&Attempt> = journal.attempts().iter().collect();
+    let mut summary = summarize(&attempts, &baseline, catalog);
+    let mut intents = serde_json::Map::new();
+    for intent in &config.intents {
+        let subset: Vec<&Attempt> = attempts
+            .iter()
+            .copied()
+            .filter(|attempt| attempt.intent == *intent)
+            .collect();
+        intents.insert(intent.to_string(), summarize(&subset, &baseline, catalog));
+    }
+    summary["intents"] = intents.into();
     summary["arm"] = json!(config.arm);
     summary["corpus"] = state.corpus().count().into();
     summary["leads"] = leads.len().into();
@@ -341,7 +364,7 @@ fn calibrate(
 /// another route. New checking regions come from every completed run, without
 /// the regions that only report a rejection: edits that nearly match or probe
 /// a typing rule are rejected by design. Cost is the official checker's time.
-fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]) -> Value {
+fn summarize(attempts: &[&Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]) -> Value {
     let mut dispositions = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
     let mut kernel_errors = BTreeMap::new();

@@ -16,6 +16,7 @@ pub mod mutator;
 pub mod ollama;
 mod process;
 pub mod random;
+pub mod structured;
 pub mod term;
 
 use std::{

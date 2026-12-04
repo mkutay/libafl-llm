@@ -34,6 +34,67 @@ impl Graph {
         Ok(walk.sites)
     }
 
+    /// Expression `id` as a term, if it is small enough to copy.
+    pub(crate) fn term(&self, id: u64) -> Option<Term> {
+        self.decode(id, &mut TypeBudget::large())
+    }
+
+    /// The inductive type `name` at these universe levels, if its constructor
+    /// rebuilds every value from the value's projections. It needs one
+    /// constructor, no indices and projectable fields. The kernel projects
+    /// only proofs out of a proposition, so a type that may be a proposition
+    /// needs every field to be a proof.
+    pub(crate) fn structure(&self, name: &Name, levels: &[Level]) -> Option<Structure> {
+        let declaration = self.declarations.get(&self.find_name(name)?)?;
+        let [constructor] = declaration["ctors"].as_array()?.as_slice() else {
+            return None;
+        };
+        if declaration["numIndices"].as_u64()? != 0 {
+            return None;
+        }
+        let params = declaration["levelParams"].as_array()?.iter();
+        let params: Vec<_> = params
+            .map(|p| Some(self.name(p.as_u64()?)))
+            .collect::<Option<_>>()?;
+        if params.len() != levels.len() {
+            return None;
+        }
+        let instantiate = Substitution::Levels(&params, levels);
+        let constructor = constructor.as_u64()?;
+        let count = declaration["numParams"].as_u64()?;
+        let fields = self.declarations.get(&constructor)?["numFields"].as_u64()?;
+        let mut budget = TypeBudget::new();
+        let mut ty = id_of(declaration, "type").ok()?;
+        for _ in 0..count {
+            ty = id_of(&self.expr(ty).ok()?["forallE"], "body").ok()?;
+        }
+        let sort = instantiate.apply(&self.decode(ty, &mut budget)?, &mut budget)?;
+        let Term::Sort(level) = sort else {
+            return None;
+        };
+        if !level.positive() {
+            let mut ty = id_of(self.declarations.get(&constructor)?, "type").ok()?;
+            let mut binders = Vec::new();
+            for i in 0..count + fields {
+                let pi = &self.expr(ty).ok()?["forallE"];
+                let domain = id_of(pi, "type").ok()?;
+                if i >= count {
+                    let sort = self.infer(domain, &binders, &mut budget)?;
+                    if instantiate.apply(&sort, &mut budget)? != Term::Sort(Level::Zero) {
+                        return None;
+                    }
+                }
+                binders.push(domain);
+                ty = id_of(pi, "body").ok()?;
+            }
+        }
+        Some(Structure {
+            constructor: self.name(constructor),
+            params: count.try_into().ok()?,
+            fields: fields.try_into().ok()?,
+        })
+    }
+
     fn decode(&self, id: u64, budget: &mut TypeBudget) -> Option<Term> {
         budget.visit(|budget| {
             let (kind, node) = entry(self.expr(id).ok()?)?;
@@ -223,6 +284,13 @@ impl Graph {
         self.is_constant(&name)
             .then(|| Term::Const(name, Vec::new()))
     }
+}
+
+/// A structure-like inductive type; see [`Graph::structure`].
+pub(crate) struct Structure {
+    pub(crate) constructor: Name,
+    pub(crate) params: usize,
+    pub(crate) fields: usize,
 }
 
 fn entry(row: &Value) -> Option<(&str, &Value)> {
