@@ -70,6 +70,9 @@ pub enum Term {
     Str(String),
     /// Field `idx`, counted from 0, of a value of the structure `name`.
     Proj(Name, u64, Box<Term>),
+    /// An expression of the export, valid where the term is placed. Text
+    /// cannot name one; replacements drawn without a model use it.
+    Row(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +106,38 @@ impl fmt::Display for Name {
             }
         }
         Ok(())
+    }
+}
+
+impl Term {
+    /// The term with every binder name anonymous. The kernel ignores binder
+    /// names, so terms that differ only in them make the same mutant.
+    pub fn anonymous(self) -> Self {
+        let binder = |b: Binder| Binder {
+            name: Name::default(),
+            ty: Box::new(b.ty.anonymous()),
+            body: Box::new(b.body.anonymous()),
+            ..b
+        };
+        match self {
+            Self::App(function, argument) => Self::App(
+                Box::new(function.anonymous()),
+                Box::new(argument.anonymous()),
+            ),
+            Self::Lam(b) => Self::Lam(binder(b)),
+            Self::Pi(b) => Self::Pi(binder(b)),
+            Self::Let(l) => Self::Let(Let {
+                name: Name::default(),
+                ty: Box::new(l.ty.anonymous()),
+                value: Box::new(l.value.anonymous()),
+                body: Box::new(l.body.anonymous()),
+                nondep: l.nondep,
+            }),
+            Self::Proj(structure, idx, value) => {
+                Self::Proj(structure, idx, Box::new(value.anonymous()))
+            }
+            term => term,
+        }
     }
 }
 

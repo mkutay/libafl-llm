@@ -226,13 +226,13 @@ fn lines(path: &Path) -> Vec<Value> {
 fn every_model_request_is_accounted_for() {
     let root = tempfile::tempdir().unwrap();
     let replies = vec![
-        r#"{"beta":"original"}"#,
-        r#"{"let":"original"}"#,
-        r#""original""#,
-        "not json",
-        r#"{"bvar":9}"#,
+        r##"{"replacement": "(fun (x : Type) => x) #0"}"##,
+        r##"{"replacement": "let x : Type := #0; x"}"##,
+        r##"{"replacement": "#0"}"##,
+        r#"{"replacement": "fun x => x"}"#,
+        r#"{"replacement": "List.nil"}"#,
         "ERROR",
-        r#"{"beta":"original"}"#,
+        r##"{"replacement": "(fun (y : Type) => y) #0"}"##,
     ];
     let config = config(
         root.path(),
@@ -257,8 +257,9 @@ fn every_model_request_is_accounted_for() {
         (summary["admitted"].as_u64(), summary["corpus"].as_u64()),
         (Some(0), Some(1))
     );
-    // The seed reaches one region; the accepted beta mutant adds `app` and
-    // the rejected let mutant `letE`.
+    // The seed reaches one region; the accepted wrapper adds `app` and the
+    // rejected let `letE`. The last reply differs from the first only in a
+    // binder name, so it makes the same mutant.
     let coverage = json!({"kernel_regions": 3, "seed_regions": 1, "new_regions": 1, "new_regions_only_rejected": 1, "partial_runs": 0});
     assert_eq!(summary["coverage"], coverage);
     assert_eq!(
@@ -279,6 +280,8 @@ fn every_model_request_is_accounted_for() {
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts.len(), 7);
     assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
+    assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) #0");
+    assert_eq!(attempts[4]["error"], "unknown constant List.nil");
     assert!(
         attempts
             .iter()
@@ -375,7 +378,7 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         attempts.iter().map(visit).collect::<Vec<_>>()
     };
     let random = visits(Arm::Random, String::new());
-    let typed = visits(Arm::Typed, ollama(vec![r#""original""#; 8]));
+    let typed = visits(Arm::Typed, ollama(vec![r#"{"replacement": "Prop"}"#; 8]));
     assert_eq!(random.len(), 8);
     assert_eq!(random, typed);
     assert!(

@@ -67,7 +67,7 @@ const MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Arm {
-    /// Random recipes, without a model.
+    /// Random replacements, without a model.
     Random,
     /// The model sees the original subterm.
     Minimal,
@@ -102,7 +102,7 @@ pub struct Config {
     /// A new directory for the run.
     pub output: PathBuf,
     pub arm: Arm,
-    /// The number of requests: model calls, or random recipes.
+    /// The number of requests: model calls, or random replacements.
     pub requests: u64,
     pub seed: u64,
     /// Whether accepted mutants that reach new kernel regions join the corpus.

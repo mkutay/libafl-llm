@@ -1,7 +1,7 @@
 //! How one request becomes a mutant, and how it is recorded.
 //!
-//! The mutator picks a site of the parent, asks the arm for a recipe and
-//! applies it. Every request ends as one line of `attempts.jsonl`; a new
+//! The mutator picks a site of the parent, asks the arm for a replacement
+//! and puts it in place. Every request ends as one line of `attempts.jsonl`; a new
 //! mutant's line is written after the checkers have judged it.
 
 use std::{
@@ -27,15 +27,16 @@ use libafl_bolts::{
     rands::{Rand, StdRand},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{
     Result,
     checkers::Checked,
-    export::{Graph, Site},
+    export::{Graph, OutOfScope, Site},
     fuzz::{Arm, failure},
     ollama::Ollama,
-    recipe::{self, Recipe},
-    sha256,
+    random, sha256,
+    term::{self, Term},
 };
 
 /// What became of one request.
@@ -44,11 +45,11 @@ use crate::{
 pub enum Disposition {
     /// No usable reply: a transport or HTTP error, or a truncated reply.
     Failed,
-    /// The reply is not a recipe.
+    /// The reply is not a replacement in JSON, or the term does not parse.
     Invalid,
-    /// The recipe uses a variable out of scope or nests too deeply.
+    /// The term names a variable, constant or universe that is not in scope.
     OutOfScope,
-    /// The recipe reproduces the original subterm.
+    /// The term equals the original subterm up to binder names.
     Unchanged,
     /// The mutant was already checked in this run.
     Duplicate,
@@ -69,9 +70,10 @@ pub struct Attempt {
     pub reply: Option<String>,
     /// Prompt and output tokens.
     pub tokens: Option<[u64; 2]>,
-    /// Time spent proposing the recipe, including any model request.
+    /// Time spent proposing the replacement, including any model request.
     pub seconds: f64,
-    pub recipe: Option<Recipe>,
+    /// The replacement as it was added, in the text of [`crate::term`].
+    pub replacement: Option<String>,
     pub disposition: Disposition,
     pub error: Option<String>,
     /// The SHA-256 of the mutant, saved in `inputs/` when checked.
@@ -92,7 +94,7 @@ impl Attempt {
             reply: None,
             tokens: None,
             seconds: 0.0,
-            recipe: None,
+            replacement: None,
             // Replaced before the attempt is recorded.
             disposition: Disposition::Failed,
             error: None,
@@ -102,39 +104,50 @@ impl Attempt {
         }
     }
 
-    /// Records why the request produced no recipe.
-    fn refuse(&mut self, disposition: Disposition, error: impl ToString) -> Option<Recipe> {
+    /// Records why the request produced no replacement.
+    fn refuse(&mut self, disposition: Disposition, error: impl ToString) -> Option<Term> {
         self.disposition = disposition;
         self.error = Some(error.to_string());
         None
     }
 }
 
-/// The model prompt: the goal, the grammar, the original subterm and, for the
-/// typed arm, its local context.
+/// The model prompt: the goal, the notation, the original subterm with its
+/// scope and, for the typed arm, its local context.
 fn prompt(original: &str, context: Option<&str>, depth: u32) -> String {
     let scope = match depth {
-        0 => "No bound variables are in scope.".to_owned(),
+        0 => "No variables are bound outside the subterm.".to_owned(),
         _ => format!(
-            "Bound variables #0 to #{} are in scope; #0 is the nearest binder.",
+            "Variables #0 to #{} are bound outside the subterm; #0 is the nearest binder.",
             depth - 1
         ),
     };
     let mut prompt = format!(
         "You are testing the Lean 4 kernel's type checker. Replace one subterm of a declaration with a different term of the same type; the kernel then checks the declaration again. The best replacement is well typed and makes the kernel do work that the original did not, such as reducing an application, unfolding a definition or deciding that two different terms are definitionally equal. An ill-typed replacement is simply rejected.\n\n\
-         Reply with one JSON value and no prose, built from:\n\
-         - \"original\": the original subterm;\n\
-         - {{\"bvar\": N}}: the bound variable #N;\n\
-         - {{\"app\": [F, A]}}: F applied to A;\n\
-         - {{\"beta\": E}}: (fun x : T => x) E, where T is the subterm's type;\n\
-         - {{\"let\": E}}: let x : T := E; x.\n\
-         Use at most two operators above any leaf. {scope}\n\n\
+         Write the replacement as a Lean core term in the notation of the original: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `Prop`, `Type`, `Sort u`, constants with their universes such as `List.nil.{{u}}`, numerals, string literals and projections such as `(p : Prod).1`. There is no elaboration: every argument is explicit, including type and instance arguments, and there is no other notation. Write a variable bound inside your term by its name and one bound outside it as #N. Use only constants that the environment declares, and keep the replacement short.\n\n\
+         Reply with JSON {{\"replacement\": \"<term>\"}} and nothing else.\n\n\
+         {scope}\n\n\
          The original subterm:\n{original}\n"
     );
     if let Some(context) = context {
         prompt += &format!("\nIts local context:\n{context}");
     }
     prompt
+}
+
+/// The JSON schema of a model reply.
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"replacement": {"type": "string"}},
+        "required": ["replacement"],
+    })
+}
+
+/// A model reply.
+#[derive(Deserialize)]
+struct Answer {
+    replacement: String,
 }
 
 /// The attempts of a run, each written to `attempts.jsonl` as it finishes.
@@ -185,14 +198,12 @@ pub(crate) struct Local {
 }
 
 impl Local {
-    /// Proposes a recipe, or records in `attempt` why there is none.
-    fn propose(&self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Recipe>> {
+    /// Proposes a replacement, or records in `attempt` why there is none.
+    fn propose(&self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
         let (depth, seed) = (attempt.site.depth, attempt.seed);
         let Some(ollama) = &self.ollama else {
-            return Ok(Some(Recipe::random(
-                &mut StdRand::with_seed(seed.into()),
-                depth,
-            )));
+            let mut rand = StdRand::with_seed(seed.into());
+            return random::replacement(&mut rand, graph, &attempt.site).map(Some);
         };
         let (original, context) = graph.context(&attempt.site)?;
         let prompt = prompt(
@@ -206,28 +217,42 @@ impl Local {
             &prompt,
         )?;
         attempt.prompt = Some(hash);
-        let reply = match ollama.generate(&prompt, &recipe::schema(depth), seed) {
+        let reply = match ollama.generate(&prompt, &schema(), seed) {
             Ok(reply) => reply,
             Err(error) => return Ok(attempt.refuse(Disposition::Failed, error)),
         };
         attempt.tokens = Some([reply.prompt_tokens, reply.output_tokens]);
-        let parsed = serde_json::from_str::<Recipe>(&reply.text);
+        let parsed = serde_json::from_str::<Answer>(&reply.text)
+            .map_err(Into::into)
+            .and_then(|answer| term::parse(&answer.replacement));
         attempt.reply = Some(reply.text);
         Ok(match parsed {
             _ if reply.truncated => {
                 attempt.refuse(Disposition::Failed, "the reply reached the token limit")
             }
             Err(error) => attempt.refuse(Disposition::Invalid, error),
-            Ok(recipe) if !recipe.fits(depth) => {
-                attempt.recipe = Some(recipe);
-                attempt.refuse(
-                    Disposition::OutOfScope,
-                    "a variable is out of scope or the nesting is too deep",
-                )
-            }
-            Ok(recipe) => Some(recipe),
+            Ok(term) => Some(term.anonymous()),
         })
     }
+}
+
+/// Adds `term` at the attempt's site: the edited export, or `None` with
+/// the disposition recorded.
+fn edit(mut graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<Vec<u8>>> {
+    let new = match graph.insert(term, attempt.site.depth.into()) {
+        Ok(new) => new,
+        Err(error) if error.is::<OutOfScope>() => {
+            attempt.refuse(Disposition::OutOfScope, error);
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    attempt.replacement = Some(graph.render(new, 0, 1200)?);
+    let edited = graph.replace(&attempt.site, new)?;
+    if edited.is_none() {
+        attempt.disposition = Disposition::Unchanged;
+    }
+    Ok(edited)
 }
 
 impl Named for Local {
@@ -256,30 +281,26 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local {
             (state.rand_mut().next() >> 32) as u32,
         );
         let started = Instant::now();
-        let recipe = self.propose(&graph, &mut attempt).map_err(failure)?;
+        let term = self.propose(&graph, &mut attempt).map_err(failure)?;
         attempt.seconds = started.elapsed().as_secs_f64();
-        if let Some(recipe) = recipe {
-            attempt.disposition = match graph.apply(&attempt.site, &recipe).map_err(failure)? {
-                None => Disposition::Unchanged,
-                Some(bytes) => {
-                    let hash = sha256(&bytes);
-                    let new = self.seen.insert(hash.clone());
-                    if new {
-                        fs::write(
-                            self.output.join("inputs").join(format!("{hash}.ndjson")),
-                            &bytes,
-                        )?;
-                        *input = BytesInput::new(bytes);
-                    }
-                    attempt.mutant = Some(hash);
-                    if new {
-                        Disposition::Checked
-                    } else {
-                        Disposition::Duplicate
-                    }
-                }
+        if let Some(term) = term
+            && let Some(bytes) = edit(graph, &term, &mut attempt).map_err(failure)?
+        {
+            let hash = sha256(&bytes);
+            let new = self.seen.insert(hash.clone());
+            if new {
+                fs::write(
+                    self.output.join("inputs").join(format!("{hash}.ndjson")),
+                    &bytes,
+                )?;
+                *input = BytesInput::new(bytes);
+            }
+            attempt.mutant = Some(hash);
+            attempt.disposition = if new {
+                Disposition::Checked
+            } else {
+                Disposition::Duplicate
             };
-            attempt.recipe = Some(recipe);
         }
         let mut journal = self.journal.borrow_mut();
         if attempt.disposition == Disposition::Checked {
@@ -321,7 +342,7 @@ mod tests {
         assert!(!minimal.contains("local context"));
         assert!(typed.ends_with(context));
         assert!(minimal.contains("The original subterm:\n#0\n"));
-        assert!(minimal.contains("Bound variables #0 to #1 are in scope"));
-        assert!(prompt("#0", None, 0).contains("No bound variables are in scope"));
+        assert!(minimal.contains("Variables #0 to #1 are bound outside the subterm"));
+        assert!(prompt("#0", None, 0).contains("No variables are bound outside the subterm"));
     }
 }

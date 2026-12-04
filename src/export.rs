@@ -7,7 +7,7 @@
 
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error, fmt,
 };
 
@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 
 use crate::{
     Result,
-    recipe::Recipe,
     term::{BinderInfo, Level, Name, Part, Term},
 };
 
@@ -218,18 +217,22 @@ impl Graph {
         Ok(())
     }
 
-    /// The export with `recipe` replacing the subterm at `site`, or `None` if
-    /// the recipe reproduces the subterm.
-    pub fn apply(mut self, site: &Site, recipe: &Recipe) -> Result<Option<Vec<u8>>> {
+    /// The expression id of the subterm at `site`.
+    pub fn original(&self, site: &Site) -> Result<u64> {
         if !self.sites()?.contains(site) {
             return Err("the site is not in this export".into());
         }
-        let root = self.field("value")?;
-        let old = self.subterm(root, &site.path)?;
-        let new = self.build(recipe, old, site)?;
-        if new == old {
+        self.subterm(self.field("value")?, &site.path)
+    }
+
+    /// The export with expression `new`, added for the scope of `site`, in
+    /// place of the subterm there, or `None` if `new` equals the subterm up
+    /// to binder names.
+    pub fn replace(mut self, site: &Site, new: u64) -> Result<Option<Vec<u8>>> {
+        if self.alpha_equal(self.original(site)?, new)? {
             return Ok(None);
         }
+        let root = self.field("value")?;
         self.declaration[self.kind]["value"] = self.rebuild(root, &site.path, new)?.into();
         let mut bytes = self.prefix;
         for row in self.added.iter().chain([&self.declaration]) {
@@ -267,7 +270,7 @@ impl Graph {
         }
         let mut constants = Vec::new();
         for (id, declaration) in self
-            .constants(&[current, site.ty], 160)?
+            .used_constants(&[current, site.ty], 160)?
             .iter()
             .filter_map(|id| Some((*id, self.declarations.get(id)?)))
             .take(12)
@@ -311,14 +314,38 @@ impl Graph {
         Ok(printer.text)
     }
 
+    /// Every declared constant with its number of universe parameters.
+    pub fn environment(&self) -> Vec<(Name, usize)> {
+        let params = |constant: &Value| constant["levelParams"].as_array().map_or(0, Vec::len);
+        let constants = self.declarations.iter();
+        constants
+            .map(|(id, constant)| (self.name(*id), params(constant)))
+            .collect()
+    }
+
+    /// The universe parameters of the last declaration.
+    pub fn universes(&self) -> Vec<Name> {
+        let params = self.declaration[self.kind]["levelParams"].as_array();
+        let ids = params.into_iter().flatten().filter_map(Value::as_u64);
+        ids.map(|id| self.name(id)).collect()
+    }
+
     /// Adds `term`, written for a place under `depth` binders, and returns
     /// its expression id. Existing names, levels and expressions are reused.
     /// A variable, constant or universe that is not in scope there is an
     /// [`OutOfScope`] error.
     pub fn insert(&mut self, term: &Term, depth: u64) -> Result<u64> {
+        self.place(term, depth, 0)
+    }
+
+    /// Adds `term` under `inner` binders of its own inside the place.
+    fn place(&mut self, term: &Term, depth: u64, inner: u64) -> Result<u64> {
         let row = match term {
-            Term::Bvar(index) if *index < depth => json!({"bvar": index}),
+            Term::Bvar(index) if *index < depth + inner => json!({"bvar": index}),
             Term::Bvar(_) => return Err(OutOfScope("a variable is out of scope".into()).into()),
+            // Its loose variables refer to the place, so it cannot go under new binders.
+            Term::Row(id) if inner == 0 => return self.expr(*id).map(|_| *id),
+            Term::Row(_) => return Err("an existing expression is placed under a binder".into()),
             Term::Sort(level) => json!({"sort": self.insert_level(level)?}),
             Term::Const(name, levels) => {
                 let name = self.constant(name)?;
@@ -329,8 +356,8 @@ impl Graph {
                 json!({"const": {"name": name, "us": levels}})
             }
             Term::App(function, argument) => json!({"app": {
-                "fn": self.insert(function, depth)?,
-                "arg": self.insert(argument, depth)?,
+                "fn": self.place(function, depth, inner)?,
+                "arg": self.place(argument, depth, inner)?,
             }}),
             Term::Lam(binder) | Term::Pi(binder) => {
                 let kind = if matches!(term, Term::Lam(_)) {
@@ -340,16 +367,16 @@ impl Graph {
                 };
                 json!({kind: {
                     "name": self.insert_name(&binder.name),
-                    "type": self.insert(&binder.ty, depth)?,
-                    "body": self.insert(&binder.body, depth + 1)?,
+                    "type": self.place(&binder.ty, depth, inner)?,
+                    "body": self.place(&binder.body, depth, inner + 1)?,
                     "binderInfo": binder.info.export(),
                 }})
             }
             Term::Let(binding) => json!({"letE": {
                 "name": self.insert_name(&binding.name),
-                "type": self.insert(&binding.ty, depth)?,
-                "value": self.insert(&binding.value, depth)?,
-                "body": self.insert(&binding.body, depth + 1)?,
+                "type": self.place(&binding.ty, depth, inner)?,
+                "value": self.place(&binding.value, depth, inner)?,
+                "body": self.place(&binding.body, depth, inner + 1)?,
                 "nondep": binding.nondep,
             }}),
             Term::Nat(digits) => json!({"natVal": digits}),
@@ -357,7 +384,7 @@ impl Graph {
             Term::Proj(structure, idx, value) => json!({"proj": {
                 "typeName": self.constant(structure)?,
                 "idx": idx,
-                "struct": self.insert(value, depth)?,
+                "struct": self.place(value, depth, inner)?,
             }}),
         };
         Ok(self.expressions.intern(row, &mut self.added))
@@ -417,7 +444,7 @@ impl Graph {
 
     /// The constants used by the expressions reachable from `roots`, visiting
     /// at most `limit` expressions.
-    fn constants(&self, roots: &[u64], limit: usize) -> Result<BTreeSet<u64>> {
+    fn used_constants(&self, roots: &[u64], limit: usize) -> Result<BTreeSet<u64>> {
         let (mut seen, mut constants) = (BTreeSet::new(), BTreeSet::new());
         let mut pending = roots.to_vec();
         while let Some(id) = pending.pop() {
@@ -431,6 +458,22 @@ impl Graph {
             }
         }
         Ok(constants)
+    }
+
+    /// Whether two expressions are equal up to binder names.
+    fn alpha_equal(&self, a: u64, b: u64) -> Result<bool> {
+        let (mut pending, mut seen) = (vec![(a, b)], HashSet::new());
+        while let Some((a, b)) = pending.pop() {
+            if a == b || !seen.insert((a, b)) {
+                continue;
+            }
+            let (left, right) = (self.expr(a)?, self.expr(b)?);
+            if shape(left) != shape(right) {
+                return Ok(false);
+            }
+            pending.extend(children(left).into_iter().zip(children(right)));
+        }
+        Ok(true)
     }
 
     fn field(&self, name: &str) -> Result<u64> {
@@ -454,35 +497,6 @@ impl Graph {
         path.iter().try_fold(root, |id, step| self.child(id, step))
     }
 
-    fn intern(&mut self, row: Value) -> u64 {
-        self.expressions.intern(row, &mut self.added)
-    }
-
-    /// Builds the replacement; it only ever places subterms at the site's own scope.
-    fn build(&mut self, recipe: &Recipe, old: u64, site: &Site) -> Result<u64> {
-        Ok(match recipe {
-            Recipe::Original => old,
-            Recipe::Bvar(index) if *index < site.depth => self.intern(json!({"bvar": index})),
-            Recipe::Bvar(_) => return Err("a variable is out of scope".into()),
-            Recipe::App(function, argument) => {
-                let function = self.build(function, old, site)?;
-                let argument = self.build(argument, old, site)?;
-                self.intern(json!({"app": {"fn": function, "arg": argument}}))
-            }
-            Recipe::Beta(inner) => {
-                let argument = self.build(inner, old, site)?;
-                let variable = self.intern(json!({"bvar": 0}));
-                let identity = self.intern(json!({"lam": {"name": 0, "type": site.ty, "body": variable, "binderInfo": "default"}}));
-                self.intern(json!({"app": {"fn": identity, "arg": argument}}))
-            }
-            Recipe::Let(inner) => {
-                let value = self.build(inner, old, site)?;
-                let variable = self.intern(json!({"bvar": 0}));
-                self.intern(json!({"letE": {"name": 0, "type": site.ty, "value": value, "body": variable, "nondep": false}}))
-            }
-        })
-    }
-
     /// Copies the ancestors of the edited subterm, leaving shared nodes untouched.
     fn rebuild(&mut self, id: u64, path: &[String], replacement: u64) -> Result<u64> {
         let Some((step, rest)) = path.split_first() else {
@@ -492,7 +506,7 @@ impl Graph {
         let child = self.rebuild(self.child(id, step)?, rest, replacement)?;
         let mut row = self.expr(id)?.clone();
         row[kind][field] = child.into();
-        Ok(self.intern(row))
+        Ok(self.expressions.intern(row, &mut self.added))
     }
 
     /// A name id as a name; 0 is the anonymous name.
@@ -754,21 +768,41 @@ fn id_of(node: &Value, field: &str) -> Result<u64> {
     id.ok_or_else(|| format!("missing {field} in {node}").into())
 }
 
+/// The fields through which an expression row refers to other expressions.
+const EDGES: [(&str, &str); 11] = [
+    ("app", "fn"),
+    ("app", "arg"),
+    ("lam", "type"),
+    ("lam", "body"),
+    ("forallE", "type"),
+    ("forallE", "body"),
+    ("letE", "type"),
+    ("letE", "value"),
+    ("letE", "body"),
+    ("proj", "struct"),
+    ("mdata", "expr"),
+];
+
+/// An expression row without its children and, for a binder, its name.
+fn shape(row: &Value) -> Value {
+    let mut shape = row.clone();
+    if let Some((kind, node)) = shape.as_object_mut().and_then(|row| row.iter_mut().next())
+        && let Some(node) = node.as_object_mut()
+    {
+        if ["lam", "forallE", "letE"].contains(&kind.as_str()) {
+            node.remove("name");
+        }
+        for (edge, field) in EDGES {
+            if edge == kind {
+                node.remove(field);
+            }
+        }
+    }
+    shape
+}
+
 /// The expression ids an expression row refers to.
 fn children(row: &Value) -> Vec<u64> {
-    const EDGES: [(&str, &str); 11] = [
-        ("app", "fn"),
-        ("app", "arg"),
-        ("lam", "type"),
-        ("lam", "body"),
-        ("forallE", "type"),
-        ("forallE", "body"),
-        ("letE", "type"),
-        ("letE", "value"),
-        ("letE", "body"),
-        ("proj", "struct"),
-        ("mdata", "expr"),
-    ];
     EDGES
         .iter()
         .filter_map(|(kind, field)| row[*kind][*field].as_u64())
@@ -823,12 +857,27 @@ mod tests {
         assert_eq!(paths, [(1, 3, 1), (2, 2, 2)]);
     }
 
+    /// Adds `term` at `site` and returns the edited export, if it changed.
+    fn edit(graph: &Graph, site: &Site, term: &Term) -> Result<Option<Vec<u8>>> {
+        let mut graph = graph.clone();
+        let new = graph.insert(term, site.depth.into())?;
+        graph.replace(site, new)
+    }
+
     #[test]
     fn edits_append_rows_and_keep_the_prefix_type_and_scope() {
         let graph = Graph::parse(&identity()).unwrap();
         let site = innermost(&graph);
-        let wrapper = Recipe::Beta(Box::new(Recipe::Original));
-        let edited = graph.clone().apply(&site, &wrapper).unwrap().unwrap();
+        let wrapper = Term::App(
+            Box::new(Term::Lam(term::Binder {
+                name: Name::default(),
+                info: BinderInfo::Default,
+                ty: Box::new(Term::Row(site.ty)),
+                body: Box::new(Term::Bvar(0)),
+            })),
+            Box::new(Term::Row(graph.original(&site).unwrap())),
+        );
+        let edited = edit(&graph, &site, &wrapper).unwrap().unwrap();
         assert!(edited.starts_with(&graph.prefix));
         let edited = Graph::parse(&edited).unwrap();
         assert_eq!(edited.declaration["def"]["type"], 4);
@@ -853,13 +902,30 @@ mod tests {
     }
 
     #[test]
-    fn identical_and_out_of_scope_edits_change_nothing() {
+    fn edits_that_only_rename_binders_or_leave_their_scope_change_nothing() {
         let graph = Graph::parse(&identity()).unwrap();
         let site = innermost(&graph);
-        assert_eq!(graph.clone().apply(&site, &Recipe::Bvar(0)).unwrap(), None);
-        assert!(graph.clone().apply(&site, &Recipe::Bvar(2)).is_err());
+        let same = |text| edit(&graph, &site, &term::parse(text).unwrap()).unwrap();
+        assert_eq!(same("#0"), None);
+        let outer = Site {
+            path: vec!["lam.body".into()],
+            ty: 3,
+            depth: 1,
+        };
+        let renamed = term::parse("fun (b : #0) => b").unwrap();
+        assert_eq!(edit(&graph, &outer, &renamed).unwrap(), None);
+        assert!(same("#1").is_some());
+        assert!(edit(&graph, &site, &term::parse("#2").unwrap()).is_err());
+        let row_under_binder = term::parse("fun (b : #0) => b").map(|term| match term {
+            Term::Lam(binder) => Term::Lam(term::Binder {
+                body: Box::new(Term::Row(1)),
+                ..binder
+            }),
+            term => term,
+        });
+        assert!(edit(&graph, &site, &row_under_binder.unwrap()).is_err());
         let foreign = Site { depth: 3, ..site };
-        assert!(graph.apply(&foreign, &Recipe::Original).is_err());
+        assert!(edit(&graph, &foreign, &Term::Bvar(0)).is_err());
     }
 
     #[test]

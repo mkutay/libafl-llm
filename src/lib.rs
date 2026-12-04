@@ -1,9 +1,9 @@
 //! Local, context-aware LLM fuzzing of the Lean kernel.
 //!
-//! A LibAFL loop replaces one local subterm of an exported Lean declaration,
-//! using a random recipe or a local Ollama model, checks every new export
-//! with the official Lean kernel, Nanoda and con-leche, and measures the
-//! official kernel's region coverage.
+//! A LibAFL loop replaces one local subterm of an exported Lean declaration
+//! with a random term or one that a local Ollama model writes, checks every
+//! new export with the official Lean kernel, Nanoda and con-leche, and
+//! measures the official kernel's region coverage.
 
 #![cfg(unix)]
 
@@ -15,7 +15,7 @@ pub mod fuzz;
 pub mod mutator;
 pub mod ollama;
 mod process;
-pub mod recipe;
+pub mod random;
 pub mod term;
 
 use std::{
