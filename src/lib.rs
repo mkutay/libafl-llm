@@ -16,6 +16,7 @@ pub mod mutator;
 pub mod ollama;
 mod process;
 pub mod recipe;
+pub mod term;
 
 use std::{
     fs,
