@@ -16,16 +16,15 @@ The text is exact: the original subterm and its context print as Lean-like core 
 
 ## Setup
 
-Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11`, which adds the `KERNEL_COVERAGE` build option and `leanchecker --brief-errors` to v4.36.0. Build it with Clang, including con-leche:
+Install Rust 1.93.1 or newer on Unix. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11`, which adds the `KERNEL_COVERAGE` build option and `leanchecker --brief-errors` to v4.36.0. Build it with Clang:
 
 ```sh
 git clone --branch kernel-coverage https://github.com/mkutay/lean4
 cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON
 make -C lean4/build/release -j"$(nproc || sysctl -n hw.logicalcpu)"
-make -C lean4/build/release/stage1 con-leche
 ```
 
-`lean4/build/release/stage1/bin/` then holds `lean`, `leanchecker` and `con-leche`. The coverage tools are the `llvm-profdata` and `llvm-cov` that match that Clang; on macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`. Build the pinned Nanoda adapter ([guide](nanoda/README.md)) and, for the model arms, install Ollama:
+`lean4/build/release/stage1/bin/` then holds `lean` and `leanchecker`. con-leche comes from the official [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0): its `bin/con-leche` is self-contained. On Apple silicon, `lean-4.36.0-darwin_aarch64.tar.zst` has SHA-256 `49acada8749ad1343eff1224a3d2510ac61ed53363d37b5e738e8c587e7deabd` and its `bin/con-leche` `58dec62973c706787b42834f720f00b969f9862948bfc2b7ae6582e5fcb36c63`. The coverage tools are the `llvm-profdata` and `llvm-cov` that match that Clang; on macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`. Build the pinned Nanoda adapter ([guide](nanoda/README.md)) and, for the model arms, install Ollama:
 
 ```sh
 cargo build --release --locked
@@ -39,6 +38,7 @@ ollama pull gemma4:12b-it-q4_K_M && ollama serve   # model arms only
 cargo run --release --locked -- fuzz --arm typed \
   --lean lean4/build/release/stage1/bin/lean \
   --nanoda nanoda/target/release/nanoda-probe \
+  --con-leche lean-4.36.0-darwin_aarch64/bin/con-leche \
   --llvm "$(dirname "$(xcrun --find llvm-cov)")" \
   --output runs/typed --requests 100
 ```

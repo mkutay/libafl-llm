@@ -8,14 +8,15 @@ use libafl_llm::{
 
 const USAGE: &str = "\
 Usage:
-  libafl-llm fuzz --arm random|minimal|typed --lean PATH --nanoda PATH --llvm DIR
-                  --output NEW_DIR [--corpus DIR] [--group PREFIX] [--requests N] [--seed N]
+  libafl-llm fuzz --arm random|minimal|typed --lean PATH --nanoda PATH --con-leche PATH
+                  --llvm DIR --output NEW_DIR [--corpus DIR] [--group PREFIX] [--requests N] [--seed N]
                   [--grow true|false] [--model NAME] [--ollama HOST:PORT] [--timeout-ms N]
 
 fuzz: check the Arena seeds and oracle controls, then replace one local subterm per
 request, check every new export with the official Lean kernel, Nanoda and con-leche,
 and measure the official kernel's region coverage. --lean must come from a
-KERNEL_COVERAGE build; --llvm holds the matching llvm-profdata and llvm-cov.
+KERNEL_COVERAGE build; --con-leche is the one in the Lean 4.36.0 release; --llvm
+holds the llvm-profdata and llvm-cov that match the Clang that built Lean.
 
 Defaults: --corpus arena/corpus --group tutorial/ --requests 100 --seed 1 --grow true
           --model gemma4:12b-it-q4_K_M --ollama 127.0.0.1:11434 --timeout-ms 10000";
@@ -44,6 +45,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     "--arm",
                     "--lean",
                     "--nanoda",
+                    "--con-leche",
                     "--llvm",
                     "--output",
                     "--corpus",
@@ -60,6 +62,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 arm: flags.required("--arm")?.parse()?,
                 lean: flags.required("--lean")?.into(),
                 nanoda: flags.required("--nanoda")?.into(),
+                con_leche: flags.required("--con-leche")?.into(),
                 llvm: flags.required("--llvm")?.into(),
                 output: flags.required("--output")?.into(),
                 corpus: flags.or("--corpus", "arena/corpus").into(),

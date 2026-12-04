@@ -42,8 +42,8 @@ fn script(path: &Path, body: &str) {
 /// Stub checkers: a malformed last row is a parse error and `REJECT` is
 /// refused by all three. The official kernel and con-leche also reject any
 /// `letE`, which Nanoda accepts, so let-wrapped mutants are disagreements.
-/// Returns `lean`, `nanoda` and the LLVM directory.
-fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+/// Returns `lean`, `nanoda`, `con-leche` and the LLVM directory.
+fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let bin = root.join("bin");
     let llvm = root.join("llvm");
     let lib = root.join("lib/lean");
@@ -81,7 +81,12 @@ echo 'NANODA_PROBE parsed'
 if grep -q REJECT input.ndjson; then echo 'NANODA_PROBE checking_panic'; exit 20; fi
 echo 'NANODA_PROBE accepted'"#,
     );
-    (bin.join("lean"), bin.join("nanoda"), llvm)
+    (
+        bin.join("lean"),
+        bin.join("nanoda"),
+        bin.join("con-leche"),
+        llvm,
+    )
 }
 
 /// Export rows as ndjson.
@@ -197,12 +202,13 @@ fn config(
     grow: bool,
     address: String,
 ) -> Config {
-    let (lean, nanoda, llvm) = checkers(root);
+    let (lean, nanoda, con_leche, llvm) = checkers(root);
     Config {
         corpus: corpus(root, seeds),
         group: "tutorial/".into(),
         lean,
         nanoda,
+        con_leche,
         llvm,
         output: root.join("runs/run"),
         arm,

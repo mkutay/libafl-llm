@@ -96,6 +96,8 @@ pub struct Config {
     /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
     pub lean: PathBuf,
     pub nanoda: PathBuf,
+    /// `con-leche` from the official Lean 4.36.0 release.
+    pub con_leche: PathBuf,
     /// The directory of the `llvm-profdata` and `llvm-cov` that match the
     /// Clang that built Lean.
     pub llvm: PathBuf,
@@ -123,7 +125,13 @@ pub fn run(config: &Config) -> Result<Value> {
     }
     let started = Instant::now();
     let arena = Arena::open(&config.corpus)?;
-    let checkers = Checkers::new(&config.lean, &config.nanoda, &config.llvm, config.timeout)?;
+    let checkers = Checkers::new(
+        &config.lean,
+        &config.nanoda,
+        &config.con_leche,
+        &config.llvm,
+        config.timeout,
+    )?;
     let ollama = (config.arm != Arm::Random)
         .then(|| Ollama::new(&config.ollama, &config.model, MODEL_TIMEOUT));
     let digest = ollama.as_ref().map(Ollama::digest).transpose()?;

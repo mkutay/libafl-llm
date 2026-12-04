@@ -19,8 +19,7 @@ use crate::{
 
 /// Lean 4.36.0 with the `KERNEL_COVERAGE` build option and
 /// `leanchecker --brief-errors`: the `kernel-coverage` branch of
-/// <https://github.com/mkutay/lean4>. Its build also provides `leanchecker`
-/// and `con-leche`.
+/// <https://github.com/mkutay/lean4>. Its build also provides `leanchecker`.
 pub const LEAN_REVISION: &str = "01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11";
 pub const NANODA_REVISION: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
 /// Checker names, in the order of [`Checked::verdicts`].
@@ -89,15 +88,21 @@ pub struct Checkers {
 }
 
 impl Checkers {
-    /// Finds `leanchecker`, `con-leche` and the kernel library beside `lean`,
-    /// requires the pinned revisions and reads coverage with the LLVM tools in `llvm`.
-    pub fn new(lean: &Path, nanoda: &Path, llvm: &Path, timeout: Duration) -> Result<Self> {
+    /// Finds `leanchecker` and the kernel library beside `lean`, requires the
+    /// pinned revisions and reads coverage with the LLVM tools in `llvm`.
+    pub fn new(
+        lean: &Path,
+        nanoda: &Path,
+        con_leche: &Path,
+        llvm: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
         let lean = canonical(lean)?;
         let bin = lean.parent().ok_or("lean has no parent directory")?;
         let programs = [
             canonical(&bin.join("leanchecker"))?,
             canonical(nanoda)?,
-            canonical(&bin.join("con-leche"))?,
+            canonical(con_leche)?,
         ];
         let library = bin.join(format!("../lib/lean/libleanshared{DLL_SUFFIX}"));
         let scratch = tempfile::tempdir()?;
