@@ -6,7 +6,9 @@
 //! its counts. Those counts are partial: a region whose count is derived from
 //! a counter that was not yet incremented can appear reached. A region is one
 //! code region of one function, keyed by its file under `src/kernel/`, the
-//! function and its span.
+//! function and its span. The sum of the code regions' execution counts
+//! measures how much kernel work a run did: it is deterministic, and it rises
+//! with extra checking that the checker's time cannot resolve.
 
 use std::{
     cell::OnceCell,
@@ -36,6 +38,8 @@ pub type Region = (String, String, [u64; 4]);
 pub struct Coverage {
     /// Ascending indices into the region catalog, `regions.json`.
     pub regions: Vec<u32>,
+    /// The sum of every kernel code region's execution count.
+    pub executions: u64,
     /// Whether the checker exited by itself. Otherwise the counts are partial.
     pub complete: bool,
 }
@@ -116,7 +120,7 @@ impl Profiler {
         fs::remove_file(dir.join(RAW))?;
         fs::remove_file(dir.join(INDEXED))?;
 
-        let (all, reached) = decode(&export)?;
+        let (all, reached, executions) = decode(&export)?;
         let changed = "the kernel's coverage map changed during the run";
         let catalog = match self.catalog.get() {
             Some(catalog) if catalog.regions.len() != all.len() => return Err(changed.into()),
@@ -128,7 +132,11 @@ impl Profiler {
             .iter()
             .map(|region| catalog.index.get(region).copied().ok_or(changed))
             .collect::<std::result::Result<_, _>>()?;
-        Ok(Some(Coverage { regions, complete }))
+        Ok(Some(Coverage {
+            regions,
+            executions,
+            complete,
+        }))
     }
 }
 
@@ -168,10 +176,11 @@ struct Function {
     regions: Vec<Vec<u64>>,
 }
 
-/// Every code region in an `llvm-cov export`, and those with a positive count.
-fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>)> {
+/// Every code region in an `llvm-cov export`, those with a positive count,
+/// and the sum of their counts.
+fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>, u64)> {
     let export: Export = serde_json::from_str(export)?;
-    let (mut all, mut reached) = (BTreeSet::new(), BTreeSet::new());
+    let (mut all, mut reached, mut executions) = (BTreeSet::new(), BTreeSet::new(), 0u64);
     for function in export.data.iter().flat_map(|data| &data.functions) {
         for region in &function.regions {
             let &[line, column, end_line, end_column, count, file, _, kind] = region.as_slice()
@@ -192,10 +201,11 @@ fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>)> {
             if count > 0 {
                 reached.insert(region.clone());
             }
+            executions = executions.saturating_add(count);
             all.insert(region);
         }
     }
-    Ok((all, reached))
+    Ok((all, reached, executions))
 }
 
 #[cfg(test)]
@@ -235,7 +245,8 @@ mod tests {
 
     #[test]
     fn only_code_regions_with_a_count_are_reached() {
-        let (all, reached) = decode(&export([1, 0, 4])).unwrap();
+        let (all, reached, executions) = decode(&export([1, 0, 4])).unwrap();
+        assert_eq!(executions, 5, "the skipped region's count is not work");
         let region = |file: &str, function: &str, line| {
             (file.to_owned(), function.to_owned(), [line, 1, line, 9])
         };
@@ -279,6 +290,7 @@ mod tests {
         fs::write(dir.join(RAW), export([1, 0, 4])).unwrap();
         let coverage = profiler.read(dir, true).unwrap().unwrap();
         assert_eq!(coverage.regions, [1, 2]);
+        assert_eq!(coverage.executions, 5);
         assert!(!dir.join(RAW).exists() && !dir.join(INDEXED).exists());
         assert_eq!(profiler.regions().len(), 3);
 

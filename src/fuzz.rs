@@ -363,13 +363,14 @@ fn calibrate(
 /// from runs that the official kernel accepted: edits that keep the value by
 /// another route. New checking regions come from every completed run, without
 /// the regions that only report a rejection: edits that nearly match or probe
-/// a typing rule are rejected by design. Cost is the official checker's time.
+/// a typing rule are rejected by design. Cost is the official kernel's region
+/// executions in complete runs, which are deterministic, and the checker's time.
 fn summarize(attempts: &[&Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]) -> Value {
     let mut dispositions = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
     let mut kernel_errors = BTreeMap::new();
     let (mut accepted, mut reached, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
-    let (mut official_seconds, mut timeouts) = (Vec::new(), 0);
+    let (mut official_seconds, mut executions, mut timeouts) = (Vec::new(), Vec::new(), 0);
     let (mut tokens, mut request_seconds, mut checker_seconds) = ([0; 2], 0.0, 0.0);
     for attempt in attempts {
         *dispositions.entry(attempt.disposition).or_insert(0) += 1;
@@ -392,6 +393,7 @@ fn summarize(attempts: &[&Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]
             timeouts += usize::from(checked.verdicts[0] == Verdict::Timeout);
             match &checked.coverage {
                 Some(coverage) if coverage.complete => {
+                    executions.push(coverage.executions);
                     if checked.verdicts[0] == Verdict::Accepted {
                         accepted.extend(&coverage.regions);
                     }
@@ -402,6 +404,7 @@ fn summarize(attempts: &[&Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]
         }
     }
     official_seconds.sort_by(f64::total_cmp);
+    executions.sort_unstable();
     json!({
         "requests": attempts.len(),
         "dispositions": dispositions,
@@ -420,6 +423,8 @@ fn summarize(attempts: &[&Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]
             "partial_runs": partial,
         },
         "cost": {
+            "kernel_executions_median": executions.get(executions.len() / 2),
+            "kernel_executions_max": executions.last(),
             "official_seconds_median": official_seconds.get(official_seconds.len() / 2),
             "official_seconds_max": official_seconds.last(),
             "official_timeouts": timeouts,

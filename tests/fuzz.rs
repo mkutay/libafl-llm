@@ -270,6 +270,8 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(summary["coverage"], coverage);
     assert_eq!(summary["cost"]["official_timeouts"], 0);
     assert!(summary["cost"]["official_seconds_max"].as_f64().unwrap() >= 0.0);
+    // Every run executes the first region once; `app` and `letE` add one each.
+    assert_eq!(summary["cost"]["kernel_executions_max"], 2);
     assert_eq!(
         (
             summary["leads"].as_u64(),
