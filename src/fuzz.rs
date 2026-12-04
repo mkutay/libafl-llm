@@ -45,6 +45,7 @@ use crate::{
     Result,
     arena::Arena,
     checkers::{Checked, Checkers, Verdict},
+    coverage::{self, Region},
     export::Graph,
     mutator::{Attempt, Journal, Local},
     ollama::{self, Ollama},
@@ -254,8 +255,8 @@ pub fn run(config: &Config) -> Result<Value> {
     )?;
     fs::remove_dir_all(&executor.work)?;
 
-    let regions = executor.checkers.profiler.regions().len();
-    let mut summary = summarize(journal.attempts(), &baseline, regions);
+    let catalog = executor.checkers.profiler.regions();
+    let mut summary = summarize(journal.attempts(), &baseline, catalog);
     summary["arm"] = json!(config.arm);
     summary["corpus"] = state.corpus().count().into();
     summary["leads"] = leads.len().into();
@@ -332,16 +333,20 @@ fn calibrate(
     Ok((corpus, baseline))
 }
 
-/// Counts dispositions, verdicts, kernel errors, coverage, tokens and time.
+/// Counts dispositions, verdicts, kernel errors, coverage, cost, tokens and
+/// time.
 ///
-/// New regions are those reached beyond the seeds by runs that the official
-/// kernel accepted. Regions that only rejected runs reach are counted
-/// separately.
-fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> Value {
+/// Coverage counts regions beyond the seeds in two ways. New regions come
+/// from runs that the official kernel accepted: edits that keep the value by
+/// another route. New checking regions come from every completed run, without
+/// the regions that only report a rejection: edits that nearly match or probe
+/// a typing rule are rejected by design. Cost is the official checker's time.
+fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, catalog: &[Region]) -> Value {
     let mut dispositions = BTreeMap::new();
     let mut verdicts = BTreeMap::new();
     let mut kernel_errors = BTreeMap::new();
-    let (mut accepted, mut rejected, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
+    let (mut accepted, mut reached, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
+    let (mut official_seconds, mut timeouts) = (Vec::new(), 0);
     let (mut tokens, mut request_seconds, mut checker_seconds) = ([0; 2], 0.0, 0.0);
     for attempt in attempts {
         *dispositions.entry(attempt.disposition).or_insert(0) += 1;
@@ -360,19 +365,20 @@ fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> 
                 *kernel_errors.entry(error.clone()).or_insert(0) += 1;
             }
             checker_seconds += checked.seconds.iter().sum::<f64>();
+            official_seconds.push(checked.seconds[0]);
+            timeouts += usize::from(checked.verdicts[0] == Verdict::Timeout);
             match &checked.coverage {
                 Some(coverage) if coverage.complete => {
-                    let reached = if checked.verdicts[0] == Verdict::Accepted {
-                        &mut accepted
-                    } else {
-                        &mut rejected
-                    };
+                    if checked.verdicts[0] == Verdict::Accepted {
+                        accepted.extend(&coverage.regions);
+                    }
                     reached.extend(&coverage.regions);
                 }
                 _ => partial += 1,
             }
         }
     }
+    official_seconds.sort_by(f64::total_cmp);
     json!({
         "requests": attempts.len(),
         "dispositions": dispositions,
@@ -380,11 +386,20 @@ fn summarize(attempts: &[Attempt], baseline: &BTreeSet<u32>, regions: usize) -> 
         "kernel_errors": kernel_errors,
         "admitted": attempts.iter().filter(|attempt| attempt.admitted).count(),
         "coverage": {
-            "kernel_regions": regions,
+            "kernel_regions": catalog.len(),
+            "reporting_regions": catalog.iter().filter(|region| coverage::reports(region)).count(),
             "seed_regions": baseline.len(),
             "new_regions": accepted.difference(baseline).count(),
-            "new_regions_only_rejected": rejected.difference(baseline).filter(|r| !accepted.contains(r)).count(),
+            "new_checking_regions": reached
+                .difference(baseline)
+                .filter(|r| !coverage::reports(&catalog[**r as usize]))
+                .count(),
             "partial_runs": partial,
+        },
+        "cost": {
+            "official_seconds_median": official_seconds.get(official_seconds.len() / 2),
+            "official_seconds_max": official_seconds.last(),
+            "official_timeouts": timeouts,
         },
         "prompt_tokens": tokens[0],
         "output_tokens": tokens[1],

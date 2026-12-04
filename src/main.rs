@@ -75,11 +75,12 @@ fn run(args: Vec<String>) -> Result<()> {
                 timeout: Duration::from_millis(flags.or("--timeout-ms", "10000").parse()?),
             })?;
             println!(
-                "{} requests, {} checked, {} admitted, {} new kernel regions, {} leads ({} reproduced)",
+                "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} new checking regions, {} leads ({} reproduced)",
                 summary["requests"],
                 summary["dispositions"]["checked"].as_u64().unwrap_or(0),
                 summary["admitted"],
                 summary["coverage"]["new_regions"],
+                summary["coverage"]["new_checking_regions"],
                 summary["leads"],
                 summary["reproduced_leads"]
             );

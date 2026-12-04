@@ -266,8 +266,10 @@ fn every_model_request_is_accounted_for() {
     // The seed reaches one region; the accepted wrapper adds `app` and the
     // rejected let `letE`. The last reply differs from the first only in a
     // binder name, so it makes the same mutant.
-    let coverage = json!({"kernel_regions": 3, "seed_regions": 1, "new_regions": 1, "new_regions_only_rejected": 1, "partial_runs": 0});
+    let coverage = json!({"kernel_regions": 3, "reporting_regions": 0, "seed_regions": 1, "new_regions": 1, "new_checking_regions": 2, "partial_runs": 0});
     assert_eq!(summary["coverage"], coverage);
+    assert_eq!(summary["cost"]["official_timeouts"], 0);
+    assert!(summary["cost"]["official_seconds_max"].as_f64().unwrap() >= 0.0);
     assert_eq!(
         (
             summary["leads"].as_u64(),

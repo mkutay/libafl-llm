@@ -40,6 +40,12 @@ pub struct Coverage {
     pub complete: bool,
 }
 
+/// Whether a region only builds or catches a kernel exception, which reports
+/// a rejection rather than checking anything.
+pub fn reports(region: &Region) -> bool {
+    region.0 == "kernel_exception.h" || region.1.contains("exception")
+}
+
 /// Converts the official checker's profiles with `llvm-profdata` and `llvm-cov`.
 pub struct Profiler {
     profdata: PathBuf,
@@ -207,6 +213,24 @@ mod tests {
              "regions": [[1, 1, 1, 9, counts[2], 0, 0, 0]]},
         ]}]})
         .to_string()
+    }
+
+    #[test]
+    fn exception_code_only_reports() {
+        let region =
+            |file: &str, function: &str| (file.to_owned(), function.to_owned(), [1, 1, 1, 9]);
+        assert!(reports(&region(
+            "kernel_exception.h",
+            "_ZN4lean16kernel_exceptionC2ERKNS_11environmentE"
+        )));
+        assert!(reports(&region(
+            "type_checker.cpp",
+            "_ZN4lean23catch_kernel_exceptionsINS_11environmentEEEP11lean_objectRKNSt3__18functionIFT_vEEE"
+        )));
+        assert!(!reports(&region(
+            "type_checker.cpp",
+            "_ZN4lean12type_checker9whnf_coreERKNS_4exprEbb"
+        )));
     }
 
     #[test]
