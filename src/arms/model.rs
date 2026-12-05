@@ -1,14 +1,16 @@
 //! The model arms: Gemma 4 under Ollama writes the replacement as text.
 //!
-//! Both arms give the model the same instructions and the original subterm.
-//! `typed` adds the subterm's local context: its expected type, the binders
-//! in scope and the types of the constants that the subterm and its type use.
+//! Both arms give the model the same instructions for the request's intent
+//! and the original subterm. `typed` adds the subterm's local context: its
+//! expected type, the binders in scope and the types of the constants that
+//! the subterm and its type use.
 
 use std::{fs, path::PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::Intent;
 use crate::{
     Result,
     export::Graph,
@@ -35,7 +37,7 @@ impl Model {
     pub(crate) fn propose(&self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
         let (original, context) = context(graph, &attempt.site)?;
         let context = self.typed.then_some(context.as_str());
-        let prompt = prompt(&original, context, attempt.site.depth);
+        let prompt = prompt(attempt.intent, &original, context, attempt.site.depth);
         let hash = sha256(prompt.as_bytes());
         fs::write(self.prompts.join(format!("{hash}.txt")), &prompt)?;
         attempt.prompt = Some(hash);
@@ -58,9 +60,28 @@ impl Model {
     }
 }
 
-/// The prompt: the goal, the notation, the original subterm with its scope
-/// and, for the typed arm, its local context.
-fn prompt(original: &str, context: Option<&str>, depth: u32) -> String {
+/// What the model should aim for under each intent, and how its replacement
+/// is scored: the first paragraph of the prompt.
+fn goal(intent: Intent) -> &'static str {
+    match intent {
+        Intent::Same => {
+            "Replace one subterm of a declaration with a different term that has the same value, so that the declaration is still accepted. The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance. Your replacement scores when the kernel accepts it after checking work that the original did not need; a term with a different value is rejected and scores nothing."
+        }
+        Intent::Near => {
+            "Replace one subterm of a declaration with a term that is nearly the same but differs in one small detail, such as one argument, variable, constant, literal or universe level. The kernel will usually reject it, which is expected. Your replacement scores by how much checking the kernel does before it finds the difference, so keep the rest of the term well typed."
+        }
+        Intent::Boundary => {
+            "Replace one subterm of a declaration with a term at the boundary of one of the kernel's typing rules, such as universe levels (`max`, `imax`, `Prop` and `Type`), the impredicativity of `Prop`, elimination from a proposition into data, or projections. Your replacement scores when whether the kernel accepts it depends on exactly how the kernel states the rule."
+        }
+        Intent::Cost => {
+            "Replace one subterm of a declaration with a term that has the same value but costs the kernel much more work to check, for example through repeated reduction, definitions to unfold again and again, or arithmetic on literals. Your replacement scores by how much work the kernel does while still accepting the declaration, so it must keep the value."
+        }
+    }
+}
+
+/// The prompt: the goal of the intent, the notation, the original subterm
+/// with its scope and, for the typed arm, its local context.
+fn prompt(intent: Intent, original: &str, context: Option<&str>, depth: u32) -> String {
     let scope = match depth {
         0 => "No variables are bound outside the subterm.".to_owned(),
         _ => format!(
@@ -69,11 +90,12 @@ fn prompt(original: &str, context: Option<&str>, depth: u32) -> String {
         ),
     };
     let mut prompt = format!(
-        "You are testing the Lean 4 kernel's type checker. Replace one subterm of a declaration with a different term of the same type; the kernel then checks the declaration again. The best replacement is well typed and makes the kernel do work that the original did not, such as reducing an application, unfolding a definition or deciding that two different terms are definitionally equal. An ill-typed replacement is simply rejected.\n\n\
+        "You are testing the Lean 4 kernel's type checker. {}\n\n\
          Write the replacement as a Lean core term in the notation of the original: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `Prop`, `Type`, `Sort u`, constants with their universes such as `List.nil.{{u}}`, numerals, string literals and projections such as `(p : Prod).1`. There is no elaboration: every argument is explicit, including type and instance arguments, and there is no other notation; for example, `Eq.refl.{{1}} Nat 0` proves `Eq.{{1}} Nat 0 0`. Write a variable bound inside your term by its name and one bound outside it as #N. Your term replaces the whole original subterm, so a variable that the original binds is out of scope unless your term binds it again, and it must differ from the original. Use only constants that the environment declares, and keep the replacement short.\n\n\
          Reply with JSON {{\"replacement\": \"<term>\"}} and nothing else.\n\n\
          {scope}\n\n\
-         The original subterm:\n{original}\n"
+         The original subterm:\n{original}\n",
+        goal(intent)
     );
     if let Some(context) = context {
         prompt += &format!("\nIts local context:\n{context}");
@@ -182,8 +204,8 @@ mod tests {
     #[test]
     fn only_the_typed_arm_sees_the_context() {
         let context = "Expected type: #1\n#0 a : #1\n#1 α : Type\n";
-        let minimal = prompt("#0", None, 2);
-        let typed = prompt("#0", Some(context), 2);
+        let minimal = prompt(Intent::Same, "#0", None, 2);
+        let typed = prompt(Intent::Same, "#0", Some(context), 2);
         assert!(
             typed.starts_with(&minimal),
             "the arms share instructions and subterm"
@@ -192,7 +214,21 @@ mod tests {
         assert!(typed.ends_with(context));
         assert!(minimal.contains("The original subterm:\n#0\n"));
         assert!(minimal.contains("Variables #0 to #1 are bound outside the subterm"));
-        assert!(prompt("#0", None, 0).contains("No variables are bound outside the subterm"));
+        assert!(
+            prompt(Intent::Same, "#0", None, 0)
+                .contains("No variables are bound outside the subterm")
+        );
+    }
+
+    #[test]
+    fn intents_change_only_the_goal() {
+        let prompts = Intent::ALL.map(|intent| prompt(intent, "#0", None, 1));
+        for (intent, prompt) in Intent::ALL.into_iter().zip(&prompts) {
+            let rest = prompt.replacen(goal(intent), "", 1);
+            assert_eq!(rest, prompts[0].replacen(goal(Intent::Same), "", 1));
+        }
+        let goals: std::collections::BTreeSet<_> = Intent::ALL.map(goal).into();
+        assert_eq!(goals.len(), 4);
     }
 
     #[test]

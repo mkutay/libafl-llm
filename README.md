@@ -13,7 +13,7 @@ The question is whether local context improves mutation per unit of inference co
 | `minimal` | Gemma 4 | the original subterm |
 | `typed` | Gemma 4 | the original subterm, expected type, binders in scope, types of its constants |
 
-Each request also draws an *intent*, which says what its edit is for and how it is measured. So far only `structured` follows it; the other arms record it.
+Each request also draws an *intent*, which says what its edit is for and how it is measured. `structured` makes an edit of that kind, the model arms are told the intent's goal and how it is scored, and `random` ignores it.
 
 | Intent | Edit | Measure | `structured` edits |
 | --- | --- | --- | --- |
