@@ -7,6 +7,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver},
     thread,
     time::Duration,
 };
@@ -148,9 +149,10 @@ fn corpus(root: &Path, seeds: &[String]) -> PathBuf {
 
 /// Serves `/api/tags` and answers each `/api/generate` with the next reply;
 /// `ERROR` is an HTTP error.
-fn ollama(replies: Vec<&'static str>) -> String {
+fn ollama(replies: Vec<&'static str>) -> (String, Receiver<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let (sent, requests) = mpsc::channel();
     thread::spawn(move || {
         let mut replies = replies.into_iter();
         for stream in listener.incoming() {
@@ -160,20 +162,26 @@ fn ollama(replies: Vec<&'static str>) -> String {
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                if let Some(value) = line.strip_prefix("Content-Length: ") {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
                     length = value.trim().parse().unwrap();
                 }
                 if line == "\r\n" {
                     break;
                 }
             }
-            reader.read_exact(&mut vec![0; length]).unwrap();
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).unwrap();
             let (status, body) = if request.starts_with("GET /api/tags") {
                 (
                     "200 OK",
                     json!({"models": [{"name": ollama::DEFAULT_MODEL, "digest": "stub"}]}),
                 )
             } else {
+                assert!(request.starts_with("POST /api/generate "));
+                sent.send(serde_json::from_slice(&payload).unwrap())
+                    .unwrap();
                 match replies.next().unwrap() {
                     "ERROR" => ("500 Internal Server Error", json!({"error": "stub"})),
                     reply => (
@@ -190,7 +198,7 @@ fn ollama(replies: Vec<&'static str>) -> String {
             reader.get_mut().write_all(response.as_bytes()).unwrap();
         }
     });
-    address
+    (address, requests)
 }
 
 fn config(
@@ -240,14 +248,8 @@ fn every_model_request_is_accounted_for() {
         "ERROR",
         r#"{"replacement": "(fun (y : Type) => y) Prop"}"#,
     ];
-    let config = config(
-        root.path(),
-        &[one_site()],
-        Arm::Typed,
-        7,
-        false,
-        ollama(replies),
-    );
+    let (address, requests) = ollama(replies);
+    let config = config(root.path(), &[one_site()], Arm::Typed, 7, false, address);
     let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
     let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 1, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
     assert_eq!(summary["dispositions"], dispositions);
@@ -289,6 +291,31 @@ fn every_model_request_is_accounted_for() {
 
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts.len(), 7);
+    let run: Value =
+        serde_json::from_slice(&fs::read(config.output.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run["model_digest"], "stub");
+    assert_eq!(
+        run["sampling"],
+        json!({"temperature": 0.7, "top_p": 0.9, "num_ctx": 8192, "num_predict": 512})
+    );
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), attempts.len());
+    for (request, attempt) in requests.iter().zip(&attempts) {
+        let mut options = run["sampling"].clone();
+        options["seed"] = attempt["seed"].clone();
+        assert_eq!(request["options"], options);
+        assert_eq!(request["model"], ollama::DEFAULT_MODEL);
+        assert_eq!(request["stream"], false);
+        assert_eq!(request["think"], false);
+        assert_eq!(
+            request["format"],
+            json!({
+                "type": "object", "properties": {"replacement": {"type": "string"}}, "required": ["replacement"],
+            })
+        );
+        let prompt = request["prompt"].as_str().unwrap();
+        assert_eq!(sha256(prompt.as_bytes()), attempt["prompt"]);
+    }
     assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
     assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) Prop");
     assert_eq!(attempts[4]["error"], "unknown constant List.nil");
@@ -392,10 +419,8 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     assert_eq!(random.len(), 8);
     assert_eq!(random, visits(Arm::Structured, String::new()));
     for arm in [Arm::Minimal, Arm::Typed] {
-        assert_eq!(
-            random,
-            visits(arm, ollama(vec![r#"{"replacement": "Prop"}"#; 8]))
-        );
+        let (address, _requests) = ollama(vec![r#"{"replacement": "Prop"}"#; 8]);
+        assert_eq!(random, visits(arm, address));
     }
     assert!(
         random

@@ -38,6 +38,7 @@ use libafl_bolts::{
     tuples::{RefIndexable, tuple_list},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     Result,
@@ -115,30 +116,6 @@ struct RunRecord<'a> {
     version: &'static str,
 }
 
-/// `calibration.json`: the seeds and the oracle controls.
-#[derive(Serialize)]
-struct Calibration {
-    seeds: Vec<SeedCheck>,
-    controls: Vec<ControlCheck>,
-}
-
-#[derive(Serialize)]
-struct SeedCheck {
-    name: String,
-    sha256: String,
-    sites: usize,
-    /// Absent for a seed without sites, which is not checked.
-    checked: Option<Checked>,
-    /// Whether the seed joined the starting corpus.
-    admitted: bool,
-}
-
-#[derive(Serialize)]
-struct ControlCheck {
-    name: String,
-    checked: Checked,
-}
-
 /// A lead in `leads.json`, with two more checks of the same export.
 #[derive(Serialize)]
 struct Lead<'a> {
@@ -183,29 +160,24 @@ pub struct Totals {
     pub checker_seconds: f64,
 }
 
-/// Region counts. New regions lie beyond those the seeds reach.
+/// Kernel region counts relative to the seed baseline.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CoverageTotals {
     pub kernel_regions: usize,
-    /// Regions that only build or catch a kernel exception, which report a
-    /// rejection rather than check anything.
     pub reporting_regions: usize,
     pub seed_regions: usize,
-    /// New regions that runs the official kernel accepted reach: edits that
-    /// keep the value by another route.
+    /// New regions reached by exports the official kernel accepted.
     pub new_regions: usize,
-    /// New regions, other than reporting ones, that any completed run
-    /// reaches: these also reward edits that nearly match or probe a typing
-    /// rule, which are rejected by design.
+    /// New regions reached by any completed run, excluding exception reporting.
     pub new_checking_regions: usize,
-    /// Runs stopped at the deadline, whose partial counts are not used.
+    /// Runs whose incomplete profiles were excluded from the region counts.
     pub partial_runs: usize,
 }
 
-/// The official checker's cost.
+/// The official checker's cost: kernel region executions of complete runs,
+/// time and timeouts.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CostTotals {
-    /// Kernel region executions of complete runs; see [`coverage`].
     pub kernel_executions_median: Option<u64>,
     pub kernel_executions_max: Option<u64>,
     pub official_seconds_median: Option<f64>,
@@ -412,13 +384,13 @@ fn calibrate(
             fs::write(input, &seed.bytes)?;
             corpus.push(seed.bytes);
         }
-        seeds.push(SeedCheck {
-            name: seed.name,
-            sha256: hash,
-            sites,
-            checked,
-            admitted,
-        });
+        seeds.push(json!({
+            "name": seed.name,
+            "sha256": hash,
+            "sites": sites,
+            "checked": checked,
+            "admitted": admitted,
+        }));
     }
 
     let (mut controls, mut sound) = (Vec::new(), true);
@@ -428,10 +400,7 @@ fn calibrate(
             .verdicts
             .iter()
             .all(|v| matches!(v, Verdict::Rejected | Verdict::CheckPanic));
-        controls.push(ControlCheck {
-            name: name.into(),
-            checked,
-        });
+        controls.push(json!({"name": name, "checked": checked}));
     }
     // A valid header followed by a broken row must be a parse error everywhere.
     let bytes = arena.export(CONTROLS[0])?.bytes;
@@ -441,14 +410,11 @@ fn calibrate(
         .unwrap_or_default();
     let checked = checkers.check(&[header, b"\n{\n".as_slice()].concat(), &work)?;
     sound &= checked.verdicts.iter().all(|v| *v == Verdict::ParseError);
-    controls.push(ControlCheck {
-        name: "malformed".into(),
-        checked,
-    });
+    controls.push(json!({"name": "malformed", "checked": checked}));
 
     write(
         &output.join("calibration.json"),
-        &Calibration { seeds, controls },
+        &BTreeMap::from([("seeds", seeds), ("controls", controls)]),
     )?;
     if corpus.is_empty() {
         let error = format!("no seed in {group:?} has a site and is accepted by every checker");

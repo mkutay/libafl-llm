@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use ureq::{Agent, Body, http::Response};
 
 use crate::Result;
@@ -44,17 +44,6 @@ pub struct Reply {
     pub truncated: bool,
 }
 
-#[derive(Serialize)]
-struct Generate<'a> {
-    model: &'a str,
-    prompt: &'a str,
-    /// The JSON schema of the reply.
-    format: &'a Value,
-    stream: bool,
-    think: bool,
-    options: Sampling,
-}
-
 #[derive(Deserialize)]
 struct Generated {
     response: String,
@@ -88,8 +77,6 @@ pub struct Ollama {
 }
 
 impl Ollama {
-    /// A client for `model` on the server at `address` (`host:port`); each
-    /// request may take up to `timeout`.
     pub fn new(address: &str, model: &str, timeout: Duration) -> Self {
         let agent = Agent::config_builder()
             .timeout_global(Some(timeout))
@@ -107,8 +94,7 @@ impl Ollama {
 
     /// The digest of the installed model.
     pub fn digest(&self) -> Result<String> {
-        let response = self.agent.get(format!("{}/api/tags", self.base)).call();
-        let tags: Tags = read(response)?;
+        let tags: Tags = read(self.agent.get(format!("{}/api/tags", self.base)).call())?;
         let mut models = tags.models.into_iter();
         let model = models.find(|tag| tag.name == self.model || tag.model == self.model);
         model
@@ -118,17 +104,18 @@ impl Ollama {
 
     /// Generates one reply constrained by the JSON `schema`.
     pub fn generate(&self, prompt: &str, schema: &Value, seed: u32) -> Result<Reply> {
-        let request = Generate {
-            model: &self.model,
-            prompt,
-            format: schema,
-            stream: false,
-            think: false,
-            options: Sampling {
-                seed: Some(seed),
-                ..sampling()
-            },
+        let options = Sampling {
+            seed: Some(seed),
+            ..sampling()
         };
+        let request = json!({
+            "model": self.model,
+            "prompt": prompt,
+            "format": schema,
+            "stream": false,
+            "think": false,
+            "options": options,
+        });
         let url = format!("{}/api/generate", self.base);
         let generated: Generated = read(self.agent.post(url).send_json(&request))?;
         if !generated.done {
@@ -154,38 +141,4 @@ fn read<T: DeserializeOwned>(
         return Err(format!("Ollama answered HTTP {}: {body}", status.as_u16()).into());
     }
     Ok(response.body_mut().read_json()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn requests_carry_the_schema_sampling_and_seed() {
-        let schema = json!({"type": "object"});
-        let request = Generate {
-            model: DEFAULT_MODEL,
-            prompt: "p",
-            format: &schema,
-            stream: false,
-            think: false,
-            options: Sampling {
-                seed: Some(7),
-                ..sampling()
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            json!({"model": DEFAULT_MODEL, "prompt": "p", "format": {"type": "object"},
-                   "stream": false, "think": false,
-                   "options": {"temperature": 0.7, "top_p": 0.9, "num_ctx": 8192, "num_predict": 512, "seed": 7}})
-        );
-        let recorded = serde_json::to_value(sampling()).unwrap();
-        assert!(
-            recorded.get("seed").is_none(),
-            "a run records sampling without a seed"
-        );
-    }
 }
