@@ -12,8 +12,8 @@ use std::{
 };
 
 use libafl_llm::{
-    fuzz::{self, Arm, Config},
-    mutator::Intent,
+    arms::{Arm, Intent},
+    fuzz::{self, Config},
     ollama, sha256,
 };
 use serde_json::{Value, json};
@@ -248,7 +248,7 @@ fn every_model_request_is_accounted_for() {
         false,
         ollama(replies),
     );
-    let summary = fuzz::run(&config).unwrap();
+    let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
     let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 1, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
     assert_eq!(summary["dispositions"], dispositions);
     assert_eq!(
@@ -334,7 +334,7 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
         true,
         String::new(),
     );
-    let summary = fuzz::run(&config).unwrap();
+    let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
     assert_eq!(summary["requests"], 12);
     // Every accepted mutant reaches the `app` region, so only the first is new.
     let accepted = summary["verdicts"]["Accepted/Accepted/Accepted"].as_u64();
@@ -425,7 +425,7 @@ fn the_structured_arm_follows_each_request_intent() {
         String::new(),
     );
     config.intents = vec![Intent::Same, Intent::Cost];
-    let summary = fuzz::run(&config).unwrap();
+    let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts.len(), 24);
     for attempt in &attempts {

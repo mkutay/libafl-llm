@@ -84,6 +84,13 @@ Each request then picks the next corpus entry, one of its edit sites and an inte
 
 ## Development
 
+The code, in `src/`:
+
+- `export.rs` reads an export into typed rows (names, levels, expressions, declarations) and edits the last declaration's value copy-on-write. `term.rs` is the tree form of a replacement, and `text.rs` the notation that prints rows and parses replies.
+- `typing.rs` finds the typed edit sites by annotation, visible domains and syntax-directed inference.
+- `arms/` holds the arms (`random`, `structured`, `model`) and the request intents.
+- `mutator.rs` turns one request into a mutant and records it; `fuzz.rs` runs the LibAFL loop, calibration and totals; `checkers.rs`, `coverage.rs` and `process.rs` run the three checkers and read the official kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
+
 ```sh
 cargo fmt --package libafl-llm -- --check
 cargo clippy --locked --all-targets -- -D warnings

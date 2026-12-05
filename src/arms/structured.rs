@@ -1,5 +1,5 @@
-//! The structured arm's replacements: one mechanical edit of the request's
-//! intended kind, built from the site's type and the export.
+//! The structured arm: one mechanical edit of the request's intent, built
+//! from the site's type and the export, without a model.
 //!
 //! - [`Intent::Same`] keeps the value up to definitional equality: an
 //!   identity application (`beta`) or `let` (`zeta`) around the subterm, an
@@ -23,15 +23,16 @@
 
 use libafl_bolts::rands::Rand;
 
+use super::Intent;
 use crate::{
     Result,
-    export::{Graph, Site},
-    mutator::Intent,
-    term::{Binder, BinderInfo, Let, Level, Name, Part, Substitution, Term, TypeBudget},
+    export::Graph,
+    term::{Binder, Budget, Level, Name, Substitution, Term},
+    typing::{Site, structure},
 };
 
-/// The numbers of wrappers in a cost ladder.
-/// Deeper terms overflow the recursive printing and insertion of terms.
+/// The numbers of wrappers in a cost ladder. Much deeper terms overflow the
+/// stack of the recursive functions that insert and copy terms.
 pub const LADDERS: [usize; 3] = [16, 64, 256];
 
 /// A mechanical edit: its family and the replacement for the subterm.
@@ -72,7 +73,7 @@ struct Edits<'a> {
 
 impl<'a> Edits<'a> {
     fn new(graph: &'a Graph, site: &'a Site) -> Result<Self> {
-        let original = graph.original(site)?;
+        let original = graph.subterm(&site.path)?;
         Ok(Self {
             graph,
             site,
@@ -90,8 +91,8 @@ impl<'a> Edits<'a> {
         let original = Term::Row(self.original);
         let ty = &self.site.ty;
         let mut edits = vec![
-            edit("beta", identity(ty.clone(), original.clone())),
-            edit("zeta", binding(ty.clone(), original)),
+            edit("beta", Term::identity(ty.clone(), original.clone())),
+            edit("zeta", Term::binding(ty.clone(), original)),
         ];
         edits.extend(self.eta());
         edits.extend(self.delta()?);
@@ -105,14 +106,14 @@ impl<'a> Edits<'a> {
         let Some(Term::Pi(pi)) = &self.ty else {
             return None;
         };
-        let lifted = Substitution::Lift(1).apply(self.copy.as_ref()?, &mut TypeBudget::large())?;
+        let lifted = Substitution::Lift(1).apply(self.copy.as_ref()?, &mut Budget::large())?;
         Some(edit(
             "eta",
             Term::Lam(Binder {
                 name: Name::default(),
                 info: pi.info,
                 ty: pi.ty.clone(),
-                body: Box::new(app(lifted, Term::Bvar(0))),
+                body: Box::new(Term::app(lifted, Term::Bvar(0))),
             }),
         ))
     }
@@ -136,12 +137,12 @@ impl<'a> Edits<'a> {
             Some(Term::Row(value))
         } else {
             self.graph.term(value).and_then(|value| {
-                Substitution::Levels(&params, &levels).apply(&value, &mut TypeBudget::large())
+                Substitution::Levels(&params, &levels).apply(&value, &mut Budget::large())
             })
         };
         Ok(value.map(|value| {
             let term = arguments.into_iter().fold(value, |function, argument| {
-                app(function, Term::Row(argument))
+                Term::app(function, Term::Row(argument))
             });
             edit("delta", term)
         }))
@@ -153,20 +154,20 @@ impl<'a> Edits<'a> {
         let Term::Const(name, levels) = head else {
             return None;
         };
-        let structure = self.graph.structure(name, levels)?;
+        let structure = structure(self.graph, name, levels)?;
         if params.len() != structure.params {
             return None;
         }
         let constructor = Term::Const(structure.constructor, levels.clone());
-        let term = params.into_iter().cloned().fold(constructor, app);
+        let term = params.into_iter().cloned().fold(constructor, Term::app);
         let fields = (0..structure.fields as u64)
             .map(|i| Term::Proj(name.clone(), i, Box::new(Term::Row(self.original))));
-        Some(edit("struct_eta", fields.fold(term, app)))
+        Some(edit("struct_eta", fields.fold(term, Term::app)))
     }
 
     /// A numeral `n + 1` written as `Nat.succ n`, `0` as `Nat.zero`, or back.
     fn literal(&self) -> Option<Edit> {
-        let nat = |part: &str| Name(vec![Part::Str("Nat".into()), Part::Str(part.into())]);
+        let nat = |part: &str| Name::new(&["Nat", part]);
         let constant = |part: &str| {
             let name = nat(part);
             self.graph
@@ -176,7 +177,7 @@ impl<'a> Edits<'a> {
         let term = match self.copy.as_ref()? {
             Term::Nat(digits) => match digits.parse::<u128>().ok()? {
                 0 => constant("zero")?,
-                n => app(constant("succ")?, Term::Nat((n - 1).to_string())),
+                n => Term::app(constant("succ")?, Term::Nat((n - 1).to_string())),
             },
             Term::Const(name, levels) if *name == nat("zero") && levels.is_empty() => {
                 Term::Nat("0".into())
@@ -238,7 +239,12 @@ impl<'a> Edits<'a> {
             return Some(edit("level", copy));
         }
         let mut ty = self.ty.clone()?;
-        rewrite(&mut ty).then(|| edit("level_annotation", identity(ty, Term::Row(self.original))))
+        rewrite(&mut ty).then(|| {
+            edit(
+                "level_annotation",
+                Term::identity(ty, Term::Row(self.original)),
+            )
+        })
     }
 
     /// The subterm inside a ladder of identity applications or `let`s.
@@ -249,9 +255,9 @@ impl<'a> Edits<'a> {
         let mut term = Term::Row(self.original);
         for _ in 0..rungs {
             term = if lets {
-                binding(ty.clone(), term)
+                Term::binding(ty.clone(), term)
             } else {
-                identity(ty.clone(), term)
+                Term::identity(ty.clone(), term)
             };
         }
         edit(if lets { "let_ladder" } else { "beta_ladder" }, term)
@@ -260,34 +266,6 @@ impl<'a> Edits<'a> {
 
 fn edit(family: &'static str, term: Term) -> Edit {
     Edit { family, term }
-}
-
-fn app(function: Term, argument: Term) -> Term {
-    Term::App(Box::new(function), Box::new(argument))
-}
-
-/// `(fun (x : ty) => x) value`.
-fn identity(ty: Term, value: Term) -> Term {
-    app(
-        Term::Lam(Binder {
-            name: Name::default(),
-            info: BinderInfo::Default,
-            ty: Box::new(ty),
-            body: Box::new(Term::Bvar(0)),
-        }),
-        value,
-    )
-}
-
-/// `let x : ty := value; x`.
-fn binding(ty: Term, value: Term) -> Term {
-    Term::Let(Let {
-        name: Name::default(),
-        ty: Box::new(ty),
-        value: Box::new(value),
-        body: Box::new(Term::Bvar(0)),
-        nondep: false,
-    })
 }
 
 /// The head of an application and its arguments in order.
@@ -333,7 +311,7 @@ fn alternatives(leaf: &Term, scope: u64, environment: &[(Name, usize)]) -> Vec<T
             .map(|(other, _)| Term::Const(other.clone(), levels.clone()))
             .collect(),
         Term::Sort(level) => {
-            let mut sorts = vec![Term::Sort(Level::Succ(Box::new(level.clone())))];
+            let mut sorts = vec![Term::Sort(level.clone().succ())];
             if let Level::Succ(lower) = level {
                 sorts.push(Term::Sort((**lower).clone()));
             }
@@ -388,13 +366,13 @@ fn levels<'a>(term: &'a mut Term, found: &mut Vec<&'a mut Level>) {
 /// `imax level 0` (which is 0) and the other universe parameters in scope.
 fn rewrites(level: &Level, universes: &[Name]) -> Vec<Level> {
     let l = || Box::new(level.clone());
-    let one = || Box::new(Level::Succ(Box::new(Level::Zero)));
+    let one = || Box::new(Level::one());
     let mut forms = vec![
         Level::Max(l(), l()),
         Level::IMax(l(), l()),
         Level::Max(Box::new(Level::Zero), l()),
         Level::IMax(one(), l()),
-        Level::Succ(l()),
+        level.clone().succ(),
         Level::IMax(l(), Box::new(Level::Zero)),
     ];
     let others = universes.iter().map(|name| Level::Param(name.clone()));
@@ -409,7 +387,7 @@ mod tests {
     use libafl_bolts::rands::StdRand;
 
     use super::*;
-    use crate::arena::Arena;
+    use crate::{arena::Arena, arms::model::context, export::Step, text::render, typing::sites};
 
     fn seed(name: &str) -> Graph {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus");
@@ -417,8 +395,8 @@ mod tests {
     }
 
     /// Every edit of `intent` found at `path` in many draws, as text.
-    fn edits(graph: &Graph, path: &[&str], intent: Intent) -> BTreeSet<(String, String)> {
-        let sites = graph.sites().unwrap();
+    fn edits(graph: &Graph, path: &[Step], intent: Intent) -> BTreeSet<(String, String)> {
+        let sites = sites(graph).unwrap();
         let site = sites.iter().find(|site| site.path == path).unwrap();
         let mut rand = StdRand::with_seed(1);
         (0..64)
@@ -426,7 +404,7 @@ mod tests {
             .map(|edit| {
                 let mut copy = graph.clone();
                 let row = copy.insert(&edit.term, site.depth.into()).unwrap();
-                (edit.family.to_owned(), copy.render(row, 0, 400).unwrap())
+                (edit.family.to_owned(), render(&copy, row, 0, 400).unwrap())
             })
             .collect()
     }
@@ -438,8 +416,8 @@ mod tests {
     #[test]
     fn same_value_edits_wrap_unfold_and_expand() {
         let graph = seed("tutorial/112_structEta");
-        let site = graph.sites().unwrap();
-        let (original, context) = graph.context(&site[0]).unwrap();
+        let site = sites(&graph).unwrap();
+        let (original, context) = context(&graph, &site[0]).unwrap();
         assert!(original.starts_with("fun"), "{original}");
         assert!(context.starts_with("Expected type: ∀"), "{context}");
         let same = edits(&graph, &[], Intent::Same);
@@ -457,8 +435,8 @@ mod tests {
         let graph = seed("tutorial/112_structEta");
         let mut rand = StdRand::with_seed(1);
         let mut rebuilt = 0;
-        for site in graph.sites().unwrap() {
-            let original = Term::Row(graph.original(&site).unwrap());
+        for site in sites(&graph).unwrap() {
+            let original = Term::Row(graph.subterm(&site.path).unwrap());
             for _ in 0..16 {
                 let edit = replacement(&mut rand, &graph, &site, Intent::Same).unwrap();
                 let Some(Edit {
@@ -487,14 +465,10 @@ mod tests {
     #[test]
     fn numerals_are_written_with_constructors() {
         let graph = seed("tutorial/102_aNatLit");
-        let found: BTreeSet<_> = graph
-            .sites()
+        let found: BTreeSet<_> = sites(&graph)
             .unwrap()
             .iter()
-            .flat_map(|site| {
-                let path: Vec<&str> = site.path.iter().map(String::as_str).collect();
-                edits(&graph, &path, Intent::Same)
-            })
+            .flat_map(|site| edits(&graph, &site.path, Intent::Same))
             .filter(|(family, _)| family == "literal")
             .collect();
         assert!(!found.is_empty(), "no literal edit");
@@ -510,7 +484,7 @@ mod tests {
             let Ok(graph) = Graph::parse(&seed.bytes) else {
                 continue;
             };
-            for site in graph.sites().unwrap().iter().take(24) {
+            for site in sites(&graph).unwrap().iter().take(24) {
                 let mut edits = Edits::new(&graph, site).unwrap().same().unwrap();
                 for intent in Intent::ALL {
                     edits.extend(replacement(&mut rand, &graph, site, intent).unwrap());
@@ -519,7 +493,7 @@ mod tests {
                     let mut copy = graph.clone();
                     let term = edit.term.anonymous();
                     let row = copy.insert(&term, site.depth.into()).unwrap();
-                    let changed = copy.replace(site, row).unwrap().is_some();
+                    let changed = copy.replace(&site.path, row).unwrap().is_some();
                     assert!(changed, "{} {:?} {}", seed.name, site.path, edit.family);
                     seen.insert(edit.family);
                 }
@@ -544,10 +518,10 @@ mod tests {
     #[test]
     fn near_edits_change_one_leaf_and_boundary_edits_one_level() {
         let graph = seed("tutorial/022_imax1");
-        let sites = graph.sites().unwrap();
+        let sites = sites(&graph).unwrap();
         let mut rand = StdRand::with_seed(5);
         for site in &sites {
-            let original = graph.term(graph.original(site).unwrap()).unwrap();
+            let original = graph.term(graph.subterm(&site.path).unwrap()).unwrap();
             if let Some(near) = replacement(&mut rand, &graph, site, Intent::Near).unwrap() {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 let mut copy = near.term;
@@ -575,8 +549,7 @@ mod tests {
 
     #[test]
     fn rewrites_include_equivalent_and_shifted_levels() {
-        let u = Name(vec![Part::Str("u".into())]);
-        let v = Name(vec![Part::Str("v".into())]);
+        let (u, v) = (Name::new(&["u"]), Name::new(&["v"]));
         let forms = rewrites(&Level::Param(u.clone()), &[u.clone(), v.clone()]);
         assert_eq!(forms.len(), 7);
         assert!(forms.contains(&Level::Param(v)));
@@ -586,7 +559,7 @@ mod tests {
     #[test]
     fn ladders_have_the_chosen_number_of_wrappers() {
         let graph = seed("tutorial/006_betaReduction");
-        let site = &graph.sites().unwrap()[0];
+        let site = &sites(&graph).unwrap()[0];
         let mut rand = StdRand::with_seed(9);
         for _ in 0..8 {
             let edit = replacement(&mut rand, &graph, site, Intent::Cost)
@@ -603,7 +576,7 @@ mod tests {
                 rungs += 1;
             }
             assert!(LADDERS.contains(&rungs), "{rungs}");
-            assert_eq!(*term, Term::Row(graph.original(site).unwrap()));
+            assert_eq!(*term, Term::Row(graph.subterm(&site.path).unwrap()));
         }
     }
 }

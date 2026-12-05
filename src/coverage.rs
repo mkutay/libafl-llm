@@ -19,9 +19,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-use crate::{Result, canonical, process, sha256};
+use crate::{Result, canonical, checkers::Binary, process};
 
 /// The checker's `LLVM_PROFILE_FILE`; `%c` selects continuous mode.
 pub const PROFILE: &str = "official%c.profraw";
@@ -50,6 +49,14 @@ pub fn reports(region: &Region) -> bool {
     region.0 == "kernel_exception.h" || region.1.contains("exception")
 }
 
+/// The coverage tools and the instrumented kernel library.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tools {
+    pub llvm_profdata: PathBuf,
+    pub llvm_cov: PathBuf,
+    pub library: Binary,
+}
+
 /// Converts the official checker's profiles with `llvm-profdata` and `llvm-cov`.
 pub struct Profiler {
     profdata: PathBuf,
@@ -75,14 +82,13 @@ impl Profiler {
         })
     }
 
-    /// The tools and the kernel library, with the library's SHA-256.
-    pub fn describe(&self) -> Result<Value> {
-        Ok(json!({
-            "llvm_profdata": self.profdata,
-            "llvm_cov": self.cov,
-            "library": self.library,
-            "library_sha256": sha256(&fs::read(&self.library)?),
-        }))
+    /// The tools and the kernel library, as a run records them.
+    pub fn describe(&self) -> Result<Tools> {
+        Ok(Tools {
+            llvm_profdata: self.profdata.clone(),
+            llvm_cov: self.cov.clone(),
+            library: Binary::of(&self.library)?,
+        })
     }
 
     /// The region catalog, which the first profile read determines.
@@ -211,6 +217,8 @@ fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>, u64)> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
 
     use super::*;
 

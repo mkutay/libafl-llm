@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, env, time::Duration};
 use libafl_llm::{
     Result,
     fuzz::{self, Config},
+    mutator::Disposition,
     ollama,
 };
 
@@ -84,15 +85,16 @@ fn run(args: Vec<String>) -> Result<()> {
                 ollama: flags.or("--ollama", ollama::DEFAULT_ADDRESS).into(),
                 timeout: Duration::from_millis(flags.or("--timeout-ms", "10000").parse()?),
             })?;
+            let totals = &summary.totals;
             println!(
                 "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} new checking regions, {} leads ({} reproduced)",
-                summary["requests"],
-                summary["dispositions"]["checked"].as_u64().unwrap_or(0),
-                summary["admitted"],
-                summary["coverage"]["new_regions"],
-                summary["coverage"]["new_checking_regions"],
-                summary["leads"],
-                summary["reproduced_leads"]
+                totals.requests,
+                totals.dispositions.get(&Disposition::Checked).unwrap_or(&0),
+                totals.admitted,
+                totals.coverage.new_regions,
+                totals.coverage.new_checking_regions,
+                summary.leads,
+                summary.reproduced_leads
             );
             Ok(())
         }

@@ -1,6 +1,7 @@
 //! The official Lean kernel and the Nanoda and con-leche checkers.
 
 use std::{
+    collections::BTreeMap,
     env::consts::DLL_SUFFIX,
     fs,
     path::{Path, PathBuf},
@@ -8,7 +9,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
 
 use crate::{
     Result, canonical,
@@ -22,8 +22,41 @@ use crate::{
 /// <https://github.com/mkutay/lean4>. Its build also provides `leanchecker`.
 pub const LEAN_REVISION: &str = "01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11";
 pub const NANODA_REVISION: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
-/// Checker names, in the order of [`Checked::verdicts`].
-pub const NAMES: [&str; 3] = ["official", "nanoda", "con-leche"];
+/// The three checkers, in the order of [`Checked::verdicts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checker {
+    Official,
+    Nanoda,
+    ConLeche,
+}
+
+impl Checker {
+    pub const ALL: [Self; 3] = [Self::Official, Self::Nanoda, Self::ConLeche];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Nanoda => "nanoda",
+            Self::ConLeche => "con-leche",
+        }
+    }
+}
+
+/// A binary and its SHA-256, as a run records it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Binary {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+impl Binary {
+    pub fn of(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            sha256: sha256(&fs::read(path)?),
+        })
+    }
+}
 
 /// One thread, a 32 MiB stack, no permitted axioms, natural and string extensions.
 const NANODA_CONFIG: &str = r#"{"export_file_path":"input.ndjson","num_threads":1,"stack_size_bytes":33554432,"permitted_axioms":[],"unpermitted_axiom_hard_error":true,"nat_extension":true,"string_extension":true,"print_success_message":false}"#;
@@ -120,14 +153,12 @@ impl Checkers {
         })
     }
 
-    /// The path and SHA-256 of each checker binary.
-    pub fn binaries(&self) -> Result<Value> {
-        let mut binaries = Map::new();
-        for (name, path) in NAMES.iter().zip(&self.programs) {
-            let hash = sha256(&fs::read(path)?);
-            binaries.insert(name.to_string(), json!({"path": path, "sha256": hash}));
-        }
-        Ok(binaries.into())
+    /// Each checker binary by checker name.
+    pub fn binaries(&self) -> Result<BTreeMap<&'static str, Binary>> {
+        let programs = Checker::ALL.iter().zip(&self.programs);
+        programs
+            .map(|(checker, path)| Ok((checker.name(), Binary::of(path)?)))
+            .collect()
     }
 
     /// Checks `export` with all three checkers, using `dir` as their working directory.
@@ -157,7 +188,7 @@ impl Checkers {
                 self.timeout,
             )?,
         ];
-        let verdicts = [0, 1, 2].map(|i| verdict(NAMES[i], &runs[i]));
+        let verdicts = [0, 1, 2].map(|i| verdict(Checker::ALL[i], &runs[i]));
         let stdout = &runs[0].stdout;
         let kernel_error = (verdicts[0] == Verdict::Rejected).then(|| {
             stdout
@@ -177,8 +208,8 @@ impl Checkers {
 }
 
 /// Reads a verdict from a checker's exit status and output.
-pub(crate) fn verdict(checker: &str, run: &Record) -> Verdict {
-    use Verdict::*;
+pub(crate) fn verdict(checker: Checker, run: &Record) -> Verdict {
+    use {Checker::*, Verdict::*};
     match run.outcome {
         Outcome::Timeout => return Timeout,
         Outcome::Signal => return Signal,
@@ -191,32 +222,32 @@ pub(crate) fn verdict(checker: &str, run: &Record) -> Verdict {
             .any(|line| line.strip_prefix("NANODA_PROBE ") == Some(name))
     };
     match (checker, run.exit_code) {
-        ("official", Some(0)) if says("Lean default kernel accepts the solution") => Accepted,
-        ("official", Some(1))
+        (Official, Some(0)) if says("Lean default kernel accepts the solution") => Accepted,
+        (Official, Some(1))
             if says("Lean default kernel rejects the solution:")
                 || says("Quotient post-check rejects the solution:") =>
         {
             Rejected
         }
-        ("official", Some(1)) => ParseError,
-        ("nanoda", Some(0)) if stage("parsed") && stage("accepted") => Accepted,
-        ("nanoda", Some(20)) if stage("parsed") && stage("checking_panic") => CheckPanic,
-        ("nanoda", Some(11)) => ParseError,
-        ("nanoda", Some(12)) => ParsePanic,
-        ("nanoda", Some(2)) if !stage("parsed") && says("not supported by this checker") => {
+        (Official, Some(1)) => ParseError,
+        (Nanoda, Some(0)) if stage("parsed") && stage("accepted") => Accepted,
+        (Nanoda, Some(20)) if stage("parsed") && stage("checking_panic") => CheckPanic,
+        (Nanoda, Some(11)) => ParseError,
+        (Nanoda, Some(12)) => ParsePanic,
+        (Nanoda, Some(2)) if !stage("parsed") && says("not supported by this checker") => {
             Unsupported
         }
-        ("con-leche", Some(0)) if says("con-leche: accepted ") => Accepted,
-        ("con-leche", Some(1)) if says("con-leche: invalid:") => Rejected,
-        ("con-leche", Some(2)) => Unsupported,
-        ("con-leche", Some(3)) => ParseError,
+        (ConLeche, Some(0)) if says("con-leche: accepted ") => Accepted,
+        (ConLeche, Some(1)) if says("con-leche: invalid:") => Rejected,
+        (ConLeche, Some(2)) => Unsupported,
+        (ConLeche, Some(3)) => ParseError,
         _ => Unknown,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Verdict::*, *};
+    use super::{Checker::*, Verdict::*, *};
 
     fn exited(code: i32, stdout: &str, stderr: &str) -> Record {
         Record {
@@ -231,41 +262,38 @@ mod tests {
 
     #[test]
     fn an_exit_status_alone_is_not_a_verdict() {
-        assert_eq!(verdict("official", &exited(0, "", "")), Unknown);
+        assert_eq!(verdict(Official, &exited(0, "", "")), Unknown);
         assert_eq!(
-            verdict("nanoda", &exited(0, "NANODA_PROBE accepted\n", "")),
+            verdict(Nanoda, &exited(0, "NANODA_PROBE accepted\n", "")),
             Unknown
         );
-        assert_eq!(verdict("con-leche", &exited(1, "", "unrelated")), Unknown);
+        assert_eq!(verdict(ConLeche, &exited(1, "", "unrelated")), Unknown);
     }
 
     #[test]
     fn checker_outputs_have_distinct_verdicts() {
         let rejection = "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n";
-        assert_eq!(verdict("official", &exited(1, rejection, "")), Rejected);
+        assert_eq!(verdict(Official, &exited(1, rejection, "")), Rejected);
         assert_eq!(
-            verdict(
-                "official",
-                &exited(1, "", "uncaught exception: Invalid JSON")
-            ),
+            verdict(Official, &exited(1, "", "uncaught exception: Invalid JSON")),
             ParseError
         );
         let panic = "NANODA_PROBE parsed\nNANODA_PROBE checking_panic\n";
-        assert_eq!(verdict("nanoda", &exited(20, panic, "")), CheckPanic);
-        assert_eq!(verdict("nanoda", &exited(12, "", "")), ParsePanic);
+        assert_eq!(verdict(Nanoda, &exited(20, panic, "")), CheckPanic);
+        assert_eq!(verdict(Nanoda, &exited(12, "", "")), ParsePanic);
         assert_eq!(
             verdict(
-                "con-leche",
+                ConLeche,
                 &exited(1, "", "con-leche: invalid: type mismatch")
             ),
             Rejected
         );
-        assert_eq!(verdict("con-leche", &exited(2, "", "")), Unsupported);
+        assert_eq!(verdict(ConLeche, &exited(2, "", "")), Unsupported);
         let killed = Record {
             outcome: Outcome::Signal,
             ..exited(0, "", "")
         };
-        assert_eq!(verdict("official", &killed), Signal);
+        assert_eq!(verdict(Official, &killed), Signal);
     }
 
     #[test]
