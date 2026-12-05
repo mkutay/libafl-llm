@@ -177,6 +177,22 @@ impl Term {
         })
     }
 
+    /// Each direct subterm and the number of binders entered on the way to it.
+    pub(crate) fn children_mut(&mut self) -> impl Iterator<Item = (&mut Self, u64)> {
+        let children: [Option<(&mut Self, u64)>; 3] = match self {
+            Self::App(function, argument) => [Some((function, 0)), Some((argument, 0)), None],
+            Self::Lam(b) | Self::Pi(b) => [Some((&mut b.ty, 0)), Some((&mut b.body, 1)), None],
+            Self::Let(l) => [
+                Some((&mut l.ty, 0)),
+                Some((&mut l.value, 0)),
+                Some((&mut l.body, 1)),
+            ],
+            Self::Proj(_, _, value) => [Some((value, 0)), None, None],
+            _ => [None, None, None],
+        };
+        children.into_iter().flatten()
+    }
+
     /// Whether this term refers to the binder at `index`.
     pub(crate) fn uses(&self, index: u64) -> bool {
         match self {
@@ -191,29 +207,19 @@ impl Term {
 
     /// The term with every binder name anonymous. The kernel ignores binder
     /// names, so terms that differ only in them make the same mutant.
-    pub fn anonymous(self) -> Self {
-        let binder = |b: Binder| Binder {
-            name: Name::default(),
-            ty: Box::new(b.ty.anonymous()),
-            body: Box::new(b.body.anonymous()),
-            ..b
-        };
-        match self {
-            Self::App(function, argument) => Self::app(function.anonymous(), argument.anonymous()),
-            Self::Lam(b) => Self::Lam(binder(b)),
-            Self::Pi(b) => Self::Pi(binder(b)),
-            Self::Let(l) => Self::Let(Let {
-                name: Name::default(),
-                ty: Box::new(l.ty.anonymous()),
-                value: Box::new(l.value.anonymous()),
-                body: Box::new(l.body.anonymous()),
-                nondep: l.nondep,
-            }),
-            Self::Proj(structure, idx, value) => {
-                Self::Proj(structure, idx, Box::new(value.anonymous()))
+    pub fn anonymous(mut self) -> Self {
+        fn clear(term: &mut Term) {
+            match term {
+                Term::Lam(b) | Term::Pi(b) => b.name = Name::default(),
+                Term::Let(l) => l.name = Name::default(),
+                _ => {}
             }
-            term => term,
+            for (child, _) in term.children_mut() {
+                clear(child);
+            }
         }
+        clear(&mut self);
+        self
     }
 }
 

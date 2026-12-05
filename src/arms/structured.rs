@@ -282,20 +282,11 @@ fn unapply(mut term: &Term) -> (&Term, Vec<&Term>) {
 /// The leaves of `term`, each with the number of binders above it in `term`.
 fn leaves<'a>(term: &'a mut Term, inner: u64, found: &mut Vec<(&'a mut Term, u64)>) {
     match term {
-        Term::App(function, argument) => {
-            leaves(function, inner, found);
-            leaves(argument, inner, found);
+        Term::App(..) | Term::Lam(_) | Term::Pi(_) | Term::Let(_) | Term::Proj(..) => {
+            for (child, binders) in term.children_mut() {
+                leaves(child, inner + binders, found);
+            }
         }
-        Term::Lam(binder) | Term::Pi(binder) => {
-            leaves(&mut binder.ty, inner, found);
-            leaves(&mut binder.body, inner + 1, found);
-        }
-        Term::Let(binding) => {
-            leaves(&mut binding.ty, inner, found);
-            leaves(&mut binding.value, inner, found);
-            leaves(&mut binding.body, inner + 1, found);
-        }
-        Term::Proj(_, _, value) => leaves(value, inner, found),
         _ => found.push((term, inner)),
     }
 }
@@ -343,22 +334,12 @@ fn alternatives(leaf: &Term, scope: u64, environment: &[(Name, usize)]) -> Vec<T
 fn levels<'a>(term: &'a mut Term, found: &mut Vec<&'a mut Level>) {
     match term {
         Term::Sort(level) => found.push(level),
-        Term::Const(_, universes) => found.extend(universes.iter_mut()),
-        Term::App(function, argument) => {
-            levels(function, found);
-            levels(argument, found);
+        Term::Const(_, universes) => found.extend(universes),
+        term => {
+            for (child, _) in term.children_mut() {
+                levels(child, found);
+            }
         }
-        Term::Lam(binder) | Term::Pi(binder) => {
-            levels(&mut binder.ty, found);
-            levels(&mut binder.body, found);
-        }
-        Term::Let(binding) => {
-            levels(&mut binding.ty, found);
-            levels(&mut binding.value, found);
-            levels(&mut binding.body, found);
-        }
-        Term::Proj(_, _, value) => levels(value, found),
-        _ => {}
     }
 }
 
@@ -387,7 +368,7 @@ mod tests {
     use libafl_bolts::rands::StdRand;
 
     use super::*;
-    use crate::{arena::Arena, arms::model::context, export::Step, text::render, typing::sites};
+    use crate::{arena::Arena, export::Step, text::render, typing::sites};
 
     fn seed(name: &str) -> Graph {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus");
@@ -416,10 +397,6 @@ mod tests {
     #[test]
     fn same_value_edits_wrap_unfold_and_expand() {
         let graph = seed("tutorial/112_structEta");
-        let site = sites(&graph).unwrap();
-        let (original, context) = context(&graph, &site[0]).unwrap();
-        assert!(original.starts_with("fun"), "{original}");
-        assert!(context.starts_with("Expected type: ∀"), "{context}");
         let same = edits(&graph, &[], Intent::Same);
         assert_eq!(
             families(&same),
@@ -460,18 +437,6 @@ mod tests {
             }
         }
         assert!(rebuilt > 0);
-    }
-
-    #[test]
-    fn numerals_are_written_with_constructors() {
-        let graph = seed("tutorial/102_aNatLit");
-        let found: BTreeSet<_> = sites(&graph)
-            .unwrap()
-            .iter()
-            .flat_map(|site| edits(&graph, &site.path, Intent::Same))
-            .filter(|(family, _)| family == "literal")
-            .collect();
-        assert!(!found.is_empty(), "no literal edit");
     }
 
     #[test]

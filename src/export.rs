@@ -159,6 +159,22 @@ impl<'de> Deserialize<'de> for Step {
 }
 
 impl Expr {
+    /// The children and the steps that reach them, in export order.
+    fn edges_mut(&mut self) -> Vec<(Step, &mut u64)> {
+        use Step::*;
+        match self {
+            Self::App { function, arg } => vec![(Function, function), (Argument, arg)],
+            Self::Lam(b) => vec![(LamType, &mut b.ty), (LamBody, &mut b.body)],
+            Self::ForallE(b) => vec![(ForallType, &mut b.ty), (ForallBody, &mut b.body)],
+            Self::LetE {
+                ty, value, body, ..
+            } => vec![(LetType, ty), (LetValue, value), (LetBody, body)],
+            Self::Proj { value, .. } => vec![(ProjStruct, value)],
+            Self::Mdata { expr, .. } => vec![(MdataExpr, expr)],
+            _ => Vec::new(),
+        }
+    }
+
     /// The children and the steps that reach them, in the order of the export.
     pub fn children(&self) -> Vec<(Step, u64)> {
         match self {
@@ -185,23 +201,6 @@ impl Expr {
         children.find(|(s, _)| *s == step).map(|(_, id)| id)
     }
 
-    fn child_mut(&mut self, step: Step) -> Option<&mut u64> {
-        match (self, step) {
-            (Self::App { function, .. }, Step::Function) => Some(function),
-            (Self::App { arg, .. }, Step::Argument) => Some(arg),
-            (Self::Lam(b), Step::LamType) | (Self::ForallE(b), Step::ForallType) => Some(&mut b.ty),
-            (Self::Lam(b), Step::LamBody) | (Self::ForallE(b), Step::ForallBody) => {
-                Some(&mut b.body)
-            }
-            (Self::LetE { ty, .. }, Step::LetType) => Some(ty),
-            (Self::LetE { value, .. }, Step::LetValue) => Some(value),
-            (Self::LetE { body, .. }, Step::LetBody) => Some(body),
-            (Self::Proj { value, .. }, Step::ProjStruct) => Some(value),
-            (Self::Mdata { expr, .. }, Step::MdataExpr) => Some(expr),
-            _ => None,
-        }
-    }
-
     /// The type of the variable that a body step puts in scope.
     pub fn binder_type(&self) -> Option<u64> {
         match self {
@@ -215,10 +214,8 @@ impl Expr {
     /// to binder names when their shapes and their children are.
     fn shape(&self) -> Self {
         let mut shape = self.clone();
-        for (step, _) in self.children() {
-            if let Some(child) = shape.child_mut(step) {
-                *child = 0;
-            }
+        for (_, child) in shape.edges_mut() {
+            *child = 0;
         }
         match &mut shape {
             Self::Lam(b) | Self::ForallE(b) => b.name = 0,
@@ -259,6 +256,18 @@ enum LevelRow {
 enum NameRow {
     Str { pre: u64, str: String },
     Num { pre: u64, i: u64 },
+}
+
+impl NameRow {
+    fn new(pre: u64, part: &Part) -> Self {
+        match part {
+            Part::Str(text) => Self::Str {
+                pre,
+                str: text.clone(),
+            },
+            Part::Num(i) => Self::Num { pre, i: *i },
+        }
+    }
 }
 
 /// One line of an export.
@@ -375,7 +384,7 @@ pub(crate) enum Kind {
 }
 
 /// The last declaration, whose value is edited.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Last {
     Def(Edited),
@@ -394,20 +403,6 @@ struct Edited {
     /// The other fields, written back unchanged.
     #[serde(flatten)]
     rest: Map<String, Value>,
-}
-
-impl Last {
-    fn edited(&self) -> &Edited {
-        match self {
-            Self::Def(edited) | Self::Thm(edited) | Self::Opaque(edited) => edited,
-        }
-    }
-
-    fn edited_mut(&mut self) -> &mut Edited {
-        match self {
-            Self::Def(edited) | Self::Thm(edited) | Self::Opaque(edited) => edited,
-        }
-    }
 }
 
 /// The rows of one kind by id.
@@ -458,12 +453,11 @@ impl<T: Clone + Eq + Hash> Table<T> {
     }
 }
 
-/// A row created since parsing.
-#[derive(Clone, Copy)]
-enum Added {
-    Name(u64),
-    Level(u64),
-    Expr(u64),
+/// Appends `line` as JSON and a newline.
+fn write_line(bytes: &mut Vec<u8>, line: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *bytes, line)?;
+    bytes.push(b'\n');
+    Ok(())
 }
 
 /// A replacement names a variable, constant or universe that is not in scope.
@@ -483,12 +477,14 @@ impl error::Error for OutOfScope {}
 pub struct Graph {
     /// Every line before the last declaration; edits keep it byte for byte.
     prefix: Vec<u8>,
-    last: Last,
+    /// The last declaration's kind (`def`, `thm` or `opaque`) and fields.
+    kind: &'static str,
+    last: Edited,
     names: Table<NameRow>,
     levels: Table<LevelRow>,
     exprs: Table<Expr>,
-    /// Rows to write after the prefix, in the order they were created.
-    added: Vec<Added>,
+    /// The lines of the rows created since parsing, to write after the prefix.
+    added: Vec<u8>,
     /// Constants declared before the last declaration, by name id.
     constants: BTreeMap<u64, Constant>,
 }
@@ -500,8 +496,14 @@ impl Graph {
         let last = serde_json::from_str(&text[split..]).map_err(|error| {
             format!("the last export row is not a definition, theorem or opaque constant: {error}")
         })?;
+        let (kind, last) = match last {
+            Last::Def(last) => ("def", last),
+            Last::Thm(last) => ("thm", last),
+            Last::Opaque(last) => ("opaque", last),
+        };
         let mut graph = Self {
             prefix: text.as_bytes()[..split].to_vec(),
+            kind,
             last,
             names: Table::new(1),
             levels: Table::new(1),
@@ -568,12 +570,12 @@ impl Graph {
 
     /// The expression id of the last declaration's value.
     pub fn value(&self) -> u64 {
-        self.last.edited().value
+        self.last.value
     }
 
     /// The expression id of the last declaration's type.
     pub fn ty(&self) -> u64 {
-        self.last.edited().ty
+        self.last.ty
     }
 
     pub fn expr(&self, id: u64) -> Result<&Expr> {
@@ -740,7 +742,7 @@ impl Graph {
 
     /// The universe parameters of the last declaration.
     pub fn universes(&self) -> Vec<Name> {
-        self.names(&self.last.edited().level_params)
+        self.names(&self.last.level_params)
     }
 
     /// The universe parameters and value of the definition or theorem `name`.
@@ -802,7 +804,7 @@ impl Graph {
             },
             Term::Lam(binder) | Term::Pi(binder) => {
                 let binding = Binding {
-                    name: self.insert_name(&binder.name),
+                    name: self.insert_name(&binder.name)?,
                     ty: self.place(&binder.ty, depth, inner)?,
                     body: self.place(&binder.body, depth, inner + 1)?,
                     binder_info: binder.info,
@@ -814,7 +816,7 @@ impl Graph {
                 }
             }
             Term::Let(binding) => Expr::LetE {
-                name: self.insert_name(&binding.name),
+                name: self.insert_name(&binding.name)?,
                 ty: self.place(&binding.ty, depth, inner)?,
                 value: self.place(&binding.value, depth, inner)?,
                 body: self.place(&binding.body, depth, inner + 1)?,
@@ -828,15 +830,21 @@ impl Graph {
                 value: self.place(value, depth, inner)?,
             },
         };
-        Ok(self.intern(row))
+        self.intern(row)
     }
 
-    fn intern(&mut self, row: Expr) -> u64 {
-        let (id, added) = self.exprs.intern(row);
-        if added {
-            self.added.push(Added::Expr(id));
+    fn intern(&mut self, row: Expr) -> Result<u64> {
+        let (ie, new) = self.exprs.intern(row);
+        if new {
+            write_line(
+                &mut self.added,
+                &ExprLine {
+                    ie,
+                    row: &self.exprs.rows[&ie],
+                },
+            )?;
         }
-        id
+        Ok(ie)
     }
 
     fn insert_level(&mut self, level: &Level) -> Result<u64> {
@@ -846,32 +854,37 @@ impl Graph {
             Level::Max(a, b) => LevelRow::Max([self.insert_level(a)?, self.insert_level(b)?]),
             Level::IMax(a, b) => LevelRow::Imax([self.insert_level(a)?, self.insert_level(b)?]),
             Level::Param(name) => {
-                let params = &self.last.edited().level_params;
+                let params = &self.last.level_params;
                 let id = self.find_name(name).filter(|id| params.contains(id));
                 LevelRow::Param(id.ok_or_else(|| OutOfScope(format!("unknown universe {name}")))?)
             }
         };
-        let (id, added) = self.levels.intern(row);
-        if added {
-            self.added.push(Added::Level(id));
+        let (il, new) = self.levels.intern(row);
+        if new {
+            write_line(
+                &mut self.added,
+                &LevelLine {
+                    il,
+                    row: &self.levels.rows[&il],
+                },
+            )?;
         }
-        Ok(id)
+        Ok(il)
     }
 
-    fn insert_name(&mut self, name: &Name) -> u64 {
-        name.0.iter().fold(0, |pre, part| {
-            let row = match part {
-                Part::Str(text) => NameRow::Str {
-                    pre,
-                    str: text.clone(),
-                },
-                Part::Num(i) => NameRow::Num { pre, i: *i },
-            };
-            let (id, added) = self.names.intern(row);
-            if added {
-                self.added.push(Added::Name(id));
+    fn insert_name(&mut self, name: &Name) -> Result<u64> {
+        name.0.iter().try_fold(0, |pre, part| {
+            let (id, new) = self.names.intern(NameRow::new(pre, part));
+            if new {
+                write_line(
+                    &mut self.added,
+                    &NameLine {
+                        id,
+                        row: &self.names.rows[&id],
+                    },
+                )?;
             }
-            id
+            Ok(id)
         })
     }
 
@@ -883,15 +896,8 @@ impl Graph {
     }
 
     fn find_name(&self, name: &Name) -> Option<u64> {
-        name.0.iter().try_fold(0, |pre, part| {
-            self.names.find(&match part {
-                Part::Str(text) => NameRow::Str {
-                    pre,
-                    str: text.clone(),
-                },
-                Part::Num(i) => NameRow::Num { pre, i: *i },
-            })
-        })
+        let mut parts = name.0.iter();
+        parts.try_fold(0, |pre, part| self.names.find(&NameRow::new(pre, part)))
     }
 
     /// The export with expression `new`, added for the place at `path`, in
@@ -901,29 +907,10 @@ impl Graph {
         if self.alpha_equal(self.subterm(path)?, new)? {
             return Ok(None);
         }
-        let value = self.rebuild(self.value(), path, new)?;
-        self.last.edited_mut().value = value;
-        let mut bytes = std::mem::take(&mut self.prefix);
-        for added in &self.added {
-            let line = match *added {
-                Added::Name(id) => serde_json::to_vec(&NameLine {
-                    id,
-                    row: &self.names.rows[&id],
-                }),
-                Added::Level(il) => serde_json::to_vec(&LevelLine {
-                    il,
-                    row: &self.levels.rows[&il],
-                }),
-                Added::Expr(ie) => serde_json::to_vec(&ExprLine {
-                    ie,
-                    row: &self.exprs.rows[&ie],
-                }),
-            };
-            bytes.extend(line?);
-            bytes.push(b'\n');
-        }
-        bytes.extend(serde_json::to_vec(&self.last)?);
-        bytes.push(b'\n');
+        self.last.value = self.rebuild(self.value(), path, new)?;
+        let mut bytes = self.prefix;
+        bytes.extend_from_slice(&self.added);
+        write_line(&mut bytes, &BTreeMap::from([(self.kind, &self.last)]))?;
         Ok(Some(bytes))
     }
 
@@ -934,11 +921,12 @@ impl Graph {
             return Ok(replacement);
         };
         let mut row = self.expr(id)?.clone();
-        let child = row
-            .child_mut(*step)
+        let mut edges = row.edges_mut().into_iter();
+        let (_, child) = edges
+            .find(|(s, _)| s == step)
             .ok_or_else(|| format!("expression {id} has no {step}"))?;
         *child = self.rebuild(*child, rest, replacement)?;
-        Ok(self.intern(row))
+        self.intern(row)
     }
 
     /// Whether two expressions are equal up to binder names.
@@ -974,7 +962,7 @@ pub(crate) mod tests {
     }
 
     /// `def id : ∀ (α : Type), α → α := fun α a => a`.
-    fn identity() -> Graph {
+    pub(crate) fn identity() -> Graph {
         rows(&[
             json!({"meta": {"format": {"version": "3.1.0"}}}),
             json!({"in": 1, "str": {"pre": 0, "str": "α"}}),
@@ -1006,17 +994,37 @@ pub(crate) mod tests {
             panic!("a lambda");
         };
         assert_eq!((binding.ty, binding.body), (0, 5));
+        assert_eq!(Step::LetValue.to_string(), "letE.value");
         assert_eq!(graph.subterm(&[Step::LamBody, Step::LamBody]).unwrap(), 1);
         assert_eq!(
             graph.scope(&[Step::LamBody, Step::LamBody]).unwrap(),
             [0, 1]
         );
-        assert_eq!(Step::LetValue.to_string(), "letE.value");
         assert_eq!(
             serde_json::to_value([Step::Function, Step::ProjStruct]).unwrap(),
             json!(["app.fn", "proj.struct"])
         );
         assert!(Graph::parse(b"{\"ie\": 0, \"bogus\": 1}\n{\"def\": {}}\n").is_err());
+    }
+
+    #[test]
+    fn declarations_require_the_fields_of_their_kind() {
+        let last = json!({"def": {"name": 2, "type": 0, "value": 0}});
+        for incomplete in [
+            json!({"def": {"name": 1, "type": 0}}),
+            json!({"opaque": {"name": 1, "type": 0}}),
+            json!({"inductive": {"types": [{"name": 1, "type": 0}], "ctors": [], "recs": []}}),
+        ] {
+            let bytes = format!("{incomplete}\n{last}\n");
+            assert!(Graph::parse(bytes.as_bytes()).is_err(), "{incomplete}");
+        }
+        let graph = rows(&[
+            json!({"in": 1, "str": {"pre": 0, "str": "f"}}),
+            json!({"ie": 0, "sort": 0}),
+            json!({"opaque": {"name": 1, "type": 0, "value": 0}}),
+            last,
+        ]);
+        assert!(graph.definition(&Name::new(&["f"])).is_none());
     }
 
     #[test]
@@ -1084,16 +1092,10 @@ pub(crate) mod tests {
         assert!(graph.added.is_empty(), "an existing row is reused");
         let term = text::parse("fun (x : Sort (max u 1)) => x").unwrap();
         graph.insert(&term, 0).unwrap();
-        let kinds = |kind: fn(&Added) -> bool| graph.added.iter().any(kind);
-        assert!(
-            kinds(|row| matches!(row, Added::Name(_))),
-            "the binder's name"
-        );
-        assert!(kinds(|row| matches!(row, Added::Level(_))), "new levels");
-        assert!(
-            kinds(|row| matches!(row, Added::Expr(_))),
-            "new expressions"
-        );
+        let added = String::from_utf8(graph.added.clone()).unwrap();
+        for key in ["{\"in\":", "{\"il\":", "{\"ie\":"] {
+            assert!(added.contains(key), "{key} in {added}");
+        }
     }
 
     #[test]

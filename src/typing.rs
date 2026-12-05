@@ -357,7 +357,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        export::tests::rows,
+        export::tests::{identity, rows},
         text::{parse, render},
     };
 
@@ -380,23 +380,6 @@ mod tests {
         let row =
             |(path, depth, ty): &(&str, u32, &str)| (path.to_string(), *depth, ty.to_string());
         rows.iter().map(row).collect()
-    }
-
-    /// `def id : ∀ (α : Type), α → α := fun α a => a`.
-    fn identity() -> Graph {
-        rows(&[
-            json!({"in": 1, "str": {"pre": 0, "str": "α"}}),
-            json!({"in": 2, "str": {"pre": 0, "str": "a"}}),
-            json!({"il": 1, "succ": 0}),
-            json!({"ie": 0, "sort": 1}),
-            json!({"ie": 1, "bvar": 0}),
-            json!({"ie": 2, "bvar": 1}),
-            json!({"ie": 3, "forallE": {"name": 2, "type": 1, "body": 2, "binderInfo": "default"}}),
-            json!({"ie": 4, "forallE": {"name": 1, "type": 0, "body": 3, "binderInfo": "default"}}),
-            json!({"ie": 5, "lam": {"name": 2, "type": 1, "body": 1, "binderInfo": "default"}}),
-            json!({"ie": 6, "lam": {"name": 1, "type": 0, "body": 5, "binderInfo": "default"}}),
-            json!({"def": {"name": 0, "type": 4, "value": 6}}),
-        ])
     }
 
     /// `identity` with value `term`.
