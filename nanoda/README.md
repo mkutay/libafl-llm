@@ -15,6 +15,7 @@ cargo build --release --locked   # from this directory; add --offline once depen
 | 11 | none | the configuration or export could not be read, or it skips axioms |
 | 12 | none | a panic while parsing |
 | 10 | none | wrong usage |
+| 2 | none | Nanoda itself declined the export while parsing: a duplicate row (`not supported by this checker`, which `libafl-llm` records as unsupported) or ids out of order (recorded as unknown) |
 
 `nanoda-probe --version` prints the adapter and Nanoda revisions, which `libafl-llm` requires to match its pin.
 
