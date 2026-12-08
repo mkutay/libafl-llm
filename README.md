@@ -46,7 +46,7 @@ A region is a span of C++ under `src/kernel/` in the Lean code
 
 ## Setup
 
-Run the setup commands from the directory containing `libafl-llm/`. You need Rust 1.93.1 or newer, Clang and [Elan](https://github.com/leanprover/elan) for con-leche.
+Run the setup commands from the directory containing `libafl-llm/`. You need Rust 1.93.1 or newer and Clang.
 
 1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4: Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the C++ kernel's coverage. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
 
@@ -56,22 +56,21 @@ Run the setup commands from the directory containing `libafl-llm/`. You need Rus
     make -C lean4/build/release -j8
     ```
 
-2. Install Nanoda's `nanoda_bin` at revision `7aa17cf6d5aa` into `nanoda/bin`. Run records identify the binary by its SHA-256.
+2. Install Nanoda's `nanoda_bin` at Arena's pinned revision `7aa17cf6d5ac` into `nanoda/bin`. Lean 4.36.0 bundles the older `4c544ed4099c`. Run records identify the binary by its SHA-256.
 
     ```sh
     cargo install --locked --git https://github.com/ammkrn/nanoda_lib \
       --rev 7aa17cf6d5aca6a298db935f5a317076db2d1e25 --root nanoda nanoda_lib
     ```
 
-3. Build con-leche at revision `b46cb0e6138d`, the revision bundled with Lean 4.36.0. Run Elan's `lake` from the con-leche checkout so it selects the Lean 4.33.0 toolchain pinned there.
+3. Use `bin/con-leche` from the Lean 4.36.0 release, which bundles revision `b46cb0e6138d`. The fuzzer runs it with `--verified --jobs=1` to select the mode covered by its consistency proof and use one worker. [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0)
+
+    If you use Elan, it can register the local coverage build and install the release for con-leche. [Elan toolchain commands](https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Managing-Toolchains-with-Elan/)
 
     ```sh
-    git clone https://github.com/leanprover/con-leche
-    git -C con-leche checkout --detach b46cb0e6138d975e657857526839a3c7d8a1df20
-    (cd con-leche && lake build con-leche)
+    elan toolchain link kernel-coverage "$PWD/lean4/build/release/stage1"
+    elan toolchain install v4.36.0
     ```
-
-    `libafl-llm` runs the built executable directly with `--verified --jobs=1`. The consistency proof covers the verified mode. [con-leche at the pinned revision](https://github.com/leanprover/con-leche/tree/b46cb0e6138d975e657857526839a3c7d8a1df20)
 
 4. Build this crate from `libafl-llm/` with `cargo build --release --locked`.
 5. For the model arms, install Ollama, run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
@@ -80,13 +79,13 @@ Coverage is read with the `llvm-profdata` and `llvm-cov` that match the Clang th
 
 ## Run
 
-Run from `libafl-llm/`.
+Run from `libafl-llm/`. The example uses Elan to locate both Lean executables. With binaries already on disk, pass `../lean4/build/release/stage1/bin/lean` to `--lean` and the release's `bin/con-leche` to `--con-leche` directly.
 
 ```sh
 cargo run --release --locked -- fuzz --arm typed \
-  --lean ../lean4/build/release/stage1/bin/lean \
+  --lean "$(ELAN_TOOLCHAIN=kernel-coverage elan which lean)" \
   --nanoda ../nanoda/bin/nanoda_bin \
-  --con-leche ../con-leche/.lake/build/bin/con-leche \
+  --con-leche "$(ELAN_TOOLCHAIN=v4.36.0 elan which con-leche)" \
   --llvm "$(dirname "$(xcrun --find llvm-cov)")" \
   --output runs/typed --requests 100
 ```

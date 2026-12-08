@@ -121,7 +121,6 @@ impl Checkers {
     /// Finds `leanchecker` and the kernel library beside `lean`, requires the
     /// pinned Lean revision and reads coverage with the LLVM tools in `llvm`.
     /// `nanoda` is Nanoda's `nanoda_bin`, which reports no revision.
-    /// `con_leche` is the standalone `con-leche` executable built with Lake.
     pub fn new(
         lean: &Path,
         nanoda: &Path,
