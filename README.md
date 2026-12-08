@@ -1,51 +1,57 @@
 # libafl-llm
 
-Local, context-aware LLM fuzzing of the Lean kernel, written in Rust with [LibAFL](https://github.com/AFLplusplus/LibAFL).
+`libafl-llm` fuzzes the official [Lean 4](https://lean-lang.org/) kernel with a local language model. It takes a declaration the kernel accepts, picks one small subterm and asks the model to rewrite it. The model can be shown the subterm's local context: its expected type, the binders in scope and the types of the constants it uses. Every new mutant is checked by the official kernel and by two independent checkers, [Nanoda](https://github.com/ammkrn/nanoda_lib) and con-leche, while the official kernel's code coverage is measured.
 
-Each request replaces one local subterm of an exported Lean declaration. The replacement comes from a random sampler, a mechanical edit or [Gemma 4](https://ollama.com/library/gemma4) running locally under [Ollama](https://ollama.com/). The model sees either the original subterm or, in addition, its expected type, the binders in scope and the types of the constants it uses. Every new export is checked by the official Lean kernel, [Nanoda](https://github.com/ammkrn/nanoda_lib) and con-leche, and the official kernel's region coverage is measured. The starting exports come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena) and are vendored in [`arena/`](arena/README.md).
+It is written in Rust on [LibAFL](https://github.com/AFLplusplus/LibAFL). The model is [Gemma 4](https://ollama.com/library/gemma4), served locally by [Ollama](https://ollama.com/). The starting declarations come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena) and are vendored in [`arena/`](arena/README.md).
 
-The question is whether local context improves mutation per unit of inference cost. The four arms write replacements in one language, Lean core terms as text, and share one request budget:
+## Why
 
-| Arm | Replacement chosen by | Model sees |
+The kernel is the small trusted core that has the last word on every Lean proof, so a bug in it could let a false theorem through. Its input is a fully elaborated term, and most changes to such a term are ill-typed. Editing one local subterm keeps the rest of a valid declaration intact, and a language model may write terms that fit where they go.
+
+The research question is whether local context makes the model's mutations more effective per unit of inference cost than less context or mechanical mutation. To answer it, four *arms* answer the same requests on the same seeds, sites and budget, and differ only in how they write the replacement:
+
+| Arm | Replacement written by | Model sees |
 | --- | --- | --- |
-| `random` | a uniform random term of the original subterm, bound variables and declared constants, joined by application and identity wrappers | nothing |
-| `structured` | a mechanical edit of the request's intent | nothing |
+| `random` | a random term built from the original subterm, bound variables and declared constants, joined by application and identity wrappers | — |
+| `structured` | a mechanical edit for the request's intent | — |
 | `minimal` | Gemma 4 | the original subterm |
-| `typed` | Gemma 4 | the original subterm, expected type, binders in scope, types of its constants |
+| `typed` | Gemma 4 | the original subterm, its expected type, the binders in scope and the types of its constants |
 
-Each request also draws an *intent*, which says what its edit is for and how it is measured. `structured` makes an edit of that kind, the model arms are told the intent's goal and how it is scored, and `random` ignores it.
+Each request also carries an *intent*, which says what the edit is for and how it is measured. `structured` makes an edit of that kind, the model arms are told its goal and how it is scored, and `random` ignores it.
 
-| Intent | Edit | Measure | `structured` edits |
+| Intent | Edit | Measured by | `structured` edits |
 | --- | --- | --- | --- |
-| `same` | the same value by a route the kernel must check | new regions from accepted runs | identity application (`beta`) or `let` (`zeta`), eta expansion (`eta`), unfolding the head definition or theorem (`delta`), a structure rebuilt from its projections (`struct_eta`), a numeral with `Nat.succ` or `Nat.zero`, or back (`literal`) |
-| `near` | a nearly equal value | checking regions of completed runs | one variable, constant, sort or literal changed to another of its kind (`leaf`) |
-| `boundary` | a value at a typing rule's boundary | checking regions and verdicts | one universe level rewritten to an equivalent form, its successor, `imax l 0` or another parameter (`level`), or, without levels, the same in the type of an identity application (`level_annotation`) |
-| `cost` | a value that costs more to check | kernel region executions, checker time and timeouts | 16, 64 or 256 nested identity applications (`beta_ladder`) or `let`s (`let_ladder`) |
+| `same` | the same value by a route the kernel must check | new regions from accepted runs | identity application or `let`, eta, delta, structure eta, a numeral as `Nat.succ`/`Nat.zero` or back |
+| `near` | a nearly equal value | new checking regions | one variable, constant, sort or literal swapped for another of its kind |
+| `boundary` | a value at a typing rule's boundary | new checking regions and verdicts | one universe level rewritten: an equal form, its successor, `imax l 0` or another parameter |
+| `cost` | a value that costs more to check | kernel work, checker time and timeouts | 16, 64 or 256 nested identity applications or `let`s |
 
-## How a request works
+## How it works
 
-An Arena export is a Lean environment written as one JSON row per line: names, universe levels and expressions, each with an id, then declarations that refer to them. Rows share children, so the file is a graph. Only the value of the last declaration is edited.
+An Arena export is a Lean environment in Lean's export format: one JSON row per line for each name, universe level, expression and declaration, referring to earlier rows by id. Rows share children, so an export is a graph. Only the value of the last declaration is edited.
 
-1. **Calibration.** Before the first request, every Arena seed in the selected group that has an edit site is checked by all three checkers. The seeds that all three accept form the corpus, and the kernel regions they reach form the baseline. Six Arena negatives must be refused and a malformed export must be a parse error everywhere, or the run stops.
-2. **Request.** The loop takes the next corpus entry in turn. The mutator lists its typed *sites*: subterms of the last declaration's value whose type is known from an annotation, a visible function domain or inference. It picks one site uniformly and draws a request seed and an intent. A site is a path from the value (`lam.body lam.body lam.type`), the number of binders in scope and the expected type.
-3. **Replacement.** The arm writes a term for the site. Prompts print the subterm and its context exactly as Lean-like core terms (`fun (x : A) => b`, `c.{u} a`, `(p : Prod).1`, with `#N` for a variable bound outside the subterm). A model replies with JSON `{"replacement": "<term>"}` in the same notation, and the reply parses back to a term. In the `tutorial/086_PSigma.snd` seed, one site is the binder type `PSigma.{u, v} #1 #0`, under two binders `#1 : Sort u` and `#0 : ∀ (a : #1), Sort v`, with expected type `Sort (max (max 1 u) v)`. For intent `same`, a `typed` request showed the model that context and received `{"replacement": "PSigma.{u, v} #1 (fun (x : #1) => #0 x)"}`, an eta expansion of the second argument.
-4. **Edit.** The reply is parsed. Its variables, constants and universes must be in scope at the site. Its rows are appended, and the path from the value to the site is copied, so rows that other places share stay unchanged. A reply that does not parse, is out of scope, equals the original up to binder names or repeats an earlier mutant is recorded and not checked.
-5. **Check.** The new export's bytes go to the official kernel (`leanchecker --from-export`), Nanoda and con-leche. The official kernel is a coverage build. Its profile becomes the set of kernel code regions the run reached and the sum of their execution counts. The example mutant above was accepted by all three, and its run reached kernel regions for eta expansion during definitional equality that its parent did not.
-6. **Record.** The request becomes one line of `attempts.jsonl`. A disagreement on acceptance, or an outcome that no verdict explains, is a *lead* and is checked twice more at the end. With `--grow true`, a mutant that all three accept and that reaches a region no corpus entry reached joins the corpus.
+1. **Calibrate.** Every Arena seed in the chosen group is checked by all three checkers. Seeds that all three accept and that have an edit site form the corpus, and the kernel regions they reach form the baseline. Six invalid Arena exports must be refused and a malformed export must be a parse error everywhere, or the run stops.
+2. **Pick a site.** For the next corpus entry, the walker lists its *sites*: subterms of the value whose type is known from an annotation, a visible function domain or inference. A site is a path from the value, the binders in scope and the expected type. The request takes one site uniformly, an intent and a request seed.
+3. **Replace.** The arm writes a Lean core term. Prompts print terms in a Lean-like notation (`fun (x : A) => b`, `c.{u} a`, `(p : Prod).1`, `#N` for a variable bound outside the subterm), and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
+4. **Edit.** The reply must parse and use only variables, constants and universes in scope. Its rows are appended and the path to the site is copied, so rows shared elsewhere stay unchanged. A reply that fails to parse, is out of scope, equals the original up to binder names or repeats an earlier mutant is recorded but not checked.
+5. **Check.** The official kernel (`leanchecker` from a coverage build of Lean), Nanoda and con-leche check identical bytes. The kernel's profile gives the code regions the run reached and how often each ran.
+6. **Record.** Each request is one line of `attempts.jsonl`. A disagreement on acceptance, a timeout, a signal, a parse panic or an unexplained outcome is a *lead* and is checked twice more at the end. With `--grow true`, a mutant that all three accept and that reaches a new region joins the corpus.
 
-## What the measures mean
+For example, in the `tutorial/086_PSigma.snd` seed one site is the binder type `PSigma.{u, v} #1 #0`, under `#1 : Sort u` and `#0 : ∀ (a : #1), Sort v`, with expected type `Sort (max (max 1 u) v)`. Asked for `same`, the `typed` arm replied `PSigma.{u, v} #1 (fun (x : #1) => #0 x)`, an eta expansion. All three checkers accepted it, and the kernel ran eta-expansion code in definitional equality that the seed had not reached.
 
-- **New regions from accepted runs.** These are kernel code regions that the seeds did not reach and that a mutant accepted by the official kernel did reach. This rewards edits that keep the declaration valid but take the kernel down another path. It is the primary measure for comparing arms.
-- **New checking regions.** These are regions beyond the seeds reached by any run that completed, accepted or not, excluding code that only builds or catches a kernel exception. It also rewards near misses that the kernel checks deeply before rejecting.
-- **Kernel work.** This is the sum of every kernel code region's execution count in a complete run. It is deterministic, unlike the checker's time, which is also recorded with its timeouts.
+### Measures
 
-A region is a span of C++ source under `src/kernel/` (file, function, lines and columns), not a branch or a path. Regions also count kernel code reached outside type checking: parsing an export builds expressions with kernel functions. A term of a new shape, such as a `let`, also reaches the kernel code that builds and rebuilds such terms, not only the code that checks them. A new region therefore shows that the kernel ran code the seeds did not, not that it found a bug.
+- **New regions from accepted runs**, the primary measure: kernel code regions that no seed reached and that a mutant accepted by the official kernel did. It rewards edits that stay valid but take the kernel down another path.
+- **New checking regions**: new regions reached by any completed run, accepted or not, excluding code that only builds or catches a kernel exception. It also rewards near misses that the kernel checks deeply before rejecting.
+- **Kernel work**: the sum of every kernel region's execution count in a run. Unlike checker time, which is also recorded, it is deterministic.
+
+A region is a span of C++ under `src/kernel/`, not a branch or a path. A new region shows that the kernel ran code the seeds did not, not that it found a bug.
 
 ## Setup
 
 Put this repository, a Lean build and the Lean release side by side. You need Rust 1.93.1 or newer and Clang.
 
-1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4. It is Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the coverage of the C++ kernel. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
+1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4: Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the C++ kernel's coverage. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
 
    ```sh
    git clone --branch kernel-coverage https://github.com/mkutay/lean4
@@ -61,13 +67,13 @@ Put this repository, a Lean build and the Lean release side by side. You need Ru
    (cd nanoda && cargo build --release --locked)
    ```
 
-4. For the model arms, install [Ollama](https://ollama.com/), run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
+4. For the model arms, install Ollama, run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
 
 Coverage is read with the `llvm-profdata` and `llvm-cov` that match the Clang that built Lean. On macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`.
 
 ## Run
 
-From `libafl-llm/`:
+From this directory:
 
 ```sh
 cargo run --release --locked -- fuzz --arm typed \
@@ -78,40 +84,43 @@ cargo run --release --locked -- fuzz --arm typed \
   --output runs/typed --requests 100
 ```
 
-Run `cargo run -- fuzz --help` for the options. `--group` selects the Arena seeds by name prefix (default `tutorial/`), and `--intents` is the list that requests draw from uniformly, so a repeated intent is drawn more often (`same,near,near,boundary,cost`). To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requests` and `--grow false`. The corpus then stays fixed, and every arm visits the same parents, sites, intents and request seeds. Each model request is sent with its request seed, a JSON schema for the reply, temperature 0.7, top-p 0.9, an 8,192-token context and at most 512 output tokens.
+`cargo run -- fuzz --help` lists the options and defaults. `--group` selects Arena seeds by name prefix (default `tutorial/`). `--intents` is the list requests draw from uniformly, so repeating an intent weights it (`same,near,near,boundary,cost`).
+
+To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requests`, and `--grow false`. The corpus then stays fixed and every arm gets the same parents, sites, intents and request seeds. Each model request uses its request seed, a JSON schema for the reply, temperature 0.7, top-p 0.9, an 8,192-token context and at most 512 output tokens.
 
 ## Output
 
 `--output` must be a new directory. It receives:
 
-- `run.json`: configuration, model digest and sampling options, checker binaries, the kernel library and LLVM tools, and their hashes.
+- `run.json`: the configuration, model digest and sampling options, and every checker, library and LLVM tool with its hash.
 - `calibration.json`: verdicts and coverage for every seed and control.
-- `attempts.jsonl`: one line per request, with its parent, site, seed, intent, the structured arm's edit family, prompt, model reply, tokens, the replacement as text, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), mutant hash, verdicts and coverage (regions reached and kernel region executions). Each site records its path from the value, binder depth and local type. The type is an expression row id in the parent or a serialized core term when computed by inference.
+- `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.
 - `leads.json`: the leads with their two repeat checks.
-- `summary.json`: the totals. Coverage totals are the kernel's regions, the regions that only build or catch a kernel exception, those the seeds reach, the new regions from accepted runs, the new checking regions, and the number of runs that left partial or no counts. Cost totals are the median and largest kernel work of complete official runs and the official checker's median and longest time and its timeouts. `intents` repeats these totals for the requests of each intent.
+- `summary.json`: totals for the run and for each intent: dispositions, verdicts, kernel errors, the measures above, tokens and time, plus the run's leads and final corpus size.
 
 ## Limits
 
-- The walker starts at the value of the last definition, theorem or opaque constant. It visits application heads and arguments, binder types and bodies, `let` values, projection operands and expressions inside metadata. The empty path selects the whole value. A shared expression has a separate site at each eligible occurrence.
-- An annotation, a visible function domain, or inference on the original subterm supplies its local type. Application domains and results account for universe parameters and earlier arguments. Inference is partial. For example, a function type hidden behind a definition can prevent the walker from deriving an argument's type, though the argument may have a type it can infer independently. A walk takes at most 128 sites in pre-order, visits at most 2,048 positions and follows paths of at most 256 edges under at most 64 binders. Individual type computations also have a size and nesting limit.
-- A `structured` edit that changes the inside of the subterm, or eta-expands it, copies it whole, so it applies only to a subterm of at most 16,384 nodes nested at most 512 deep; so does `delta` when it changes a definition's universes. `delta` unfolds only definitions and theorems, as the kernel does. `struct_eta` needs a type with one constructor and no indices whose type is written as the structure applied to its parameters; if the type may be a proposition, every field must be a proof, since the kernel projects only proofs out of one. Edits use the visible type and do not reduce it. A request with no edit of its intent at the site is `unchanged`.
-- A model may write any core term; a reply that does not parse is `invalid`, and one naming a variable, constant or universe that is not in scope is `out_of_scope`. The prompt does not list the environment's constants, so a model knows only those in the subterm and, for `typed`, in its context. Binder names are dropped, since the kernel ignores them, so replies that differ only in them make the same mutant, and one equal to the original up to binder names is `unchanged`. A `random` term has at most two operators above any leaf and does not regard types; a constant's universes are zero or the declaration's universe parameters. Text is cut off with `…` after a length or 256 nested expressions.
-- Coverage is LLVM region coverage of the official kernel's C++ sources and headers under `src/kernel/`: code regions, not branches, and not Nanoda or con-leche. It counts kernel code whichever Lean code calls it: declaration checking, but also the export parser and the replay's own checks. A rejected run's coverage ends at the rejected declaration. Corpus growth uses accepted exports only.
-- A checker stopped at its deadline leaves no profile, or the one written at a rejection before it was stopped. Neither counts as complete: it does not admit an export or add new regions.
-- Verdicts stay distinct: acceptance, typed rejection, parse error, unsupported input, Nanoda checking panic (how Nanoda refuses an ill-typed term), signal and timeout. A lead or a panic is not by itself a kernel bug, and agreement does not prove soundness. The official kernel can also reject a valid term: v4.36.0's level normalisation does not see that `imax 1 (u+1)` equals `u+1`, which upstream Lean fixed after 4.36.0, so such mutants are leads where Nanoda and con-leche accept.
-- Arena labels apply to the original exports only. A mutant's verdict is unknown until it is observed.
-- Each checker process has a 10-second deadline by default. Output size and descendant processes are not bounded.
+- **Sites.** Only the value of the last definition, theorem or opaque constant is edited. Types come from annotations, visible function domains and partial inference that never unfolds definitions, so some subterms have no site. A walk takes at most 128 sites.
+- **Edits.** `structured` edits use the visible type and do not reduce it. Edits that rewrite a subterm's inside copy it, so they apply only to subterms of at most 16,384 nodes. A request with no applicable edit is `unchanged`. `random` ignores types and puts at most two operators above any leaf.
+- **Model.** The prompt does not list the environment's constants, so the model knows only those in the subterm and, for `typed`, its context. Binder names are dropped, as the kernel ignores them.
+- **Coverage.** Only the official kernel is measured, not Nanoda or con-leche. Regions include kernel code called by the export parser, not only by checking. A rejected run's coverage ends at the rejected declaration, so error printing is excluded. A run stopped at its deadline leaves no complete profile, so it neither adds regions nor admits an export.
+- **Processes.** Each checker process has a deadline (10 s by default, `--timeout-ms`). Output size and descendant processes are not bounded.
+- **Verdicts.** Acceptance, typed rejection, parse error, unsupported input, Nanoda checking or parsing panic (a checking panic is how Nanoda refuses an ill-typed term), signal, timeout and unknown outcomes stay distinct. A lead is not by itself a kernel bug, and agreement does not prove soundness. Lean 4.36.0's level normalisation misses that `imax 1 (u+1)` equals `u+1` (fixed upstream after 4.36.0), so such mutants are known leads.
+- **Labels.** Arena's expected outcomes apply only to the original exports. A mutant's verdict is unknown until it is observed.
 
 ## Development
 
-The code, in `src/`:
+In `src/`:
 
-- `export.rs` reads an export into typed rows (names, levels, expressions, declarations) and edits the last declaration's value copy-on-write. `term.rs` is the tree form of a replacement, and `text.rs` the notation that prints rows and parses replies.
-- `typing.rs` finds the typed edit sites by annotation, visible domains and syntax-directed inference.
-- `arms/` holds the request intents and the arms: `random.rs`, `structured.rs` and `model.rs`, which builds the prompts and reads the replies.
-- `mutator.rs` turns one request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop, and `summary.rs` totals a run; `checkers.rs`, `coverage.rs` and `process.rs` run the three checkers and read the official kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
+- `export.rs` reads an export into typed rows and edits the last value copy-on-write; `term.rs` is the tree form of a replacement and `text.rs` its notation.
+- `typing.rs` finds the typed edit sites.
+- `arms/` holds the intents and the `random`, `structured` and `model` arms.
+- `mutator.rs` turns a request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop; `summary.rs` totals a run.
+- `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
+
+Before committing:
 
 ```sh
 cargo fmt --package libafl-llm -- --check
@@ -119,4 +128,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Unit tests live in their modules and integration tests in `tests/`. The tests use stub checkers, stub LLVM tools and a stub Ollama server, so they need neither Lean, LLVM nor Ollama.
+Unit tests live in their modules and integration tests in `tests/`. They use stub checkers, LLVM tools and Ollama server, so they need neither Lean, LLVM nor Ollama.
