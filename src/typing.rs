@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Result,
-    export::{Expr, Graph, Kind, Step},
+    export::{Expr, Graph, Step},
     term::{Binder, Budget, Level, Name, Substitution, Term},
 };
 
@@ -124,8 +124,9 @@ struct Application {
     result: Option<Term>,
 }
 
-/// Even when the head lies beyond the path limit, nearby arguments can still
-/// be sites by inference on the argument itself.
+/// The head and arguments of application `id`, with the domains and result
+/// type that the head's type shows. A spine longer than [`MAX_PATH`] has no
+/// head, but its arguments can still be typed by inference.
 fn application(
     graph: &Graph,
     mut id: u64,
@@ -168,75 +169,6 @@ fn declared(graph: &Graph, name: &str) -> Option<Term> {
     graph
         .is_constant(&name)
         .then(|| Term::Const(name, Vec::new()))
-}
-
-/// A structure-like inductive type; see [`structure`].
-pub(crate) struct Structure {
-    pub constructor: Name,
-    pub params: usize,
-    pub fields: usize,
-}
-
-/// The inductive type `name` at these universe levels, if its constructor
-/// rebuilds every value from the value's projections. It needs one
-/// constructor, no indices and projectable fields. The kernel projects only
-/// proofs out of a proposition, so a type that may be a proposition needs
-/// every field to be a proof.
-pub(crate) fn structure(graph: &Graph, name: &Name, levels: &[Level]) -> Option<Structure> {
-    let inductive = graph.constant(name)?;
-    let Kind::Inductive {
-        constructors,
-        params: count,
-        indices: 0,
-    } = &inductive.kind
-    else {
-        return None;
-    };
-    let [constructor] = constructors.as_slice() else {
-        return None;
-    };
-    let params = graph.names(&inductive.level_params);
-    if params.len() != levels.len() {
-        return None;
-    }
-    let ctor = graph.constant_named(*constructor)?;
-    let Kind::Constructor { fields } = ctor.kind else {
-        return None;
-    };
-    let instantiate = Substitution::Levels(&params, levels);
-    let mut budget = Budget::small();
-    let mut ty = inductive.ty;
-    for _ in 0..*count {
-        let Expr::ForallE(pi) = graph.expr(ty).ok()? else {
-            return None;
-        };
-        ty = pi.body;
-    }
-    let sort = instantiate.apply(&graph.decode(ty, &mut budget)?, &mut budget)?;
-    let Term::Sort(level) = sort else {
-        return None;
-    };
-    if !level.positive() {
-        let (mut ty, mut binders) = (ctor.ty, Vec::new());
-        for i in 0..count + fields {
-            let Expr::ForallE(pi) = graph.expr(ty).ok()? else {
-                return None;
-            };
-            if i >= *count {
-                let sort = infer(graph, pi.ty, &binders, &mut budget)?;
-                if instantiate.apply(&sort, &mut budget)? != Term::Sort(Level::Zero) {
-                    return None;
-                }
-            }
-            binders.push(pi.ty);
-            ty = pi.body;
-        }
-    }
-    Some(Structure {
-        constructor: graph.name(*constructor),
-        params: usize::try_from(*count).ok()?,
-        fields: usize::try_from(fields).ok()?,
-    })
 }
 
 struct Walk<'a> {

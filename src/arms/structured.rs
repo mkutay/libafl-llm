@@ -26,9 +26,9 @@ use libafl_bolts::rands::Rand;
 use super::Intent;
 use crate::{
     Result,
-    export::Graph,
+    export::{Expr, Graph, Kind},
     term::{Binder, Budget, Level, Name, Substitution, Term},
-    typing::{Site, structure},
+    typing::{Site, infer},
 };
 
 /// The numbers of wrappers in a cost ladder. Much deeper terms overflow the
@@ -359,6 +359,75 @@ fn rewrites(level: &Level, universes: &[Name]) -> Vec<Level> {
     let others = universes.iter().map(|name| Level::Param(name.clone()));
     forms.extend(others.filter(|other| other != level));
     forms
+}
+
+/// A structure-like inductive type; see [`structure`].
+struct Structure {
+    constructor: Name,
+    params: usize,
+    fields: usize,
+}
+
+/// The inductive type `name` at these universe levels, if its constructor
+/// rebuilds every value from the value's projections. It needs one
+/// constructor, no indices and projectable fields. The kernel projects only
+/// proofs out of a proposition, so a type that may be a proposition needs
+/// every field to be a proof.
+fn structure(graph: &Graph, name: &Name, levels: &[Level]) -> Option<Structure> {
+    let inductive = graph.constant(name)?;
+    let Kind::Inductive {
+        constructors,
+        params: count,
+        indices: 0,
+    } = &inductive.kind
+    else {
+        return None;
+    };
+    let [constructor] = constructors.as_slice() else {
+        return None;
+    };
+    let params = graph.names(&inductive.level_params);
+    if params.len() != levels.len() {
+        return None;
+    }
+    let ctor = graph.constant_named(*constructor)?;
+    let Kind::Constructor { fields } = ctor.kind else {
+        return None;
+    };
+    let instantiate = Substitution::Levels(&params, levels);
+    let mut budget = Budget::small();
+    let mut ty = inductive.ty;
+    for _ in 0..*count {
+        let Expr::ForallE(pi) = graph.expr(ty).ok()? else {
+            return None;
+        };
+        ty = pi.body;
+    }
+    let sort = instantiate.apply(&graph.decode(ty, &mut budget)?, &mut budget)?;
+    let Term::Sort(level) = sort else {
+        return None;
+    };
+    if !level.positive() {
+        let (mut ty, mut binders) = (ctor.ty, Vec::new());
+        for i in 0..count + fields {
+            let Expr::ForallE(pi) = graph.expr(ty).ok()? else {
+                return None;
+            };
+            if i >= *count {
+                let sort = infer(graph, pi.ty, &binders, &mut budget)?;
+                if instantiate.apply(&sort, &mut budget)? != Term::Sort(Level::Zero) {
+                    return None;
+                }
+            }
+            binders.push(pi.ty);
+            ty = pi.body;
+        }
+    }
+    Some(Structure {
+        constructor: graph.name(*constructor),
+        params: usize::try_from(*count).ok()?,
+        fields: usize::try_from(fields).ok()?,
+    })
 }
 
 #[cfg(test)]

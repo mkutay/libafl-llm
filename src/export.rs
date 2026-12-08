@@ -159,7 +159,7 @@ impl<'de> Deserialize<'de> for Step {
 }
 
 impl Expr {
-    /// The children and the steps that reach them, in export order.
+    /// Mutable references to the children, with the steps that reach them.
     fn edges_mut(&mut self) -> Vec<(Step, &mut u64)> {
         use Step::*;
         match self {
@@ -175,25 +175,14 @@ impl Expr {
         }
     }
 
-    /// The children and the steps that reach them, in the order of the export.
+    /// The children and the steps that reach them, in export order.
     pub fn children(&self) -> Vec<(Step, u64)> {
-        match self {
-            Self::App { function, arg } => {
-                vec![(Step::Function, *function), (Step::Argument, *arg)]
-            }
-            Self::Lam(b) => vec![(Step::LamType, b.ty), (Step::LamBody, b.body)],
-            Self::ForallE(b) => vec![(Step::ForallType, b.ty), (Step::ForallBody, b.body)],
-            Self::LetE {
-                ty, value, body, ..
-            } => vec![
-                (Step::LetType, *ty),
-                (Step::LetValue, *value),
-                (Step::LetBody, *body),
-            ],
-            Self::Proj { value, .. } => vec![(Step::ProjStruct, *value)],
-            Self::Mdata { expr, .. } => vec![(Step::MdataExpr, *expr)],
-            _ => Vec::new(),
-        }
+        let mut row = self.clone();
+        let children = row
+            .edges_mut()
+            .into_iter()
+            .map(|(step, child)| (step, *child));
+        children.collect()
     }
 
     pub fn child(&self, step: Step) -> Option<u64> {
@@ -279,8 +268,8 @@ enum Line {
     Name(NameLine<NameRow>),
     Declaration(DeclarationRow),
     Meta {
-        #[allow(dead_code)]
-        meta: IgnoredAny,
+        #[serde(rename = "meta")]
+        _meta: IgnoredAny,
     },
 }
 
