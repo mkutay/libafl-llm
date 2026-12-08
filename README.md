@@ -43,23 +43,27 @@ A region is a span of C++ source under `src/kernel/` (file, function, lines and 
 
 ## Setup
 
-Install Rust 1.93.1 or newer on Unix, and put this repository, the Lean fork and the Lean release side by side. The official kernel comes from Lean **4.36.0 with kernel coverage**: the `kernel-coverage` branch of [mkutay/lean4](https://github.com/mkutay/lean4) at `ecf6e526fbab154bce752432c3d71a80f757bacf`. It adds the `KERNEL_COVERAGE` build option to v4.36.0. The option instruments only `src/kernel/` with Clang source-based coverage. When the kernel rejects a declaration, the build writes the profile at once and discards later counts, because printing the error calls back into the kernel. `libafl-llm` checks that `lean --version` names this commit. Build it with Clang; on Linux, add `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to the `cmake` line:
+Put this repository, a Lean build and the Lean release side by side. You need Rust 1.93.1 or newer and Clang.
 
-```sh
-git clone --branch kernel-coverage https://github.com/mkutay/lean4
-git -C lean4 checkout --detach ecf6e526fbab154bce752432c3d71a80f757bacf
-cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON
-make -C lean4/build/release -j"$(nproc || sysctl -n hw.logicalcpu)"
-```
+1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4. It is Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the coverage of the C++ kernel. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
 
-`lean4/build/release/stage1/bin/` then holds `lean` and `leanchecker`. An instrumented program writes `default.profraw` in its working directory unless `LLVM_PROFILE_FILE` is set; `libafl-llm` sets it for every run. con-leche comes from the official [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0): its `bin/con-leche` is self-contained. On Apple silicon, `lean-4.36.0-darwin_aarch64.tar.zst` has SHA-256 `49acada8749ad1343eff1224a3d2510ac61ed53363d37b5e738e8c587e7deabd` and its `bin/con-leche` `58dec62973c706787b42834f720f00b969f9862948bfc2b7ae6582e5fcb36c63`. The coverage tools are the `llvm-profdata` and `llvm-cov` that match that Clang; on macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`. Build this crate and the pinned Nanoda adapter ([guide](nanoda/README.md)) and, for the model arms, install Ollama:
+   ```sh
+   git clone --branch kernel-coverage https://github.com/mkutay/lean4
+   cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON
+   make -C lean4/build/release -j8
+   ```
 
-```sh
-cd libafl-llm
-cargo build --release --locked
-(cd nanoda && cargo build --release --locked)
-ollama pull gemma4:12b-it-q4_K_M && ollama serve   # model arms only
-```
+2. Download the official [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0) for its `bin/con-leche`.
+3. Build this crate and the [Nanoda adapter](nanoda/README.md):
+
+   ```sh
+   cargo build --release --locked
+   (cd nanoda && cargo build --release --locked)
+   ```
+
+4. For the model arms, install [Ollama](https://ollama.com/), run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
+
+Coverage is read with the `llvm-profdata` and `llvm-cov` that match the Clang that built Lean. On macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`.
 
 ## Run
 
