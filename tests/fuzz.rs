@@ -77,11 +77,10 @@ echo 'con-leche: accepted 1 declarations'"#,
     );
     script(
         &bin.join("nanoda"),
-        r#"if [ "$1" = --version ]; then echo 'nanoda-probe 0.1.0 nanoda 7aa17cf6d5aca6a298db935f5a317076db2d1e25'; exit 0; fi
-if tail -n 1 input.ndjson | grep -qx '{'; then echo 'EOF while parsing' >&2; exit 11; fi
-echo 'NANODA_PROBE parsed'
-if grep -q REJECT input.ndjson; then echo 'NANODA_PROBE checking_panic'; exit 20; fi
-echo 'NANODA_PROBE accepted'"#,
+        r#"[ "$1" = nanoda.json ] || exit 3
+if tail -n 1 input.ndjson | grep -qx '{'; then echo 'Error: EOF while parsing' >&2; exit 1; fi
+if grep -q REJECT input.ndjson; then printf "\nthread 'thread_0' panicked at src/tc.rs:1006:71:\nassertion failed\n" >&2; exit 101; fi
+echo 'Checked 1 declarations with no errors'"#,
     );
     (
         bin.join("lean"),

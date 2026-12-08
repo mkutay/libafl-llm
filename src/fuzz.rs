@@ -72,6 +72,7 @@ pub struct Config {
     pub group: String,
     /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
     pub lean: PathBuf,
+    /// Nanoda's `nanoda_bin` at revision `7aa17cf`.
     pub nanoda: PathBuf,
     /// `con-leche` from the official Lean 4.36.0 release.
     pub con_leche: PathBuf,
@@ -352,7 +353,7 @@ fn calibrate(
         sound &= checked
             .verdicts
             .iter()
-            .all(|v| matches!(v, Verdict::Rejected | Verdict::CheckPanic));
+            .all(|v| matches!(v, Verdict::Rejected | Verdict::Panic));
         controls.push(json!({"name": name, "checked": checked}));
     }
     // A valid header followed by a broken row must be a parse error everywhere.

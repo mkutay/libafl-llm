@@ -46,7 +46,7 @@ A region is a span of C++ under `src/kernel/` in the Lean code
 
 ## Setup
 
-Put this repository, a Lean build, and the Lean release side by side. You need Rust 1.93.1 or newer and Clang.
+Put this repository, a Lean build, the Lean release and Nanoda side by side. You need Rust 1.93.1 or newer and Clang.
 
 1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4: Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the C++ kernel's coverage. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
 
@@ -57,14 +57,15 @@ Put this repository, a Lean build, and the Lean release side by side. You need R
     ```
 
 2. Download the official [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0) for its `bin/con-leche`. [con-leche](https://github.com/leanprover/con-leche) is a checker written in Lean with a proof that it accepts no proof of `False`. The release builds it at revision `b46cb0e6138d` (10 September 2026), not at the current `master` that its documentation describes. `libafl-llm` runs it as `con-leche --verified --jobs=1 FILE`, the mode that the proof covers.
-3. Build this crate and the [Nanoda adapter](nanoda/README.md):
+3. Install [Nanoda](https://github.com/ammkrn/nanoda_lib)'s `nanoda_bin` at revision `7aa17cf6d5aa` (30 November 2026) into `nanoda/bin` beside this repository. The Lean release also has a `nanoda_bin`, built at the older revision `4c544ed4099c`. `nanoda_bin` cannot report its revision, so a run records only its SHA-256.
 
     ```sh
-    cargo build --release --locked
-    (cd nanoda && cargo build --release --locked)
+    cargo install --locked --git https://github.com/ammkrn/nanoda_lib \
+      --rev 7aa17cf6d5aca6a298db935f5a317076db2d1e25 --root nanoda nanoda_lib
     ```
 
-4. For the model arms, install Ollama, run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
+4. Build this crate with `cargo build --release --locked`.
+5. For the model arms, install Ollama, run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
 
 Coverage is read with the `llvm-profdata` and `llvm-cov` that match the Clang that built Lean. On macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`.
 
@@ -75,7 +76,7 @@ From this directory:
 ```sh
 cargo run --release --locked -- fuzz --arm typed \
   --lean ../lean4/build/release/stage1/bin/lean \
-  --nanoda nanoda/target/release/nanoda-probe \
+  --nanoda ../nanoda/bin/nanoda_bin \
   --con-leche ../lean-4.36.0-darwin_aarch64/bin/con-leche \
   --llvm "$(dirname "$(xcrun --find llvm-cov)")" \
   --output runs/typed --requests 100
@@ -104,7 +105,7 @@ To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requ
 - **Model.** The prompt does not list the environment's constants, so the model knows only those in the subterm and, for `typed`, its context. Binder names are dropped, as the kernel ignores them.
 - **Coverage.** Only the official kernel is measured, not Nanoda or con-leche. Regions include kernel code called by the export parser, not only by checking. A rejected run's coverage ends at the rejected declaration, so error printing is excluded. A run stopped at its deadline leaves no complete profile, so it neither adds regions nor admits an export.
 - **Processes.** Each checker process has a deadline (10 s by default, `--timeout-ms`). Output size and descendant processes are not bounded.
-- **Verdicts.** Acceptance, typed rejection, parse error, unsupported input, Nanoda checking or parsing panic (a checking panic is how Nanoda refuses an ill-typed term), signal, timeout and unknown outcomes stay distinct. A lead is not by itself a kernel bug, and agreement does not prove soundness. Lean 4.36.0's level normalisation misses that `imax 1 (u+1)` equals `u+1` (fixed upstream after 4.36.0), so such mutants are known leads. con-leche treats theorem bodies as opaque, so it rejects a mutant that the official kernel accepts only by unfolding a theorem.
+- **Verdicts.** Acceptance, typed rejection, parse error, unsupported input, Nanoda panic (how Nanoda refuses an ill-typed term), signal, timeout and unknown outcomes stay distinct, but a Nanoda panic while parsing is not told apart from one while checking. A lead is not by itself a kernel bug, and agreement does not prove soundness. Lean 4.36.0's level normalisation misses that `imax 1 (u+1)` equals `u+1` (fixed upstream after 4.36.0), so such mutants are known leads. con-leche treats theorem bodies as opaque, so it rejects a mutant that the official kernel accepts only by unfolding a theorem.
 - **Labels.** Arena's expected outcomes apply only to the original exports. A mutant's verdict is unknown until it is observed.
 
 ## Development
