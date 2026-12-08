@@ -9,7 +9,8 @@
 //! - [`export`] reads exports into typed rows and edits them; [`term`] is the
 //!   tree form of a replacement and [`text`] its notation.
 //! - [`typing`] finds the typed edit sites; [`arms`] chooses replacements.
-//! - [`mutator`] and [`fuzz`] run the loop with [`checkers`] and [`coverage`].
+//! - [`mutator`] and [`fuzz`] run the loop with [`checkers`] and [`coverage`];
+//!   [`summary`] totals a run.
 
 #![cfg(unix)]
 
@@ -22,6 +23,7 @@ pub mod fuzz;
 pub mod mutator;
 pub mod ollama;
 mod process;
+pub mod summary;
 pub mod term;
 pub mod text;
 pub mod typing;

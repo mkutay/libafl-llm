@@ -111,7 +111,7 @@ The code, in `src/`:
 - `export.rs` reads an export into typed rows (names, levels, expressions, declarations) and edits the last declaration's value copy-on-write. `term.rs` is the tree form of a replacement, and `text.rs` the notation that prints rows and parses replies.
 - `typing.rs` finds the typed edit sites by annotation, visible domains and syntax-directed inference.
 - `arms/` holds the request intents and the arms: `random.rs`, `structured.rs` and `model.rs`, which builds the prompts and reads the replies.
-- `mutator.rs` turns one request into a mutant and records it; `fuzz.rs` runs the LibAFL loop, calibration and totals; `checkers.rs`, `coverage.rs` and `process.rs` run the three checkers and read the official kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
+- `mutator.rs` turns one request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop, and `summary.rs` totals a run; `checkers.rs`, `coverage.rs` and `process.rs` run the three checkers and read the official kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
 
 ```sh
 cargo fmt --package libafl-llm -- --check
