@@ -34,7 +34,7 @@ const CONTROLS: [&str; 6] = [
 /// the stub `llvm-cov` prints.
 const PROFILE: &str = r#"app=0; grep -q '"app"' input.ndjson && app=1
 lete=0; grep -q letE input.ndjson && lete=1
-printf '{"data":[{"functions":[{"name":"check","filenames":["/src/kernel/type_checker.cpp"],"regions":[[1,1,1,9,1,0,0,0],[2,1,2,9,%s,0,0,0],[3,1,3,9,%s,0,0,0]]}]}]}' $app $lete > "$(echo "$LLVM_PROFILE_FILE" | sed 's/%c//')""#;
+printf '{"data":[{"functions":[{"name":"check","filenames":["/src/kernel/type_checker.cpp"],"regions":[[1,1,1,9,1,0,0,0],[2,1,2,9,%s,0,0,0],[3,1,3,9,%s,0,0,0]]}]}]}' $app $lete > "$LLVM_PROFILE_FILE""#;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -57,13 +57,13 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     script(&llvm.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     script(
         &bin.join("lean"),
-        "echo 'Lean (version 4.36.0, commit 01f3bab5ca0e45ab5f2f5b599a70fcf99d698d11)'",
+        "echo 'Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)'",
     );
     script(
         &bin.join("leanchecker"),
         &format!(
             r#"{PROFILE}
-[ "$2" = --brief-errors ] || exit 2
+[ "$1 $2" = "--from-export input.ndjson" ] || exit 2
 if tail -n 1 input.ndjson | grep -qx '{{'; then echo 'uncaught exception: Invalid JSON' >&2; exit 1; fi
 if grep -q -e REJECT -e letE input.ndjson; then printf "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n"; exit 1; fi
 echo 'Lean default kernel accepts the solution'"#

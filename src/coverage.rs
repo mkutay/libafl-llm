@@ -1,14 +1,15 @@
 //! Region coverage of the official kernel.
 //!
 //! The official checker comes from a Lean build with `-DKERNEL_COVERAGE=ON`,
-//! which compiles the C++ kernel with Clang source-based coverage. Each run
-//! writes a raw profile in continuous mode, so a stopped process still leaves
-//! its counts. Those counts are partial: a region whose count is derived from
-//! a counter that was not yet incremented can appear reached. A region is one
-//! code region of one function, keyed by its file under `src/kernel/`, the
-//! function and its span. The sum of the code regions' execution counts
-//! measures how much kernel work a run did: it is deterministic, and it rises
-//! with extra checking that the checker's time cannot resolve.
+//! which compiles the C++ kernel with Clang source-based coverage. The
+//! checker writes its profile when it exits, or as soon as the kernel rejects
+//! a declaration, so printing the error is not counted. A stopped process
+//! leaves no profile, or one from a rejection before it was stopped, which is
+//! not counted as complete. A region is one code region of one function,
+//! keyed by its file under `src/kernel/`, the function and its span. The sum
+//! of the code regions' execution counts measures how much kernel work a run
+//! did: it is deterministic, and it rises with extra checking that the
+//! checker's time cannot resolve.
 
 use std::{
     cell::OnceCell,
@@ -22,9 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, canonical, checkers::Binary, process};
 
-/// The checker's `LLVM_PROFILE_FILE`; `%c` selects continuous mode.
-pub const PROFILE: &str = "official%c.profraw";
-const RAW: &str = "official.profraw";
+/// The checker's `LLVM_PROFILE_FILE`.
+pub const PROFILE: &str = "official.profraw";
 const INDEXED: &str = "official.profdata";
 /// How long converting one profile may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -43,10 +43,14 @@ pub struct Coverage {
     pub complete: bool,
 }
 
-/// Whether a region only builds or catches a kernel exception, which reports
-/// a rejection rather than checking anything.
+/// Whether a region only reports a rejection rather than checking anything:
+/// it builds or catches a kernel exception, or it is in `lean_add_decl`,
+/// which passes a declaration to the kernel and writes the profile when the
+/// kernel rejects it.
 pub fn reports(region: &Region) -> bool {
-    region.0 == "kernel_exception.h" || region.1.contains("exception")
+    region.0 == "kernel_exception.h"
+        || region.1.contains("exception")
+        || region.1 == "lean_add_decl"
 }
 
 /// The coverage tools and the instrumented kernel library.
@@ -98,7 +102,7 @@ impl Profiler {
 
     /// Removes any profile left in `dir`, before a checker run.
     pub fn clear(&self, dir: &Path) -> Result<()> {
-        match fs::remove_file(dir.join(RAW)) {
+        match fs::remove_file(dir.join(PROFILE)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
@@ -107,7 +111,7 @@ impl Profiler {
     /// Reads and removes the profile that the checker left in `dir`. A run
     /// that exited by itself must have left one.
     pub fn read(&self, dir: &Path, complete: bool) -> Result<Option<Coverage>> {
-        if !dir.join(RAW).exists() {
+        if !dir.join(PROFILE).exists() {
             if complete {
                 return Err("the official checker wrote no coverage profile; \
                             it must come from a KERNEL_COVERAGE build"
@@ -117,13 +121,13 @@ impl Profiler {
         }
         tool(
             &self.profdata,
-            &["merge", "-sparse", RAW, "-o", INDEXED],
+            &["merge", "-sparse", PROFILE, "-o", INDEXED],
             dir,
         )?;
         let library = self.library.to_str().ok_or("non-UTF-8 library path")?;
         let profile = format!("-instr-profile={INDEXED}");
         let export = tool(&self.cov, &["export", library, &profile], dir)?;
-        fs::remove_file(dir.join(RAW))?;
+        fs::remove_file(dir.join(PROFILE))?;
         fs::remove_file(dir.join(INDEXED))?;
 
         let (all, reached, executions) = decode(&export)?;
@@ -245,6 +249,7 @@ mod tests {
             "type_checker.cpp",
             "_ZN4lean23catch_kernel_exceptionsINS_11environmentEEEP11lean_objectRKNSt3__18functionIFT_vEEE"
         )));
+        assert!(reports(&region("environment.cpp", "lean_add_decl")));
         assert!(!reports(&region(
             "type_checker.cpp",
             "_ZN4lean12type_checker9whnf_coreERKNS_4exprEbb"
@@ -295,19 +300,19 @@ mod tests {
         assert!(profiler.read(dir, false).unwrap().is_none());
         assert!(profiler.read(dir, true).is_err());
 
-        fs::write(dir.join(RAW), export([1, 0, 4])).unwrap();
+        fs::write(dir.join(PROFILE), export([1, 0, 4])).unwrap();
         let coverage = profiler.read(dir, true).unwrap().unwrap();
         assert_eq!(coverage.regions, [1, 2]);
         assert_eq!(coverage.executions, 5);
-        assert!(!dir.join(RAW).exists() && !dir.join(INDEXED).exists());
+        assert!(!dir.join(PROFILE).exists() && !dir.join(INDEXED).exists());
         assert_eq!(profiler.regions().len(), 3);
 
-        fs::write(dir.join(RAW), export([0, 3, 0])).unwrap();
+        fs::write(dir.join(PROFILE), export([0, 3, 0])).unwrap();
         let partial = profiler.read(dir, false).unwrap().unwrap();
         assert_eq!((partial.regions, partial.complete), (vec![0], false));
 
         let other = json!({"data": [{"functions": []}]}).to_string();
-        fs::write(dir.join(RAW), other).unwrap();
+        fs::write(dir.join(PROFILE), other).unwrap();
         assert!(profiler.read(dir, true).is_err());
     }
 }
