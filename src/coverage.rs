@@ -205,7 +205,9 @@ fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>, u64)> {
                 .ok()
                 .and_then(|file| function.filenames.get(file))
                 .ok_or("llvm-cov region names no file")?;
-            let path = path.rsplit_once("/kernel/").map_or(path.as_str(), |p| p.1);
+            let (_, path) = path.rsplit_once("/kernel/").ok_or_else(|| {
+                format!("{path} is outside the kernel; build Lean with KERNEL_COVERAGE")
+            })?;
             let span = [line, column, end_line, end_column];
             let region = (path.to_owned(), function.name.clone(), span);
             if count > 0 {
@@ -273,6 +275,8 @@ mod tests {
             reached,
             BTreeSet::from([all_expected[1].clone(), all_expected[2].clone()])
         );
+        let outside = export([1, 0, 4]).replace("/src/kernel/expr.h", "/src/runtime/object.h");
+        assert!(decode(&outside).is_err(), "only kernel files are counted");
     }
 
     /// Stub tools: `llvm-profdata` copies the raw profile and `llvm-cov`
