@@ -2,13 +2,14 @@
 
 use std::{
     collections::BTreeMap,
-    env::consts::DLL_SUFFIX,
+    env::{self, consts::DLL_SUFFIX},
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     Result, canonical,
@@ -21,6 +22,25 @@ use crate::{
 /// ends at a rejected declaration: the `kernel-coverage` branch of
 /// <https://github.com/mkutay/lean4>. Its build also provides `leanchecker`.
 pub const LEAN_REVISION: &str = "ecf6e526fbab154bce752432c3d71a80f757bacf";
+const NANODA_REVISION: &str = "7aa17cf6d5aca6a298db935f5a317076db2d1e25";
+const NANODA_VERSION: &str = "0.4.33";
+const CON_LECHE_REVISION: &str = "b46cb0e6138d975e657857526839a3c7d8a1df20";
+
+const INPUT: &str = "input.ndjson";
+const NANODA_CONFIG_FILE: &str = "nanoda.json";
+const OFFICIAL_ENV: &[(&str, &str)] = &[("LLVM_PROFILE_FILE", coverage::PROFILE)];
+
+/// Environment options read by the pinned con-leche executable.
+const CON_LECHE_ENV: &[&str] = &[
+    "CON_LECHE_INFER_ONLY",
+    "CON_LECHE_INMODEL",
+    "CON_LECHE_INMODEL_CENSUS",
+    "CON_LECHE_INMODEL_DUMP",
+    "CON_LECHE_NO_PROOF_CERTS",
+    "CON_LECHE_PROJREC_TRACE",
+    "CON_LECHE_ROUTE_TRACE",
+    "CON_LECHE_VERBOSE",
+];
 
 /// The three checkers, in the order of [`Checked::verdicts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +60,14 @@ impl Checker {
             Self::ConLeche => "con-leche",
         }
     }
+
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Official => &["--from-export", INPUT],
+            Self::Nanoda => &[NANODA_CONFIG_FILE],
+            Self::ConLeche => &["--verified", "--jobs=1", INPUT],
+        }
+    }
 }
 
 /// A binary and its SHA-256, as a run records it.
@@ -56,6 +84,22 @@ impl Binary {
             sha256: sha256(&fs::read(path)?),
         })
     }
+}
+
+/// A checker's identity and invocation, as recorded in a run.
+#[derive(Serialize)]
+pub(crate) struct CheckerSetup<'a> {
+    #[serde(flatten)]
+    binary: Binary,
+    /// Source pin from the setup instructions.
+    expected_revision: &'static str,
+    /// The reported version, when the checker provides one.
+    version: Option<&'a str>,
+    args: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<&'static str, String>,
 }
 
 /// One thread, a 32 MiB stack, no permitted axioms, natural and string
@@ -113,14 +157,14 @@ impl Checked {
 
 pub struct Checkers {
     programs: [PathBuf; 3],
+    lean_version: String,
     timeout: Duration,
     pub profiler: Profiler,
 }
 
 impl Checkers {
-    /// Finds `leanchecker` and the kernel library beside `lean`, requires the
-    /// pinned Lean revision and reads coverage with the LLVM tools in `llvm`.
-    /// `nanoda` is Nanoda's `nanoda_bin`, which reports no revision.
+    /// Finds `leanchecker` and the kernel library beside `lean`, checks the
+    /// Lean revision and Nanoda version, and selects the LLVM coverage tools.
     pub fn new(
         lean: &Path,
         nanoda: &Path,
@@ -137,14 +181,29 @@ impl Checkers {
         ];
         let library = bin.join(format!("../lib/lean/libleanshared{DLL_SUFFIX}"));
         let scratch = tempfile::tempdir()?;
-        let version = process::run(&lean, &["--version"], &[], scratch.path(), timeout)?;
+        let version = process::run(&lean, &["--version"], OFFICIAL_ENV, scratch.path(), timeout)?;
         if version.exit_code != Some(0) || !version.stdout.contains(LEAN_REVISION) {
             let lean = lean.display();
             return Err(format!("{lean} is not at revision {LEAN_REVISION}").into());
         }
+        let nanoda = &programs[1];
+        let help = process::run(nanoda, &["--help"], &[], scratch.path(), timeout)
+            .map_err(|error| format!("{} --help: {error}", nanoda.display()))?;
+        let banner = help.stdout.lines().next().unwrap_or_default();
+        if help.exit_code != Some(0) || banner.strip_prefix("nanoda_bin ") != Some(NANODA_VERSION) {
+            return Err(format!(
+                "{} --help must report nanoda_bin {NANODA_VERSION}. Got {banner:?} ({:?}, exit code {:?}). \
+                 Install revision {NANODA_REVISION} with Cargo as shown in the README.",
+                nanoda.display(),
+                help.outcome,
+                help.exit_code
+            )
+            .into());
+        }
         let profiler = Profiler::new(llvm, &library)?;
         Ok(Self {
             programs,
+            lean_version: version.stdout.trim().to_owned(),
             timeout,
             profiler,
         })
@@ -152,21 +211,68 @@ impl Checkers {
 
     /// Each checker binary by checker name.
     pub fn binaries(&self) -> Result<BTreeMap<&'static str, Binary>> {
-        let programs = Checker::ALL.iter().zip(&self.programs);
-        programs
-            .map(|(checker, path)| Ok((checker.name(), Binary::of(path)?)))
+        Ok(self
+            .describe()?
+            .into_iter()
+            .map(|(name, setup)| (name, setup.binary))
+            .collect())
+    }
+
+    pub(crate) fn describe(&self) -> Result<BTreeMap<&'static str, CheckerSetup<'_>>> {
+        Checker::ALL
+            .into_iter()
+            .zip(&self.programs)
+            .map(|(checker, path)| {
+                let (version, expected_revision, env) = match checker {
+                    Checker::Official => (
+                        Some(self.lean_version.as_str()),
+                        LEAN_REVISION,
+                        OFFICIAL_ENV
+                            .iter()
+                            .map(|&(name, value)| (name, value.to_owned()))
+                            .collect(),
+                    ),
+                    Checker::Nanoda => (Some(NANODA_VERSION), NANODA_REVISION, BTreeMap::new()),
+                    Checker::ConLeche => (
+                        None,
+                        CON_LECHE_REVISION,
+                        CON_LECHE_ENV
+                            .iter()
+                            .filter_map(|&name| {
+                                env::var_os(name)
+                                    .map(|value| (name, value.to_string_lossy().into_owned()))
+                            })
+                            .collect(),
+                    ),
+                };
+                let config = match checker {
+                    Checker::Nanoda => Some(serde_json::from_str(NANODA_CONFIG)?),
+                    _ => None,
+                };
+                Ok((
+                    checker.name(),
+                    CheckerSetup {
+                        binary: Binary::of(path)?,
+                        expected_revision,
+                        version,
+                        args: checker.args(),
+                        config,
+                        env,
+                    },
+                ))
+            })
             .collect()
     }
 
     /// Checks `export` with all three checkers, using `dir` as their working directory.
     pub fn check(&self, export: &[u8], dir: &Path) -> Result<Checked> {
-        fs::write(dir.join("input.ndjson"), export)?;
-        fs::write(dir.join("nanoda.json"), NANODA_CONFIG)?;
+        fs::write(dir.join(INPUT), export)?;
+        fs::write(dir.join(NANODA_CONFIG_FILE), NANODA_CONFIG)?;
         self.profiler.clear(dir)?;
         let official = process::run(
             &self.programs[0],
-            &["--from-export", "input.ndjson"],
-            &[("LLVM_PROFILE_FILE", coverage::PROFILE)],
+            Checker::Official.args(),
+            OFFICIAL_ENV,
             dir,
             self.timeout,
         )?;
@@ -175,10 +281,16 @@ impl Checkers {
             .read(dir, official.outcome == Outcome::Exited)?;
         let runs = [
             official,
-            process::run(&self.programs[1], &["nanoda.json"], &[], dir, self.timeout)?,
+            process::run(
+                &self.programs[1],
+                Checker::Nanoda.args(),
+                &[],
+                dir,
+                self.timeout,
+            )?,
             process::run(
                 &self.programs[2],
-                &["--verified", "--jobs=1", "input.ndjson"],
+                Checker::ConLeche.args(),
                 &[],
                 dir,
                 self.timeout,

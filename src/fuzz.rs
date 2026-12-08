@@ -44,7 +44,7 @@ use crate::{
     Result,
     arena::Arena,
     arms::{Arm, Intent, model::Model},
-    checkers::{Binary, Checked, Checkers, Verdict},
+    checkers::{Checked, CheckerSetup, Checkers, Verdict},
     coverage::Tools,
     export::Graph,
     mutator::{Attempt, Journal, Local},
@@ -112,7 +112,7 @@ struct RunRecord<'a> {
     model: Option<&'a str>,
     model_digest: Option<&'a str>,
     sampling: Option<Sampling>,
-    checkers: BTreeMap<&'static str, Binary>,
+    checkers: BTreeMap<&'static str, CheckerSetup<'a>>,
     coverage: Tools,
     checker_timeout_ms: u128,
     version: &'static str,
@@ -152,26 +152,24 @@ pub fn run(config: &Config) -> Result<Summary> {
     let digest = ollama.as_ref().map(Ollama::digest).transpose()?;
 
     let output = &config.output;
+    let record = RunRecord {
+        arm: config.arm,
+        intents: &config.intents,
+        requests: config.requests,
+        seed: config.seed,
+        grow: config.grow,
+        group: &config.group,
+        arena_revision: &arena.revision,
+        model: ollama.is_some().then_some(config.model.as_str()),
+        model_digest: digest.as_deref(),
+        sampling: ollama.is_some().then(ollama::sampling),
+        checkers: checkers.describe()?,
+        coverage: checkers.profiler.describe()?,
+        checker_timeout_ms: config.timeout.as_millis(),
+        version: env!("CARGO_PKG_VERSION"),
+    };
     create(output)?;
-    write(
-        &output.join("run.json"),
-        &RunRecord {
-            arm: config.arm,
-            intents: &config.intents,
-            requests: config.requests,
-            seed: config.seed,
-            grow: config.grow,
-            group: &config.group,
-            arena_revision: &arena.revision,
-            model: ollama.is_some().then_some(config.model.as_str()),
-            model_digest: digest.as_deref(),
-            sampling: ollama.is_some().then(ollama::sampling),
-            checkers: checkers.binaries()?,
-            coverage: checkers.profiler.describe()?,
-            checker_timeout_ms: config.timeout.as_millis(),
-            version: env!("CARGO_PKG_VERSION"),
-        },
-    )?;
+    write(&output.join("run.json"), &record)?;
     let (seeds, baseline) = calibrate(&arena, &config.group, &checkers, output)?;
 
     // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.

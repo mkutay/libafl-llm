@@ -58,6 +58,10 @@ pub fn reports(region: &Region) -> bool {
 pub struct Tools {
     pub llvm_profdata: PathBuf,
     pub llvm_cov: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llvm_profdata_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llvm_cov_sha256: Option<String>,
     pub library: Binary,
 }
 
@@ -91,6 +95,8 @@ impl Profiler {
         Ok(Tools {
             llvm_profdata: self.profdata.clone(),
             llvm_cov: self.cov.clone(),
+            llvm_profdata_sha256: Some(Binary::of(&self.profdata)?.sha256),
+            llvm_cov_sha256: Some(Binary::of(&self.cov)?.sha256),
             library: Binary::of(&self.library)?,
         })
     }

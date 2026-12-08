@@ -46,47 +46,49 @@ A region is a span of C++ under `src/kernel/` in the Lean code
 
 ## Setup
 
-Run the setup commands from the directory containing `libafl-llm/`. You need Rust 1.93.1 or newer and Clang.
+Run the setup commands from the directory containing `libafl-llm/`. You need Rust 1.93.1 or newer, Clang and the usual Lean build dependencies. [Lean build requirements](https://github.com/mkutay/lean4/blob/ecf6e526fbab154bce752432c3d71a80f757bacf/doc/make/index.md)
 
-1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4: Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the C++ kernel's coverage. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
+1. Check out the pinned Lean 4.36.0 fork revision before building it with `KERNEL_COVERAGE=ON`.
 
     ```sh
-    git clone --branch kernel-coverage https://github.com/mkutay/lean4
-    cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON
-    make -C lean4/build/release -j8
+    git clone --branch kernel-coverage https://github.com/mkutay/lean4 &&
+      git -C lean4 checkout --detach ecf6e526fbab154bce752432c3d71a80f757bacf &&
+      cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ &&
+      cmake --build lean4/build/release --parallel 8
     ```
 
-2. Install Nanoda's `nanoda_bin` at Arena's pinned revision `7aa17cf6d5ac` into `nanoda/bin`. Lean 4.36.0 bundles the older `4c544ed4099c`. Run records identify the binary by its SHA-256.
+2. Install Nanoda's `nanoda_bin` at Arena's pinned revision `7aa17cf6d5ac` into `nanoda/bin`. The runner checks for version `0.4.33` before calibration. Lean 4.36.0 bundles `0.4.17`, which predates the configurable worker stack. `cargo install --list --root nanoda` shows the installed Git source.
 
     ```sh
     cargo install --locked --git https://github.com/ammkrn/nanoda_lib \
-      --rev 7aa17cf6d5aca6a298db935f5a317076db2d1e25 --root nanoda nanoda_lib
+      --rev 7aa17cf6d5aca6a298db935f5a317076db2d1e25 \
+      --root nanoda --bin nanoda_bin nanoda_lib
     ```
 
-3. Use `bin/con-leche` from the Lean 4.36.0 release, which bundles revision `b46cb0e6138d`. The fuzzer runs it with `--verified --jobs=1` to select the mode covered by its consistency proof and use one worker. [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0)
+3. Extract the Lean 4.36.0 release for your platform and use its `bin/con-leche` at revision `b46cb0e6138d`. If you already built that revision in the coverage tree, you can use `lean4/build/release/stage1/bin/con-leche`. The runner selects verified mode with one worker. [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0)
 
-    If you use Elan, it can register the local coverage build and install the release for con-leche. [Elan toolchain commands](https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Managing-Toolchains-with-Elan/)
+    With Elan, install the release and print the path to its binary. [Elan toolchain commands](https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Managing-Toolchains-with-Elan/)
 
     ```sh
-    elan toolchain link kernel-coverage "$PWD/lean4/build/release/stage1"
-    elan toolchain install v4.36.0
+    elan toolchain install leanprover/lean4:v4.36.0
+    ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 elan which con-leche
     ```
 
 4. Build this crate from `libafl-llm/` with `cargo build --release --locked`.
 5. For the model arms, install Ollama, run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
 
-Coverage is read with the `llvm-profdata` and `llvm-cov` that match the Clang that built Lean. On macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`.
-
 ## Run
 
-Run from `libafl-llm/`. The example uses Elan to locate both Lean executables. With binaries already on disk, pass `../lean4/build/release/stage1/bin/lean` to `--lean` and the release's `bin/con-leche` to `--con-leche` directly.
+Run from `libafl-llm/` and set `con_leche` to the executable from step 3. Set `llvm_bin` to the directory containing `llvm-profdata` and `llvm-cov` from the Clang installation used to build Lean. With Apple Clang, use `llvm_bin=$(dirname "$(xcrun --find llvm-cov)")`. On Linux, use `llvm_bin=$(llvm-config --bindir)` with the matching installation's `llvm-config`.
 
 ```sh
+con_leche=../lean-4.36.0-darwin_aarch64/bin/con-leche
 cargo run --release --locked -- fuzz --arm typed \
-  --lean "$(ELAN_TOOLCHAIN=kernel-coverage elan which lean)" \
+  --lean ../lean4/build/release/stage1/bin/lean \
   --nanoda ../nanoda/bin/nanoda_bin \
-  --con-leche "$(ELAN_TOOLCHAIN=v4.36.0 elan which con-leche)" \
-  --llvm "$(dirname "$(xcrun --find llvm-cov)")" \
+  --con-leche "$con_leche" \
+  --llvm "$llvm_bin" \
   --output runs/typed --requests 100
 ```
 
@@ -98,7 +100,7 @@ To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requ
 
 `--output` must be a new directory. It receives:
 
-- `run.json`: the configuration, model digest and sampling options, and every checker, library and LLVM tool with its hash.
+- `run.json` records the configuration, model digest and sampling options, checker arguments and settings, and SHA-256 hashes of the checker binaries, kernel library and both LLVM tools. Each checker's entry includes its reported version where available and an `expected_revision` from the setup instructions.
 - `calibration.json`: verdicts and coverage for every seed and control.
 - `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.

@@ -19,7 +19,7 @@ request, check every new export with the official Lean kernel, Nanoda and con-le
 and measure the official kernel's region coverage. Each request draws an intent
 from --intents, a comma-separated list of same, near, boundary and cost.
 --lean takes the lean executable from a KERNEL_COVERAGE build. --nanoda takes
-nanoda_bin at revision 7aa17cf. --con-leche takes the con-leche executable at
+nanoda_bin 0.4.33 at revision 7aa17cf. --con-leche takes the con-leche executable at
 revision b46cb0e, which the runner calls with --verified --jobs=1. --llvm takes
 the directory of the llvm-profdata and llvm-cov that match the Clang that built Lean.
 

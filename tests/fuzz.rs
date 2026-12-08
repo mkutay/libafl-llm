@@ -78,7 +78,8 @@ echo 'con-leche: accepted 1 declarations (--verified)'"#,
     );
     script(
         &bin.join("nanoda"),
-        r#"[ "$1" = nanoda.json ] || exit 3
+        r#"if [ "$1" = --help ]; then echo 'nanoda_bin 0.4.33'; exit 0; fi
+[ "$1" = nanoda.json ] || exit 3
 if tail -n 1 input.ndjson | grep -qx '{'; then echo 'Error: EOF while parsing' >&2; exit 1; fi
 if grep -q REJECT input.ndjson; then printf "\nthread 'thread_0' panicked at src/tc.rs:1006:71:\nassertion failed\n" >&2; exit 101; fi
 echo 'Checked 1 declarations with no errors'"#,
@@ -298,6 +299,36 @@ fn every_model_request_is_accounted_for() {
         run["sampling"],
         json!({"temperature": 0.7, "top_p": 0.9, "num_ctx": 8192, "num_predict": 512})
     );
+    let official = &run["checkers"]["official"];
+    assert_eq!(
+        official["version"],
+        "Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)"
+    );
+    assert_eq!(official["args"], json!(["--from-export", "input.ndjson"]));
+    assert_eq!(official["env"]["LLVM_PROFILE_FILE"], "official.profraw");
+    let nanoda = &run["checkers"]["nanoda"];
+    assert_eq!(nanoda["version"], "0.4.33");
+    assert_eq!(nanoda["args"], json!(["nanoda.json"]));
+    assert_eq!(nanoda["config"]["export_file_path"], "input.ndjson");
+    assert_eq!(nanoda["config"]["num_threads"], 1);
+    assert_eq!(nanoda["config"]["stack_size_bytes"], 32 * 1024 * 1024);
+    let con_leche = &run["checkers"]["con-leche"];
+    assert_eq!(con_leche["version"], Value::Null);
+    assert_eq!(
+        con_leche["expected_revision"],
+        "b46cb0e6138d975e657857526839a3c7d8a1df20"
+    );
+    assert_eq!(
+        con_leche["args"],
+        json!(["--verified", "--jobs=1", "input.ndjson"])
+    );
+    for tool in ["llvm-profdata", "llvm-cov"] {
+        let path = config.llvm.join(tool).canonicalize().unwrap();
+        let digest = sha256(&fs::read(&path).unwrap());
+        let field = tool.replace('-', "_");
+        assert_eq!(run["coverage"][&field], json!(path));
+        assert_eq!(run["coverage"][format!("{field}_sha256")], digest);
+    }
     let requests: Vec<_> = requests.try_iter().collect();
     assert_eq!(requests.len(), attempts.len());
     for (request, attempt) in requests.iter().zip(&attempts) {
@@ -375,6 +406,29 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
         fs::read_dir(config.output.join("prompts")).unwrap().count(),
         0
     );
+}
+
+#[test]
+fn the_bundled_nanoda_is_rejected_before_calibration() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(
+        root.path(),
+        &[one_site()],
+        Arm::Structured,
+        1,
+        false,
+        String::new(),
+    );
+    script(
+        &config.nanoda,
+        r#"[ "$1" = --help ] || exit 3
+echo 'nanoda_bin 0.4.17'"#,
+    );
+
+    let error = fuzz::run(&config).unwrap_err().to_string();
+    assert!(error.contains("nanoda_bin 0.4.33"), "{error}");
+    assert!(error.contains("nanoda_bin 0.4.17"), "{error}");
+    assert!(!config.output.exists());
 }
 
 #[test]
