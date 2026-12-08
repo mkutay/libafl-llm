@@ -121,6 +121,7 @@ impl Checkers {
     /// Finds `leanchecker` and the kernel library beside `lean`, requires the
     /// pinned Lean revision and reads coverage with the LLVM tools in `llvm`.
     /// `nanoda` is Nanoda's `nanoda_bin`, which reports no revision.
+    /// `con_leche` is the standalone `con-leche` executable built with Lake.
     pub fn new(
         lean: &Path,
         nanoda: &Path,
@@ -217,6 +218,11 @@ pub(crate) fn verdict(checker: Checker, run: &Record) -> Verdict {
             line.starts_with("Checked ") && line.ends_with(" declarations with no errors")
         })
     };
+    let verified = || {
+        run.stdout.lines().any(|line| {
+            line.starts_with("con-leche: accepted ") && line.ends_with(" declarations (--verified)")
+        })
+    };
     match (checker, run.exit_code) {
         (Official, Some(0)) if says("Lean default kernel accepts the solution") => Accepted,
         (Official, Some(1))
@@ -230,10 +236,18 @@ pub(crate) fn verdict(checker: Checker, run: &Record) -> Verdict {
         (Nanoda, Some(101)) if run.stderr.contains("panicked at") => Panic,
         (Nanoda, Some(1)) if run.stderr.starts_with("Error: ") => ParseError,
         (Nanoda, Some(2)) if run.stderr.contains("not supported by this checker") => Unsupported,
-        (ConLeche, Some(0)) if says("con-leche: accepted ") => Accepted,
+        (ConLeche, Some(0)) if verified() => Accepted,
         (ConLeche, Some(1)) if says("con-leche: invalid:") => Rejected,
         (ConLeche, Some(2)) => Unsupported,
-        (ConLeche, Some(3)) => ParseError,
+        // con-leche also exits 3 on usage errors and internal failures.
+        (ConLeche, Some(3))
+            if run
+                .stderr
+                .lines()
+                .any(|line| line.starts_with("con-leche: input.ndjson:")) =>
+        {
+            ParseError
+        }
         _ => Unknown,
     }
 }
@@ -259,6 +273,10 @@ mod tests {
         assert_eq!(verdict(Nanoda, &exited(0, "", "")), Unknown);
         assert_eq!(verdict(Nanoda, &exited(101, "", "")), Unknown);
         assert_eq!(verdict(ConLeche, &exited(1, "", "unrelated")), Unknown);
+        let bad_option = "con-leche: unknown option --bad-option\n";
+        assert_eq!(verdict(ConLeche, &exited(3, "", bad_option)), Unknown);
+        let trusted = "con-leche: accepted 1 declarations (--trusted)\n";
+        assert_eq!(verdict(ConLeche, &exited(0, trusted, "")), Unknown);
     }
 
     #[test]
@@ -277,6 +295,8 @@ mod tests {
         assert_eq!(verdict(Nanoda, &exited(1, "", unread)), ParseError);
         let duplicate = "Attempted to insert duplicate Expr; not supported by this checker\n";
         assert_eq!(verdict(Nanoda, &exited(2, "", duplicate)), Unsupported);
+        let verified = "con-leche: accepted 1 declarations (--verified)\n";
+        assert_eq!(verdict(ConLeche, &exited(0, verified, "")), Accepted);
         assert_eq!(
             verdict(
                 ConLeche,
@@ -285,6 +305,8 @@ mod tests {
             Rejected
         );
         assert_eq!(verdict(ConLeche, &exited(2, "", "")), Unsupported);
+        let malformed = "con-leche: input.ndjson:2: expected ',' or '}' (byte 1)\n";
+        assert_eq!(verdict(ConLeche, &exited(3, "", malformed)), ParseError);
         let killed = Record {
             outcome: Outcome::Signal,
             ..exited(0, "", "")

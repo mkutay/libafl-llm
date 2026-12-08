@@ -71,9 +71,10 @@ echo 'Lean default kernel accepts the solution'"#
     );
     script(
         &bin.join("con-leche"),
-        r#"if tail -n 1 input.ndjson | grep -qx '{'; then echo 'con-leche: input.ndjson:2: parse error' >&2; exit 3; fi
+        r#"[ "$#" -eq 3 ] && [ "$1 $2 $3" = "--verified --jobs=1 input.ndjson" ] || exit 3
+if tail -n 1 input.ndjson | grep -qx '{'; then echo 'con-leche: input.ndjson:2: parse error' >&2; exit 3; fi
 if grep -q -e REJECT -e letE input.ndjson; then echo 'con-leche: invalid: type mismatch' >&2; exit 1; fi
-echo 'con-leche: accepted 1 declarations'"#,
+echo 'con-leche: accepted 1 declarations (--verified)'"#,
     );
     script(
         &bin.join("nanoda"),

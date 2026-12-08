@@ -46,7 +46,7 @@ A region is a span of C++ under `src/kernel/` in the Lean code
 
 ## Setup
 
-Put this repository, a Lean build, the Lean release and Nanoda side by side. You need Rust 1.93.1 or newer and Clang.
+Run the setup commands from the directory containing `libafl-llm/`. You need Rust 1.93.1 or newer, Clang and [Elan](https://github.com/leanprover/elan) for con-leche.
 
 1. Build Lean from the [`kernel-coverage`](https://github.com/mkutay/lean4/tree/kernel-coverage) branch of mkutay/lean4: Lean 4.36.0 with a `KERNEL_COVERAGE` option that measures the C++ kernel's coverage. On Linux, also pass `-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++` to `cmake`.
 
@@ -56,28 +56,37 @@ Put this repository, a Lean build, the Lean release and Nanoda side by side. You
     make -C lean4/build/release -j8
     ```
 
-2. Download the official [Lean 4.36.0 release](https://github.com/leanprover/lean4/releases/tag/v4.36.0) for its `bin/con-leche`. [con-leche](https://github.com/leanprover/con-leche) is a checker written in Lean with a proof that it accepts no proof of `False`. The release builds it at revision `b46cb0e6138d` (10 September 2026), not at the current `master` that its documentation describes. `libafl-llm` runs it as `con-leche --verified --jobs=1 FILE`, the mode that the proof covers.
-3. Install [Nanoda](https://github.com/ammkrn/nanoda_lib)'s `nanoda_bin` at revision `7aa17cf6d5aa` (30 November 2026) into `nanoda/bin` beside this repository. The Lean release also has a `nanoda_bin`, built at the older revision `4c544ed4099c`. `nanoda_bin` cannot report its revision, so a run records only its SHA-256.
+2. Install Nanoda's `nanoda_bin` at revision `7aa17cf6d5aa` into `nanoda/bin`. Run records identify the binary by its SHA-256.
 
     ```sh
     cargo install --locked --git https://github.com/ammkrn/nanoda_lib \
       --rev 7aa17cf6d5aca6a298db935f5a317076db2d1e25 --root nanoda nanoda_lib
     ```
 
-4. Build this crate with `cargo build --release --locked`.
+3. Build con-leche at revision `b46cb0e6138d`, the revision bundled with Lean 4.36.0. Run Elan's `lake` from the con-leche checkout so it selects the Lean 4.33.0 toolchain pinned there.
+
+    ```sh
+    git clone https://github.com/leanprover/con-leche
+    git -C con-leche checkout --detach b46cb0e6138d975e657857526839a3c7d8a1df20
+    (cd con-leche && lake build con-leche)
+    ```
+
+    `libafl-llm` runs the built executable directly with `--verified --jobs=1`. The consistency proof covers the verified mode. [con-leche at the pinned revision](https://github.com/leanprover/con-leche/tree/b46cb0e6138d975e657857526839a3c7d8a1df20)
+
+4. Build this crate from `libafl-llm/` with `cargo build --release --locked`.
 5. For the model arms, install Ollama, run `ollama pull gemma4:12b-it-q4_K_M` and keep `ollama serve` running.
 
 Coverage is read with the `llvm-profdata` and `llvm-cov` that match the Clang that built Lean. On macOS they are in `$(dirname "$(xcrun --find llvm-cov)")`.
 
 ## Run
 
-From this directory:
+Run from `libafl-llm/`.
 
 ```sh
 cargo run --release --locked -- fuzz --arm typed \
   --lean ../lean4/build/release/stage1/bin/lean \
   --nanoda ../nanoda/bin/nanoda_bin \
-  --con-leche ../lean-4.36.0-darwin_aarch64/bin/con-leche \
+  --con-leche ../con-leche/.lake/build/bin/con-leche \
   --llvm "$(dirname "$(xcrun --find llvm-cov)")" \
   --output runs/typed --requests 100
 ```

@@ -74,7 +74,7 @@ pub struct Config {
     pub lean: PathBuf,
     /// Nanoda's `nanoda_bin` at revision `7aa17cf`.
     pub nanoda: PathBuf,
-    /// `con-leche` from the official Lean 4.36.0 release.
+    /// The `con-leche` executable at revision `b46cb0e`, run in verified mode.
     pub con_leche: PathBuf,
     /// The directory of the `llvm-profdata` and `llvm-cov` that match the
     /// Clang that built Lean.

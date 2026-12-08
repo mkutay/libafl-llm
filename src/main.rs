@@ -17,10 +17,11 @@ Usage:
 fuzz: check the Arena seeds and oracle controls, then replace one local subterm per
 request, check every new export with the official Lean kernel, Nanoda and con-leche,
 and measure the official kernel's region coverage. Each request draws an intent
-from --intents, a comma-separated list of same, near, boundary and cost. --lean
-must come from a KERNEL_COVERAGE build; --nanoda is nanoda_bin at Nanoda revision
-7aa17cf; --con-leche is the one in the Lean 4.36.0 release; --llvm holds the
-llvm-profdata and llvm-cov that match the Clang that built Lean.
+from --intents, a comma-separated list of same, near, boundary and cost.
+--lean takes the lean executable from a KERNEL_COVERAGE build. --nanoda takes
+nanoda_bin at revision 7aa17cf. --con-leche takes the con-leche executable at
+revision b46cb0e, which the runner calls with --verified --jobs=1. --llvm takes
+the directory of the llvm-profdata and llvm-cov that match the Clang that built Lean.
 
 Defaults: --corpus arena/corpus --group tutorial/ --intents same,near,boundary,cost
           --requests 100 --seed 1 --grow true --model gemma4:12b-it-q4_K_M
