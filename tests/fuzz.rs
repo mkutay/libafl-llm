@@ -343,27 +343,31 @@ fn every_model_request_is_accounted_for() {
 #[test]
 fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[one_site()], Arm::Random, 12, true);
-    let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
-    assert_eq!(summary["requests"], 12);
-    // Every accepted mutant reaches the `app` region, so only the first is new.
-    let accepted = summary["verdicts"]["Accepted/Accepted/Accepted"].as_u64();
-    assert!(accepted.unwrap() > 1, "{summary}");
-    assert_eq!(
-        (summary["admitted"].as_u64(), summary["corpus"].as_u64()),
-        (Some(1), Some(2))
-    );
-    assert_eq!(summary["prompt_tokens"], 0);
-    assert_eq!(
-        fs::read_dir(config.output.join("prompts")).unwrap().count(),
-        0
-    );
+    let config = config(root.path(), &[one_site()], Arm::Typed, 3, true);
+    // The checkers disagree on the let. Both applications are accepted,
+    // but only the first reaches a new region.
+    let mut replies = [
+        r#"{"replacement": "let x : Type := Prop; x"}"#,
+        r#"{"replacement": "(fun (x : Type) => x) Prop"}"#,
+        r#"{"replacement": "(fun (x : Type) => (fun (y : Type) => y) x) Prop"}"#,
+    ]
+    .into_iter();
+    let summary = fuzz::run_with_model(
+        &config,
+        || Ok("stub".into()),
+        |_, _| Ok(reply(replies.next().unwrap())),
+    )
+    .unwrap();
+    assert_eq!(summary.totals.verdicts["Accepted/Accepted/Accepted"], 2);
+    assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
+    let attempts = lines(&config.output.join("attempts.jsonl"));
+    assert_eq!(attempts[1]["admitted"], true);
 }
 
 #[test]
 fn the_bundled_nanoda_is_rejected_before_calibration() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[one_site()], Arm::Structured, 1, false);
+    let config = config(root.path(), &[one_site()], Arm::Typed, 1, false);
     script(
         &config.nanoda,
         r#"[ "$1" = --help ] || exit 3
@@ -379,12 +383,18 @@ echo 'nanoda_bin 0.4.17'"#,
 #[test]
 fn a_broken_oracle_stops_the_run_before_fuzzing() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[one_site()], Arm::Random, 1, true);
+    let config = config(root.path(), &[one_site()], Arm::Minimal, 1, true);
     script(
         &root.path().join("bin/leanchecker"),
         &format!("{PROFILE}\necho 'Lean default kernel accepts the solution'"),
     );
-    let error = fuzz::run(&config).unwrap_err().to_string();
+    let error = fuzz::run_with_model(
+        &config,
+        || Ok("stub".into()),
+        |_, _| unreachable!("failed calibration must stop generation"),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("oracle control"), "{error}");
     assert!(!config.output.join("attempts.jsonl").exists());
 }
@@ -394,13 +404,19 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     let visits = |arm| {
         let root = tempfile::tempdir().unwrap();
         let seeds = [one_site(), identity()];
-        let config = config(root.path(), &seeds, arm, 8, false);
-        fuzz::run_with_model(
+        let mut config = config(root.path(), &seeds, arm, 8, false);
+        config.intents = vec![Intent::Same, Intent::Cost];
+        let summary = fuzz::run_with_model(
             &config,
             || Ok("stub".into()),
             |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
         )
         .unwrap();
+        assert_eq!(summary.intents.len(), 2);
+        assert_eq!(
+            summary.intents[&Intent::Same].requests + summary.intents[&Intent::Cost].requests,
+            8
+        );
         let attempts = lines(&config.output.join("attempts.jsonl"));
         let visit = |attempt: &Value| {
             (
@@ -412,47 +428,20 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         };
         attempts.iter().map(visit).collect::<Vec<_>>()
     };
-    let random = visits(Arm::Random);
-    assert_eq!(random.len(), 8);
-    assert_eq!(random, visits(Arm::Structured));
-    for arm in [Arm::Minimal, Arm::Typed] {
-        assert_eq!(random, visits(arm));
-    }
+    let minimal = visits(Arm::Minimal);
+    assert_eq!(minimal.len(), 8);
+    assert_eq!(minimal, visits(Arm::Typed));
     assert!(
-        random
+        minimal
             .iter()
             .any(|visit| !visit.1["path"].as_array().unwrap().is_empty())
     );
     assert!(
-        random.iter().any(|visit| visit.0 != random[0].0),
+        minimal.iter().any(|visit| visit.0 != minimal[0].0),
         "both seeds are visited"
     );
     assert!(
-        random.iter().any(|visit| visit.3 != random[0].3),
+        minimal.iter().any(|visit| visit.3 != minimal[0].3),
         "requests draw different intents"
     );
-}
-
-#[test]
-fn the_structured_arm_follows_each_request_intent() {
-    let root = tempfile::tempdir().unwrap();
-    let seeds = [identity()];
-    let mut config = config(root.path(), &seeds, Arm::Structured, 24, false);
-    config.intents = vec![Intent::Same, Intent::Cost];
-    let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
-    let attempts = lines(&config.output.join("attempts.jsonl"));
-    assert_eq!(attempts.len(), 24);
-    for attempt in &attempts {
-        let family = attempt["edit"].as_str().unwrap();
-        let families: &[&str] = match attempt["intent"].as_str().unwrap() {
-            "same" => &["beta", "zeta", "eta"],
-            "cost" => &["beta_ladder", "let_ladder"],
-            intent => panic!("unexpected intent {intent}"),
-        };
-        assert!(families.contains(&family), "{attempt}");
-        assert!(attempt["prompt"].is_null() && attempt["tokens"].is_null());
-    }
-    let requests = |intent: &str| summary["intents"][intent]["requests"].as_u64().unwrap();
-    assert_eq!(requests("same") + requests("cost"), 24);
-    assert!(summary["intents"].get("near").is_none());
 }

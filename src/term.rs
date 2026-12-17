@@ -1,8 +1,7 @@
 //! Lean core terms as trees, and the substitutions that type inference needs.
 //!
-//! A replacement is a [`Term`]: the model's reply parsed by [`crate::text`],
-//! or a term an arm builds. [`crate::export::Graph`] stores terms as export
-//! rows and reads rows back as terms.
+//! [`crate::text`] parses the model's replacement into a [`Term`].
+//! [`crate::export::Graph`] stores terms as export rows and reads rows back as terms.
 
 use serde::{Deserialize, Serialize};
 
@@ -121,9 +120,8 @@ pub enum Term {
     Str(String),
     /// Field `idx`, counted from 0, of a value of the structure `name`.
     Proj(Name, u64, Box<Term>),
-    /// An expression of the export, used as it is where the term is placed.
-    /// Text cannot name one; arms without a model use it to share the
-    /// original subterm or its type.
+    /// An existing expression row, used for expected types at edit sites.
+    /// The model's notation cannot refer to a row directly.
     #[serde(untagged)]
     Row(u64),
 }

@@ -1,7 +1,7 @@
 //! The LibAFL fuzzing loop.
 //!
 //! Each iteration takes the next corpus entry, picks one of its sites and an
-//! intent, asks the arm for one replacement and checks a new export with all
+//! intent, asks the model for one replacement and checks a new export with all
 //! three checkers, recording the official kernel's region coverage. When the
 //! corpus grows, exports that every checker accepts and that reach a kernel
 //! region no corpus entry reached join it. Acceptance disagreements and
@@ -83,7 +83,7 @@ pub struct Config {
     /// The intents that requests draw from uniformly; a repeated intent is
     /// drawn more often.
     pub intents: Vec<Intent>,
-    /// The number of requests: model calls, or replacements drawn without a model.
+    /// The number of model requests.
     pub requests: NonZeroU64,
     pub seed: u64,
     /// Whether accepted mutants that reach new kernel regions join the corpus.
@@ -111,11 +111,11 @@ struct RunRecord<'a> {
     corpus: &'a Path,
     group: &'a str,
     arena_revision: &'a str,
-    model: Option<&'a str>,
-    model_digest: Option<&'a str>,
-    ollama: Option<&'a str>,
-    model_timeout_ms: Option<u128>,
-    sampling: Option<Sampling>,
+    model: &'a str,
+    model_digest: &'a str,
+    ollama: &'a str,
+    model_timeout_ms: u128,
+    sampling: Sampling,
     checkers: BTreeMap<&'static str, CheckerSetup<'a>>,
     coverage: Tools,
     checker_timeout_ms: u128,
@@ -148,7 +148,7 @@ pub fn run(config: &Config) -> Result<Summary> {
 }
 
 /// Runs the same campaign with a supplied model, for example to replay saved
-/// replies. Model arms read the digest before and after the campaign.
+/// replies. The digest is read before and after the campaign.
 pub fn run_with_model(
     config: &Config,
     digest: impl Fn() -> Result<String>,
@@ -167,8 +167,7 @@ pub fn run_with_model(
         &config.llvm,
         config.timeout,
     )?;
-    let uses_model = config.arm.uses_model();
-    let initial_digest = uses_model.then(&digest).transpose()?;
+    let initial_digest = digest()?;
 
     let output = &config.output;
     let record = RunRecord {
@@ -180,11 +179,11 @@ pub fn run_with_model(
         corpus: &config.corpus,
         group: &config.group,
         arena_revision: &arena.revision,
-        model: uses_model.then_some(config.model.as_str()),
-        model_digest: initial_digest.as_deref(),
-        ollama: uses_model.then_some(config.ollama.as_str()),
-        model_timeout_ms: uses_model.then_some(config.model_timeout.as_millis()),
-        sampling: uses_model.then_some(config.sampling),
+        model: &config.model,
+        model_digest: &initial_digest,
+        ollama: &config.ollama,
+        model_timeout_ms: config.model_timeout.as_millis(),
+        sampling: config.sampling,
         checkers: checkers.describe()?,
         coverage: checkers.profiler.describe()?,
         checker_timeout_ms: config.timeout.as_millis(),
@@ -289,7 +288,7 @@ pub fn run_with_model(
         corpus: state.corpus().count(),
         leads: leads.len(),
         reproduced_leads: leads.iter().filter(|lead| lead.reproduced).count(),
-        model_unchanged: uses_model.then(digest).transpose()? == initial_digest,
+        model_unchanged: digest()? == initial_digest,
         seconds: started.elapsed().as_secs_f64(),
     };
     write(&output.join("summary.json"), &summary)?;

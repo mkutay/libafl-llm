@@ -1,38 +1,20 @@
-//! The arms: how each request's replacement is chosen.
-//!
-//! Every arm answers the same requests: a parent, a typed site, a request
-//! seed and an intent. Every arm writes its replacement as a [`Term`] in the
-//! same language, so arms differ only in how they choose it.
-//!
-//! [`Term`]: crate::term::Term
+//! The context and mutation goal given to the model.
 
 use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
 pub mod model;
-pub mod random;
-pub mod structured;
 
-/// How replacements are chosen.
+/// How much context the model sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Arm {
-    /// A random term of the material at hand; see [`random`].
-    Random,
-    /// A mechanical edit of the request's intent; see [`structured`].
-    Structured,
-    /// The model sees the original subterm; see [`model`].
+    /// The original subterm and the range of bound variable indices.
     Minimal,
     /// The model also sees the expected type, the binders in scope and the
     /// types of the constants used.
     Typed,
-}
-
-impl Arm {
-    pub fn uses_model(self) -> bool {
-        matches!(self, Self::Minimal | Self::Typed)
-    }
 }
 
 impl FromStr for Arm {
@@ -40,13 +22,9 @@ impl FromStr for Arm {
 
     fn from_str(text: &str) -> Result<Self, String> {
         match text {
-            "random" => Ok(Self::Random),
-            "structured" => Ok(Self::Structured),
             "minimal" => Ok(Self::Minimal),
             "typed" => Ok(Self::Typed),
-            _ => Err(format!(
-                "unknown arm {text}; use random, structured, minimal or typed"
-            )),
+            _ => Err(format!("unknown arm {text} (expected minimal or typed)")),
         }
     }
 }

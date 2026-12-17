@@ -10,7 +10,7 @@ fn help_describes_the_fuzz_command() {
     for text in [
         "libafl-llm fuzz",
         "--arm <ARM>",
-        "random, structured, minimal or typed",
+        "minimal or typed",
         "--intents <LIST>",
         "same,near,boundary,cost",
         "--grow <GROW>",
@@ -28,7 +28,8 @@ fn invalid_arguments_fail_without_writing_files() {
     for (args, diagnostic) in [
         (&["misspelled"][..], "misspelled"),
         (&["fuzz", "--misspelled", "x"], "--misspelled"),
-        (&["fuzz", "--arm", "bogus"], "unknown arm"),
+        (&["fuzz", "--arm", "random"], "unknown arm"),
+        (&["fuzz", "--arm", "structured"], "unknown arm"),
         (&["fuzz", "--intents", "same,,near"], "unknown intent"),
         (&["fuzz", "--requests", "0"], "invalid value '0'"),
         (&["fuzz", "--grow", "yes"], "invalid value 'yes'"),

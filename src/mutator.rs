@@ -1,6 +1,6 @@
 //! How one request becomes a mutant, and how it is recorded.
 //!
-//! The mutator picks a site of the parent and an intent, asks the arm for a
+//! The mutator picks a site of the parent and an intent, asks the model for a
 //! replacement and puts it in place. Every request ends as one line of
 //! `attempts.jsonl`; a new mutant's line is written after the checkers have
 //! judged it.
@@ -23,15 +23,12 @@ use libafl::{
     mutators::{MutationResult, Mutator},
     state::HasRand,
 };
-use libafl_bolts::{
-    Named,
-    rands::{Rand, StdRand},
-};
+use libafl_bolts::{Named, rands::Rand};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Result,
-    arms::{Arm, Intent, model, random, structured},
+    arms::{Arm, Intent, model},
     checkers::Checked,
     export::{Graph, OutOfScope},
     fuzz::failure,
@@ -52,8 +49,7 @@ pub enum Disposition {
     Invalid,
     /// The term names a variable, constant or universe that is not in scope.
     OutOfScope,
-    /// The term equals the original subterm up to binder names, or no
-    /// structured edit of the request's intent applies at the site.
+    /// The term equals the original subterm up to binder names.
     Unchanged,
     /// The mutant was already checked in this run.
     Duplicate,
@@ -70,14 +66,12 @@ pub struct Attempt {
     pub site: Site,
     pub seed: u32,
     pub intent: Intent,
-    /// The structured arm's edit family, such as `beta` or `leaf`.
-    pub edit: Option<String>,
     /// The SHA-256 of the prompt, saved in `prompts/`.
-    pub prompt: Option<String>,
+    pub prompt: String,
     pub reply: Option<String>,
     /// Prompt and output tokens, when both counts are available.
     pub tokens: Option<[u64; 2]>,
-    /// Time spent proposing the replacement, including any model request.
+    /// Time spent preparing the prompt, requesting a replacement and parsing the reply.
     pub seconds: f64,
     /// The replacement as it was added, in the notation of [`crate::text`].
     pub replacement: Option<String>,
@@ -91,34 +85,25 @@ pub struct Attempt {
 }
 
 impl Attempt {
-    fn new(request: usize, parent: String, site: Site, seed: u32, intent: Intent) -> Self {
-        Self {
-            request,
-            parent,
-            site,
-            seed,
-            intent,
-            edit: None,
-            prompt: None,
-            reply: None,
-            tokens: None,
-            seconds: 0.0,
-            replacement: None,
-            // Replaced before the attempt is recorded.
-            disposition: Disposition::Failed,
-            error: None,
-            mutant: None,
-            checked: None,
-            admitted: false,
+    /// Record the model response before parsing so failed replies count too.
+    fn record_reply(&mut self, reply: Result<Reply>) -> Option<Term> {
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return self.refuse(Disposition::Failed, error),
+        };
+        self.tokens = reply.tokens();
+        let truncated = reply.truncated();
+        let text = self.reply.insert(reply.text);
+        if truncated {
+            return self.refuse(Disposition::Failed, "the reply reached the token limit");
+        }
+        match model::replacement(text) {
+            Ok(term) => Some(term.anonymous()),
+            Err(error) => self.refuse(Disposition::Invalid, error),
         }
     }
 
-    /// Records why the request produced no replacement.
-    pub(crate) fn refuse(
-        &mut self,
-        disposition: Disposition,
-        error: impl ToString,
-    ) -> Option<Term> {
+    fn refuse(&mut self, disposition: Disposition, error: impl ToString) -> Option<Term> {
         self.disposition = disposition;
         self.error = Some(error.to_string());
         None
@@ -174,57 +159,6 @@ pub(crate) struct Local<'a> {
     pub(crate) intents: &'a [Intent],
 }
 
-impl Local<'_> {
-    /// The arm's replacement, or `None` with the reason recorded in `attempt`.
-    fn propose(&mut self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
-        let rand = || StdRand::with_seed(attempt.seed.into());
-        let site = &attempt.site;
-        match self.arm {
-            Arm::Minimal | Arm::Typed => self.ask_model(graph, attempt),
-            Arm::Random => random::replacement(&mut rand(), graph, site).map(Some),
-            Arm::Structured => {
-                let intent = attempt.intent;
-                Ok(
-                    match structured::replacement(&mut rand(), graph, site, intent)? {
-                        Some(edit) => {
-                            attempt.edit = Some(edit.family.to_owned());
-                            Some(edit.term.anonymous())
-                        }
-                        None => attempt.refuse(
-                            Disposition::Unchanged,
-                            format!("no {intent} edit applies at the site"),
-                        ),
-                    },
-                )
-            }
-        }
-    }
-
-    fn ask_model(&mut self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
-        let prompt = model::prompt(graph, &attempt.site, attempt.intent, self.arm == Arm::Typed)?;
-        let hash = sha256(prompt.as_bytes());
-        fs::write(
-            self.output.join("prompts").join(format!("{hash}.txt")),
-            &prompt,
-        )?;
-        attempt.prompt = Some(hash);
-        let reply = match (self.generate)(&prompt, attempt.seed) {
-            Ok(reply) => reply,
-            Err(error) => return Ok(attempt.refuse(Disposition::Failed, error)),
-        };
-        attempt.tokens = reply.tokens();
-        let truncated = reply.truncated();
-        let text = attempt.reply.insert(reply.text);
-        if truncated {
-            return Ok(attempt.refuse(Disposition::Failed, "the reply reached the token limit"));
-        }
-        Ok(match model::replacement(text) {
-            Ok(term) => Some(term.anonymous()),
-            Err(error) => attempt.refuse(Disposition::Invalid, error),
-        })
-    }
-}
-
 /// Adds `term` at the attempt's site: the edited export, or `None` with the
 /// disposition recorded.
 fn edit(mut graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<Vec<u8>>> {
@@ -266,15 +200,32 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         let site = sites.swap_remove(index);
         let seed = (state.rand_mut().next() >> 32) as u32;
         let intent = self.intents[state.rand_mut().below_or_zero(self.intents.len())];
-        let mut attempt = Attempt::new(
-            self.journal.borrow().attempts.len(),
-            sha256(input.as_ref()),
+        let parent = sha256(input.as_ref());
+        let started = Instant::now();
+        let prompt = model::prompt(&graph, &site, intent, self.arm).map_err(failure)?;
+        let hash = sha256(prompt.as_bytes());
+        fs::write(
+            self.output.join("prompts").join(format!("{hash}.txt")),
+            &prompt,
+        )?;
+        let mut attempt = Attempt {
+            request: self.journal.borrow().attempts.len(),
+            parent,
             site,
             seed,
             intent,
-        );
-        let started = Instant::now();
-        let term = self.propose(&graph, &mut attempt).map_err(failure)?;
+            prompt: hash,
+            reply: None,
+            tokens: None,
+            seconds: 0.0,
+            replacement: None,
+            disposition: Disposition::Failed,
+            error: None,
+            mutant: None,
+            checked: None,
+            admitted: false,
+        };
+        let term = attempt.record_reply((self.generate)(&prompt, seed));
         attempt.seconds = started.elapsed().as_secs_f64();
         if let Some(term) = term
             && let Some(bytes) = edit(graph, &term, &mut attempt).map_err(failure)?

@@ -94,7 +94,7 @@ pub(crate) fn totals(
         if let Some([prompt, output]) = attempt.tokens {
             prompt_tokens += prompt;
             output_tokens += output;
-        } else if attempt.prompt.is_some() {
+        } else {
             requests_missing_tokens += 1;
         }
         let Some(checked) = &attempt.checked else {

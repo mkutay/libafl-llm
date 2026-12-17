@@ -1,14 +1,13 @@
 //! Local, context-aware LLM fuzzing of the Lean kernel.
 //!
-//! A LibAFL loop replaces one local subterm of an exported Lean declaration
-//! per request, with a term that an arm chooses: a random term, a mechanical
-//! edit, or one that a local Ollama model writes. It checks every new export
-//! with the official Lean kernel, Nanoda and con-leche, and measures the
-//! official kernel's region coverage and work.
+//! A LibAFL loop asks a local Ollama model to replace one subterm of an
+//! exported Lean declaration per request. It checks every new export with
+//! the official Lean kernel, Nanoda and con-leche, and measures the official
+//! kernel's region coverage and work.
 //!
 //! - [`export`] reads exports into typed rows and edits them; [`term`] is the
 //!   tree form of a replacement and [`text`] its notation.
-//! - [`typing`] finds the typed edit sites; [`arms`] chooses replacements.
+//! - [`typing`] finds the typed edit sites and [`arms`] builds model prompts.
 //! - [`mutator`] and [`fuzz`] run the loop with [`checkers`] and [`coverage`];
 //!   [`summary`] totals a run.
 

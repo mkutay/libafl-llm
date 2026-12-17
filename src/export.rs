@@ -301,75 +301,53 @@ enum DeclarationRow {
     Def(Valued),
     Thm(Valued),
     Opaque(Valued),
-    Axiom(Header),
-    Quot(Header),
+    Axiom(Constant),
+    Quot(Constant),
     Inductive {
         types: Vec<InductiveRow>,
         ctors: Vec<ConstructorRow>,
-        recs: Vec<Header>,
+        recs: Vec<Constant>,
     },
 }
 
-/// The fields that every declared constant has.
-#[derive(Deserialize)]
+/// The fields needed for context and type inference.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Header {
+pub(crate) struct Constant {
     name: u64,
     #[serde(rename = "type")]
-    ty: u64,
+    pub ty: u64,
     #[serde(default)]
-    level_params: Vec<u64>,
+    pub level_params: Vec<u64>,
 }
 
+// Check the required fields for each declaration without storing them in the graph.
 #[derive(Deserialize)]
 struct Valued {
     #[serde(flatten)]
-    header: Header,
-    value: u64,
+    header: Constant,
+    #[serde(rename = "value")]
+    _value: u64,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct InductiveRow {
     #[serde(flatten)]
-    header: Header,
-    ctors: Vec<u64>,
-    num_params: u64,
-    num_indices: u64,
+    header: Constant,
+    #[serde(rename = "ctors")]
+    _ctors: Vec<u64>,
+    #[serde(rename = "numParams")]
+    _num_params: u64,
+    #[serde(rename = "numIndices")]
+    _num_indices: u64,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ConstructorRow {
     #[serde(flatten)]
-    header: Header,
-    num_fields: u64,
-}
-
-/// A constant declared before the last declaration.
-#[derive(Clone, Debug)]
-pub(crate) struct Constant {
-    pub ty: u64,
-    pub level_params: Vec<u64>,
-    pub kind: Kind,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum Kind {
-    /// A definition or theorem, whose value the kernel can unfold.
-    Definition {
-        value: u64,
-    },
-    /// An opaque constant, an axiom, a quotient constant or a recursor.
-    Other,
-    Inductive {
-        constructors: Vec<u64>,
-        params: u64,
-        indices: u64,
-    },
-    Constructor {
-        fields: u64,
-    },
+    header: Constant,
+    #[serde(rename = "numFields")]
+    _num_fields: u64,
 }
 
 /// The last declaration, whose value is edited.
@@ -517,41 +495,23 @@ impl Graph {
     }
 
     fn declare(&mut self, row: DeclarationRow) {
-        let mut add = |header: Header, kind| {
-            let constant = Constant {
-                ty: header.ty,
-                level_params: header.level_params,
-                kind,
-            };
-            self.constants.insert(header.name, constant);
+        let mut add = |constant: Constant| {
+            self.constants.insert(constant.name, constant);
         };
         match row {
-            DeclarationRow::Def(valued) | DeclarationRow::Thm(valued) => add(
-                valued.header,
-                Kind::Definition {
-                    value: valued.value,
-                },
-            ),
-            DeclarationRow::Opaque(Valued { header, .. })
-            | DeclarationRow::Axiom(header)
-            | DeclarationRow::Quot(header) => add(header, Kind::Other),
+            DeclarationRow::Def(row) | DeclarationRow::Thm(row) | DeclarationRow::Opaque(row) => {
+                add(row.header)
+            }
+            DeclarationRow::Axiom(header) | DeclarationRow::Quot(header) => add(header),
             DeclarationRow::Inductive { types, ctors, recs } => {
                 for row in types {
-                    let kind = Kind::Inductive {
-                        constructors: row.ctors,
-                        params: row.num_params,
-                        indices: row.num_indices,
-                    };
-                    add(row.header, kind);
+                    add(row.header);
                 }
                 for row in ctors {
-                    let kind = Kind::Constructor {
-                        fields: row.num_fields,
-                    };
-                    add(row.header, kind);
+                    add(row.header);
                 }
                 for header in recs {
-                    add(header, Kind::Other);
+                    add(header);
                 }
             }
         }
@@ -732,15 +692,6 @@ impl Graph {
     /// The universe parameters of the last declaration.
     pub fn universes(&self) -> Vec<Name> {
         self.names(&self.last.level_params)
-    }
-
-    /// The universe parameters and value of the definition or theorem `name`.
-    pub(crate) fn definition(&self, name: &Name) -> Option<(Vec<Name>, u64)> {
-        let constant = self.constant(name)?;
-        let Kind::Definition { value } = constant.kind else {
-            return None;
-        };
-        Some((self.names(&constant.level_params), value))
     }
 
     /// The name ids of the constants used by the expressions reachable from
@@ -1013,7 +964,7 @@ pub(crate) mod tests {
             json!({"opaque": {"name": 1, "type": 0, "value": 0}}),
             last,
         ]);
-        assert!(graph.definition(&Name::new(&["f"])).is_none());
+        assert!(graph.is_constant(&Name::new(&["f"])));
     }
 
     #[test]

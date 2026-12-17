@@ -8,30 +8,23 @@ The starting declarations come from [Lean Kernel Arena](https://github.com/leanp
 
 The kernel is the core of Lean, so a bug in it could "verify" a false theorem. Its input is a fully elaborated term and most changes to such a term are ill-typed. Instead, editing one local subterm keeps the rest of a valid declaration intact, and an LLM may write terms that fit where they go.
 
-The research question is whether local context makes the model's mutations more effective per unit of inference cost than less context or mechanical mutation. To answer it, four _arms_ answer the same requests on the same seeds, sites and budget, and differ only in how they write the replacement:
+Does local context make mutations more effective per unit of inference cost? Both arms give the same model the original subterm, the range of bound variable indices and an edit goal. The `minimal` prompt stops there. The `typed` prompt adds the expected type, the type of each binder in scope and the types of up to 12 constants used by the subterm or its type.
 
-| Arm          | Replacement written by                                                                                                             | Model sees                                                                                   |
-| ------------ | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `random`     | a random term built from the original subterm, bound variables and declared constants, joined by application and identity wrappers | nothing                                                                                      |
-| `structured` | a mechanical edit for the request's intent                                                                                         | nothing                                                                                      |
-| `minimal`    | Gemma 4                                                                                                                            | the original subterm                                                                         |
-| `typed`      | Gemma 4                                                                                                                            | the original subterm, its expected type, the binders in scope and the types of its constants |
+Each request carries an _intent_ that sets the goal and the measure of success.
 
-Each request also carries an _intent_, which says what the edit is for and how it is measured:
-
-| Intent     | Edit                                            | Measured by                            | `structured` edits                                                                                   |
-| ---------- | ----------------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `same`     | the same value by a route the kernel must check | new regions from accepted runs         | identity application or `let`, eta, delta, structure eta, a numeral as `Nat.succ`/`Nat.zero` or back |
-| `near`     | a nearly equal value                            | new checking regions                   | one variable, constant, sort or literal swapped for another of its kind                              |
-| `boundary` | a value at a typing rule's boundary             | new checking regions and verdicts      | one universe level rewritten: an equal form, its successor, `imax l 0` or another parameter          |
-| `cost`     | a value that costs more to check                | kernel work, checker time and timeouts | 16, 64 or 256 nested identity applications or `let`s                                                 |
+| Intent     | Edit                                            | Measured by                            |
+| ---------- | ----------------------------------------------- | -------------------------------------- |
+| `same`     | the same value by a route the kernel must check | new regions from accepted runs         |
+| `near`     | a nearly equal value                            | new checking regions                   |
+| `boundary` | a value at a typing rule's boundary             | new checking regions and verdicts      |
+| `cost`     | a value that costs more to check                | kernel work, checker time and timeouts |
 
 ## How it works
 
 1. **Calibrate.** Every Arena seed in the chosen group is checked by all three checkers.
 2. **Pick a site.** For the next corpus entry, the walker lists its _sites_: subterms of the value whose type is known from an annotation, a visible function domain or inference. A site is a path from the value, the binders in scope and the expected type.
 3. **Request.** The request takes one site uniformly, an intent and a request seed.
-4. **Replace.** The arm writes a term. Prompts print terms in a Lean-like notation, and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
+4. **Replace.** Prompts print terms in a Lean-like notation, and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
 5. **Edit.** The reply must parse and use only variables, constants, and universes in scope. Its rows are appended and the path to the site is copied, so rows shared elsewhere stay unchanged. A reply that fails to parse, is out of scope, equals the original up to binder names or repeats an earlier mutant is recorded but not checked.
 6. **Check.** The official kernel, Nanoda and con-leche check identical bytes. The kernel's profile gives the code regions the run reached and how often each ran.
 7. **Record.** Each request is one line of `attempts.jsonl`. A disagreement on acceptance, a timeout, a signal, a parse panic or an unexplained outcome is a _lead_ and is checked twice more at the end.
@@ -64,7 +57,7 @@ Use `bin/con-leche` (revision `b46cb0e`) from the Lean 4.36.0 release, or reuse 
 
 If you use Elan, install the release with `elan toolchain install v4.36.0` and find the binary with `ELAN_TOOLCHAIN=v4.36.0 elan which con-leche`.
 
-For the model arms, install Ollama, start `ollama serve` and run `ollama pull gemma4:12b-it-q4_K_M`.
+Install Ollama, start `ollama serve` and run `ollama pull gemma4:12b-it-q4_K_M`.
 
 ## Run
 
@@ -82,7 +75,7 @@ cargo run --release --locked -- fuzz --arm typed \
 
 `cargo run -- fuzz --help` lists the options and defaults. `--group` selects Arena seeds by name prefix (default `tutorial/`). `--intents` is the list requests draw from uniformly, so repeating an intent weights it (`same,near,near,boundary,cost`).
 
-To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requests`, and `--grow false`. The corpus then stays fixed and every arm gets the same parents, sites, intents and request seeds.
+To compare `--arm minimal` and `--arm typed`, give them the same `--group`, `--seed`, `--intents` and `--requests`, and `--grow false`. The corpus then stays fixed and both arms get the same parents, sites, intents and request seeds.
 
 Each model request uses its request seed and a JSON schema for the reply. The defaults are `--temperature 0.7`, `--top-p 0.9`, `--num-ctx 8192` context tokens and `--num-predict 512` output tokens. Set `--model-timeout-ms` for Ollama requests (default 300,000 ms) and `--timeout-ms` for checker processes (default 10,000 ms).
 
@@ -103,7 +96,6 @@ Each attempt records `tokens` as `[prompt_tokens, output_tokens]` or `null` when
 ## Limits
 
 - **Sites.** Only the value of the last definition, theorem or opaque constant is edited. Types come from annotations, visible function domains and partial inference that never unfolds definitions, so some subterms have no site. A walk takes at most 128 sites.
-- **Edits.** `structured` edits use the visible type and do not reduce it. Edits that rewrite a subterm's inside copy it, so they apply only to subterms of at most 16,384 nodes. A request with no applicable edit is `unchanged`. `random` ignores types and puts at most two operators above any leaf.
 - **Model.** The prompt does not list the environment's constants, so the model knows only those in the subterm and, for `typed`, its context. Binder names are dropped, as the kernel ignores them.
 - **Coverage.** Only the official kernel is measured, not Nanoda or con-leche. Regions include kernel code called by the export parser, not only by checking. A rejected run's coverage ends at the rejected declaration, so error printing is excluded. A run stopped at its deadline leaves no complete profile, so it neither adds regions nor admits an export.
 - **Processes.** Each checker process has a deadline (10 s by default, `--timeout-ms`). Output size and descendant processes are not bounded.
@@ -116,7 +108,7 @@ In `src/`:
 
 - `export.rs` reads an export into typed rows and edits the last value copy-on-write; `term.rs` is the tree form of a replacement and `text.rs` its notation.
 - `typing.rs` finds the typed edit sites.
-- `arms/` holds the intents and the `random`, `structured` and `model` arms.
+- `arms/` defines the two context settings and four intents, builds prompts and parses model replies.
 - `mutator.rs` turns a request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop; `summary.rs` totals a run.
 - `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
 

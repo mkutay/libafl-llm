@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 
-use super::Intent;
+use super::{Arm, Intent};
 use crate::{
     Result,
     export::Graph,
@@ -47,7 +47,7 @@ fn goal(intent: Intent) -> &'static str {
 
 /// The prompt: the goal of the intent, the notation, the original subterm
 /// with its scope and, for the typed arm, its local context.
-pub(crate) fn prompt(graph: &Graph, site: &Site, intent: Intent, typed: bool) -> Result<String> {
+pub(crate) fn prompt(graph: &Graph, site: &Site, intent: Intent, arm: Arm) -> Result<String> {
     let (current, original) = render_original(graph, site)?;
     let scope = match site.depth {
         0 => "No variables are bound outside the subterm.".to_owned(),
@@ -64,7 +64,7 @@ pub(crate) fn prompt(graph: &Graph, site: &Site, intent: Intent, typed: bool) ->
          The original subterm:\n{original}\n",
         goal(intent)
     );
-    if typed {
+    if arm == Arm::Typed {
         let context = render_context(graph, site, current)?;
         prompt += &format!("\nIts local context:\n{context}");
     }
@@ -171,8 +171,8 @@ mod tests {
             .into_iter()
             .find(|site| site.path == [Step::LamBody, Step::LamBody, Step::LetValue])
             .unwrap();
-        let minimal = prompt(&graph, &site, Intent::Same, false).unwrap();
-        let typed = prompt(&graph, &site, Intent::Same, true).unwrap();
+        let minimal = prompt(&graph, &site, Intent::Same, Arm::Minimal).unwrap();
+        let typed = prompt(&graph, &site, Intent::Same, Arm::Typed).unwrap();
         assert!(
             typed.starts_with(&minimal),
             "the arms share instructions and subterm"
@@ -183,15 +183,18 @@ mod tests {
         assert!(minimal.contains("Variables #0 to #1 are bound outside the subterm"));
         // A missing type row must not prevent a minimal request.
         site.ty = Term::Row(u64::MAX);
-        assert_eq!(prompt(&graph, &site, Intent::Same, false).unwrap(), minimal);
-        assert!(prompt(&graph, &site, Intent::Same, true).is_err());
+        assert_eq!(
+            prompt(&graph, &site, Intent::Same, Arm::Minimal).unwrap(),
+            minimal
+        );
+        assert!(prompt(&graph, &site, Intent::Same, Arm::Typed).is_err());
     }
 
     #[test]
     fn intents_change_only_the_goal() {
         let graph = identity_with_let();
         let root = &sites(&graph).unwrap()[0];
-        let prompts = Intent::ALL.map(|intent| prompt(&graph, root, intent, false).unwrap());
+        let prompts = Intent::ALL.map(|intent| prompt(&graph, root, intent, Arm::Minimal).unwrap());
         assert!(prompts[0].contains("No variables are bound outside the subterm"));
         for (intent, prompt) in Intent::ALL.into_iter().zip(&prompts) {
             let rest = prompt.replacen(goal(intent), "", 1);

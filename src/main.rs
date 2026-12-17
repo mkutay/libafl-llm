@@ -23,7 +23,7 @@ enum Cli {
 
 #[derive(Args)]
 struct FuzzArgs {
-    /// Mutation arm (random, structured, minimal or typed).
+    /// Context shown to the model (minimal or typed).
     #[arg(long)]
     arm: Arm,
     /// Lean executable from a KERNEL_COVERAGE build.
