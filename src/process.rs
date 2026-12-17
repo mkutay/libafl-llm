@@ -1,26 +1,18 @@
-//! Runs one checker process with LibAFL's command executor and observers.
+//! Runs checkers and LLVM tools with a deadline.
 
 use std::{
-    cell::Cell,
-    fs::{self, File},
-    io::{Seek, SeekFrom},
+    fs::File,
+    io::{Read, Seek},
     os::unix::process::ExitStatusExt,
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    time::Duration,
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
-use libafl::{
-    Error,
-    executors::{Executor, ExitKind, HasObservers, HasTimeout, command::CommandConfigurator},
-    inputs::{BytesInput, BytesInputConverter},
-    observers::{ObserversTuple, StdErrObserver, StdOutObserver, TimeObserver},
-    state::NopState,
-};
-use libafl_bolts::{ownedref::OwnedSlice, tuples::tuple_list};
 use serde::{Deserialize, Serialize};
+use wait_timeout::ChildExt;
 
-use crate::Result;
+use crate::{Result, canonical};
 
 /// How a process ended. Its exit code and signal are recorded separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,51 +34,6 @@ pub struct Record {
     pub stderr: String,
 }
 
-#[derive(Debug)]
-struct Process {
-    program: PathBuf,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    directory: PathBuf,
-    stdout: File,
-    stderr: File,
-    timeout: Duration,
-    status: Cell<Option<ExitStatus>>,
-}
-
-impl HasTimeout for Process {
-    fn timeout(&self) -> Duration {
-        self.timeout
-    }
-}
-
-impl CommandConfigurator<Child> for Process {
-    fn spawn_child(&mut self, _: OwnedSlice<'_, u8>) -> std::result::Result<Child, Error> {
-        self.status.set(None);
-        for output in [&mut self.stdout, &mut self.stderr] {
-            output.set_len(0)?;
-            output.seek(SeekFrom::Start(0))?;
-        }
-        Ok(Command::new(&self.program)
-            .args(&self.args)
-            .envs(self.env.iter().cloned())
-            .current_dir(&self.directory)
-            .stdin(Stdio::null())
-            .stdout(self.stdout.try_clone()?)
-            .stderr(self.stderr.try_clone()?)
-            .spawn()?)
-    }
-
-    fn exit_kind_from_status(&self, status: &ExitStatus) -> ExitKind {
-        self.status.set(Some(*status));
-        if status.signal().is_some() {
-            ExitKind::Crash
-        } else {
-            ExitKind::Ok
-        }
-    }
-}
-
 /// Runs `program` in `directory` with extra environment variables, killing it
 /// after `timeout`. Output goes to temporary files, so a large output cannot
 /// block the child on a full pipe.
@@ -99,54 +46,45 @@ pub fn run(
 ) -> Result<Record> {
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
-    let observers = tuple_list!(
-        TimeObserver::new("time"),
-        StdOutObserver::new_file("stdout".into(), stdout.try_clone()?),
-        StdErrObserver::new_file("stderr".into(), stderr.try_clone()?)
-    );
-    let process = Process {
-        program: fs::canonicalize(program)?,
-        args: args.iter().map(|arg| arg.to_string()).collect(),
-        env: env
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect(),
-        directory: fs::canonicalize(directory)?,
-        stdout,
-        stderr,
-        timeout,
-        status: Cell::new(None),
-    };
-    let mut executor = process.into_executor(observers, None, None);
-    let mut state = NopState::<BytesInput>::new();
-    let input = BytesInput::new(vec![]);
-    executor.observers_mut().pre_exec_all(&mut state, &input)?;
-    let exit = executor.run_target(&mut BytesInputConverter::new(), &mut state, &mut (), &input)?;
-    executor
-        .observers_mut()
-        .post_exec_all(&mut state, &input, &exit)?;
-    let status = executor.inner().status.get();
-    let signal = status.and_then(|s| s.signal());
-    let outcome = if exit == ExitKind::Timeout {
-        Outcome::Timeout
-    } else if signal.is_some() {
-        Outcome::Signal
-    } else {
-        Outcome::Exited
-    };
-    let observers = executor.observers();
-    let (time, (out, (err, ()))) = &*observers;
-    let text = |bytes: &Option<Vec<u8>>| {
-        String::from_utf8_lossy(bytes.as_deref().unwrap_or_default()).into_owned()
+    let mut command = Command::new(canonical(program)?);
+    command
+        .args(args)
+        .envs(env.iter().copied())
+        .current_dir(canonical(directory)?)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+
+    let start = Instant::now();
+    let mut child = command.spawn()?;
+    let status = child.wait_timeout(timeout);
+    // Reap the child on both timeout and wait failure. The kill signal is ours.
+    if !matches!(status, Ok(Some(_))) {
+        child.kill()?;
+        child.wait()?;
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    let status = status?;
+    let outcome = match status {
+        None => Outcome::Timeout,
+        Some(status) if status.signal().is_some() => Outcome::Signal,
+        Some(_) => Outcome::Exited,
     };
     Ok(Record {
         outcome,
         exit_code: status.and_then(|s| s.code()),
-        signal,
-        seconds: time.last_runtime().unwrap_or_default().as_secs_f64(),
-        stdout: text(&out.output),
-        stderr: text(&err.output),
+        signal: status.and_then(|s| s.signal()),
+        seconds,
+        stdout: read_output(stdout)?,
+        stderr: read_output(stderr)?,
     })
+}
+
+fn read_output(mut file: File) -> Result<String> {
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -183,11 +121,14 @@ mod tests {
     fn distinguishes_signals_and_deadlines() {
         let signal = shell("kill -TERM $$", Duration::from_secs(1));
         assert_eq!(signal.outcome, Outcome::Signal);
+        assert!(signal.signal.is_some());
+        assert_eq!(signal.exit_code, None);
         let timeout = shell(
             "printf 'before deadline'; while :; do :; done",
             Duration::from_millis(50),
         );
         assert_eq!(timeout.outcome, Outcome::Timeout);
+        assert_eq!((timeout.signal, timeout.exit_code), (None, None));
         assert_eq!(timeout.stdout, "before deadline");
     }
 

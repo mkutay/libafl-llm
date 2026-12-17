@@ -689,6 +689,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "wait-timeout",
 ]
 
 [[package]]
