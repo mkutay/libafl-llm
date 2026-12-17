@@ -1,7 +1,7 @@
 //! A client for a local Ollama server: one non-streaming generation per
 //! request, constrained to a JSON schema, and the installed model's digest.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -9,29 +9,26 @@ use ureq::{Agent, Body, http::Response};
 
 use crate::Result;
 
-pub const DEFAULT_MODEL: &str = "gemma4:12b-it-q4_K_M";
-pub const DEFAULT_ADDRESS: &str = "127.0.0.1:11434";
-
-/// Sampling options. Every request uses [`sampling`] with its own seed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Sampling settings shared by all requests in a campaign.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Sampling {
     pub temperature: f64,
     pub top_p: f64,
     /// The context window, in tokens.
-    pub num_ctx: u32,
+    pub num_ctx: NonZeroU32,
     /// The most output tokens.
-    pub num_predict: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u32>,
+    pub num_predict: NonZeroU32,
 }
 
-pub fn sampling() -> Sampling {
-    Sampling {
-        temperature: 0.7,
-        top_p: 0.9,
-        num_ctx: 8192,
-        num_predict: 512,
-        seed: None,
+impl Sampling {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err("temperature must be finite and nonnegative".into());
+        }
+        if !(0.0..=1.0).contains(&self.top_p) {
+            return Err("top-p must be between 0 and 1".into());
+        }
+        Ok(())
     }
 }
 
@@ -74,10 +71,11 @@ pub struct Ollama {
     /// `http://host:port`.
     base: String,
     model: String,
+    sampling: Sampling,
 }
 
 impl Ollama {
-    pub fn new(address: &str, model: &str, timeout: Duration) -> Self {
+    pub fn new(address: &str, model: &str, timeout: Duration, sampling: Sampling) -> Self {
         let agent = Agent::config_builder()
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
@@ -89,6 +87,7 @@ impl Ollama {
             agent,
             base: format!("http://{address}"),
             model: model.into(),
+            sampling,
         }
     }
 
@@ -104,9 +103,15 @@ impl Ollama {
 
     /// Generates one reply constrained by the JSON `schema`.
     pub fn generate(&self, prompt: &str, schema: &Value, seed: u32) -> Result<Reply> {
-        let options = Sampling {
-            seed: Some(seed),
-            ..sampling()
+        #[derive(Serialize)]
+        struct Options {
+            #[serde(flatten)]
+            sampling: Sampling,
+            seed: u32,
+        }
+        let options = Options {
+            sampling: self.sampling,
+            seed,
         };
         let request = json!({
             "model": self.model,

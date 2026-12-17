@@ -82,7 +82,9 @@ cargo run --release --locked -- fuzz --arm typed \
 
 `cargo run -- fuzz --help` lists the options and defaults. `--group` selects Arena seeds by name prefix (default `tutorial/`). `--intents` is the list requests draw from uniformly, so repeating an intent weights it (`same,near,near,boundary,cost`).
 
-To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requests`, and `--grow false`. The corpus then stays fixed and every arm gets the same parents, sites, intents and request seeds. Each model request uses its request seed, a JSON schema for the reply, temperature 0.7, top-p 0.9, an 8,192-token context and at most 512 output tokens.
+To compare arms, give them the same `--group`, `--seed`, `--intents` and `--requests`, and `--grow false`. The corpus then stays fixed and every arm gets the same parents, sites, intents and request seeds.
+
+Each model request uses its request seed and a JSON schema for the reply. The defaults are `--temperature 0.7`, `--top-p 0.9`, `--num-ctx 8192` context tokens and `--num-predict 512` output tokens. Set `--model-timeout-ms` for Ollama requests (default 300,000 ms) and `--timeout-ms` for checker processes (default 10,000 ms).
 
 ## Output
 

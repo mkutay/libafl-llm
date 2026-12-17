@@ -1,135 +1,179 @@
-use std::{collections::BTreeMap, env, time::Duration};
-
-use libafl_llm::{
-    Result,
-    fuzz::{self, Config},
-    mutator::Disposition,
-    ollama,
+use std::{
+    env,
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+    time::Duration,
 };
 
-const USAGE: &str = "\
-Usage:
-  libafl-llm fuzz --arm random|structured|minimal|typed --lean PATH --nanoda PATH
-                  --con-leche PATH --llvm DIR --output NEW_DIR [--corpus DIR] [--group PREFIX]
-                  [--intents LIST] [--requests N] [--seed N] [--grow true|false] [--model NAME]
-                  [--ollama HOST:PORT] [--timeout-ms N]
+use clap::{ArgAction, Args, CommandFactory, Parser};
+use libafl_llm::{
+    Result,
+    arms::{Arm, Intent},
+    fuzz::{self, Config},
+    mutator::Disposition,
+    ollama::Sampling,
+};
 
-fuzz: check the Arena seeds and oracle controls, then replace one local subterm per
-request, check every new export with the official Lean kernel, Nanoda and con-leche,
-and measure the official kernel's region coverage. Each request draws an intent
-from --intents, a comma-separated list of same, near, boundary and cost.
---lean takes the lean executable from a KERNEL_COVERAGE build. --nanoda takes
-nanoda_bin 0.4.33 at revision 7aa17cf. --con-leche takes the con-leche executable at
-revision b46cb0e, which the runner calls with --verified --jobs=1. --llvm takes
-the directory of the llvm-profdata and llvm-cov that match the Clang that built Lean.
+#[derive(Parser)]
+#[command(about, flatten_help = true, disable_help_subcommand = true)]
+enum Cli {
+    /// Calibrate the seeds and checkers, then mutate one local subterm per request.
+    Fuzz(FuzzArgs),
+}
 
-Defaults: --corpus arena/corpus --group tutorial/ --intents same,near,boundary,cost
-          --requests 100 --seed 1 --grow true --model gemma4:12b-it-q4_K_M
-          --ollama 127.0.0.1:11434 --timeout-ms 10000";
+#[derive(Args)]
+struct FuzzArgs {
+    /// Mutation arm (random, structured, minimal or typed).
+    #[arg(long)]
+    arm: Arm,
+    /// Lean executable from a KERNEL_COVERAGE build.
+    #[arg(long, value_name = "PATH")]
+    lean: PathBuf,
+    /// nanoda_bin 0.4.33 at revision 7aa17cf.
+    #[arg(long, value_name = "PATH")]
+    nanoda: PathBuf,
+    /// con-leche at revision b46cb0e, run with --verified --jobs=1.
+    #[arg(long, value_name = "PATH")]
+    con_leche: PathBuf,
+    /// Directory of llvm-profdata and llvm-cov matching the Clang that built Lean.
+    #[arg(long, value_name = "DIR")]
+    llvm: PathBuf,
+    /// New directory for the run.
+    #[arg(long, value_name = "NEW_DIR")]
+    output: PathBuf,
+    /// Arena corpus directory.
+    #[arg(long, value_name = "DIR", default_value = "arena/corpus")]
+    corpus: PathBuf,
+    /// Select seeds by name prefix.
+    #[arg(long, value_name = "PREFIX", default_value = "tutorial/")]
+    group: String,
+    /// Comma-separated intents. Repeat an intent to give it more weight.
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_delimiter = ',',
+        action = ArgAction::Set,
+        default_value = "same,near,boundary,cost"
+    )]
+    intents: Vec<Intent>,
+    /// Number of mutation requests.
+    #[arg(long, default_value = "100")]
+    requests: NonZeroU64,
+    /// Seed for the campaign's random choices.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Admit accepted mutants that reach new kernel regions.
+    #[arg(long, action = ArgAction::Set, default_value_t = true)]
+    grow: bool,
+    /// Deadline for each checker process in milliseconds.
+    #[arg(long, default_value_t = 10_000)]
+    timeout_ms: u64,
+
+    /// Ollama model name.
+    #[arg(long, default_value = "gemma4:12b-it-q4_K_M")]
+    model: String,
+    /// Ollama server address.
+    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:11434")]
+    ollama: String,
+    /// Deadline for each Ollama request in milliseconds.
+    #[arg(long, default_value_t = 300_000)]
+    model_timeout_ms: u64,
+    /// Sampling temperature.
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f64,
+    /// Nucleus sampling probability.
+    #[arg(long, default_value_t = 0.9)]
+    top_p: f64,
+    /// Context window in tokens.
+    #[arg(long, default_value = "8192")]
+    num_ctx: NonZeroU32,
+    /// Maximum tokens per reply.
+    #[arg(long, default_value = "512")]
+    num_predict: NonZeroU32,
+}
 
 fn main() {
-    if let Err(error) = run(env::args().skip(1).collect()) {
+    if let Err(error) = run() {
         eprintln!("libafl-llm: {error}");
         std::process::exit(2);
     }
 }
 
-fn run(args: Vec<String>) -> Result<()> {
-    let Some((command, rest)) = args.split_first() else {
-        println!("{USAGE}");
-        return Ok(());
-    };
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        println!("{USAGE}");
+fn run() -> Result<()> {
+    if env::args_os().len() == 1 {
+        Cli::command().print_help()?;
         return Ok(());
     }
-    match command.as_str() {
-        "fuzz" => {
-            let flags = Flags::parse(
-                rest,
-                &[
-                    "--arm",
-                    "--lean",
-                    "--nanoda",
-                    "--con-leche",
-                    "--llvm",
-                    "--output",
-                    "--corpus",
-                    "--group",
-                    "--intents",
-                    "--requests",
-                    "--seed",
-                    "--grow",
-                    "--model",
-                    "--ollama",
-                    "--timeout-ms",
-                ],
-            )?;
-            let summary = fuzz::run(&Config {
-                arm: flags.required("--arm")?.parse()?,
-                lean: flags.required("--lean")?.into(),
-                nanoda: flags.required("--nanoda")?.into(),
-                con_leche: flags.required("--con-leche")?.into(),
-                llvm: flags.required("--llvm")?.into(),
-                output: flags.required("--output")?.into(),
-                corpus: flags.or("--corpus", "arena/corpus").into(),
-                group: flags.or("--group", "tutorial/").into(),
-                intents: flags
-                    .or("--intents", "same,near,boundary,cost")
-                    .split(',')
-                    .map(str::parse)
-                    .collect::<std::result::Result<_, _>>()?,
-                requests: flags.or("--requests", "100").parse()?,
-                seed: flags.or("--seed", "1").parse()?,
-                grow: flags.or("--grow", "true").parse()?,
-                model: flags.or("--model", ollama::DEFAULT_MODEL).into(),
-                ollama: flags.or("--ollama", ollama::DEFAULT_ADDRESS).into(),
-                timeout: Duration::from_millis(flags.or("--timeout-ms", "10000").parse()?),
-            })?;
-            let totals = &summary.totals;
-            println!(
-                "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} new checking regions, {} leads ({} reproduced)",
-                totals.requests,
-                totals.dispositions.get(&Disposition::Checked).unwrap_or(&0),
-                totals.admitted,
-                totals.coverage.new_regions,
-                totals.coverage.new_checking_regions,
-                summary.leads,
-                summary.reproduced_leads
-            );
-            Ok(())
-        }
-        _ => Err(format!("unknown command: {command} (see --help)").into()),
-    }
+    let Cli::Fuzz(args) = Cli::parse();
+    let summary = fuzz::run(&Config {
+        arm: args.arm,
+        lean: args.lean,
+        nanoda: args.nanoda,
+        con_leche: args.con_leche,
+        llvm: args.llvm,
+        output: args.output,
+        corpus: args.corpus,
+        group: args.group,
+        intents: args.intents,
+        requests: args.requests,
+        seed: args.seed,
+        grow: args.grow,
+        timeout: Duration::from_millis(args.timeout_ms),
+        model: args.model,
+        ollama: args.ollama,
+        model_timeout: Duration::from_millis(args.model_timeout_ms),
+        sampling: Sampling {
+            temperature: args.temperature,
+            top_p: args.top_p,
+            num_ctx: args.num_ctx,
+            num_predict: args.num_predict,
+        },
+    })?;
+    let totals = &summary.totals;
+    println!(
+        "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} new checking regions, {} leads ({} reproduced)",
+        totals.requests,
+        totals.dispositions.get(&Disposition::Checked).unwrap_or(&0),
+        totals.admitted,
+        totals.coverage.new_regions,
+        totals.coverage.new_checking_regions,
+        summary.leads,
+        summary.reproduced_leads
+    );
+    Ok(())
 }
 
-/// `--flag value` pairs.
-struct Flags(BTreeMap<String, String>);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Flags {
-    fn parse(args: &[String], allowed: &[&str]) -> Result<Self> {
-        let mut flags = BTreeMap::new();
-        for pair in args.chunks(2) {
-            let flag = &pair[0];
-            if !allowed.contains(&flag.as_str()) {
-                return Err(format!("unknown argument: {flag}").into());
-            }
-            let value = pair
-                .get(1)
-                .ok_or_else(|| format!("missing value after {flag}"))?;
-            if flags.insert(flag.clone(), value.clone()).is_some() {
-                return Err(format!("duplicate argument: {flag}").into());
-            }
-        }
-        Ok(Self(flags))
-    }
-
-    fn required(&self, flag: &str) -> Result<&str> {
-        let value = self.0.get(flag).map(String::as_str);
-        value.ok_or_else(|| format!("{flag} is required").into())
-    }
-
-    fn or<'a>(&'a self, flag: &str, default: &'a str) -> &'a str {
-        self.0.get(flag).map_or(default, String::as_str)
+    #[test]
+    fn fixed_campaign_preserves_intent_order_and_weights() {
+        let Cli::Fuzz(args) = Cli::try_parse_from([
+            "libafl-llm",
+            "fuzz",
+            "--arm",
+            "typed",
+            "--lean",
+            "lean",
+            "--nanoda",
+            "nanoda",
+            "--con-leche",
+            "con-leche",
+            "--llvm",
+            "llvm",
+            "--output",
+            "out",
+            "--grow",
+            "false",
+            "--intents",
+            "same,near,near,cost",
+        ])
+        .unwrap();
+        assert!(!args.grow);
+        assert_eq!(
+            args.intents,
+            [Intent::Same, Intent::Near, Intent::Near, Intent::Cost]
+        );
     }
 }

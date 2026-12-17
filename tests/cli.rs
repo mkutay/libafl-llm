@@ -9,24 +9,33 @@ fn help_describes_the_fuzz_command() {
     let help = String::from_utf8(output.stdout).unwrap();
     for text in [
         "libafl-llm fuzz",
-        "--arm random|structured|minimal|typed",
-        "--intents LIST",
-        "--grow true|false",
+        "--arm <ARM>",
+        "random, structured, minimal or typed",
+        "--intents <LIST>",
+        "same,near,boundary,cost",
+        "--grow <GROW>",
+        "true, false",
+        "gemma4:12b-it-q4_K_M",
+        "127.0.0.1:11434",
     ] {
         assert!(help.contains(text), "missing {text}");
     }
 }
 
 #[test]
-fn unknown_commands_and_arguments_fail_without_writing_files() {
+fn invalid_arguments_fail_without_writing_files() {
     let directory = tempfile::tempdir().unwrap();
-    let invalid_arm = [
-        "fuzz", "--arm", "bogus", "--lean", "lean", "--nanoda", "nanoda", "--output", "out",
-    ];
-    for args in [
-        &["misspelled"][..],
-        &["fuzz", "--misspelled", "x"],
-        &invalid_arm,
+    for (args, diagnostic) in [
+        (&["misspelled"][..], "misspelled"),
+        (&["fuzz", "--misspelled", "x"], "--misspelled"),
+        (&["fuzz", "--arm", "bogus"], "unknown arm"),
+        (&["fuzz", "--intents", "same,,near"], "unknown intent"),
+        (&["fuzz", "--requests", "0"], "invalid value '0'"),
+        (&["fuzz", "--grow", "yes"], "invalid value 'yes'"),
+        (
+            &["fuzz", "--intents", "near", "--intents", "same"],
+            "multiple times",
+        ),
     ] {
         let output = Command::new(BINARY)
             .args(args)
@@ -35,7 +44,7 @@ fn unknown_commands_and_arguments_fail_without_writing_files() {
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("unknown"),
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
             "{args:?}"
         );
     }

@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -48,7 +48,7 @@ use crate::{
     coverage::Tools,
     export::Graph,
     mutator::{Attempt, Journal, Local},
-    ollama::{self, Ollama, Sampling},
+    ollama::{Ollama, Sampling},
     sha256,
     summary::{Summary, totals},
     typing::sites,
@@ -63,8 +63,6 @@ const CONTROLS: [&str; 6] = [
     "tutorial/014_selfProof",
     "tutorial/019_tut06_bad01",
 ];
-/// How long one model request may take.
-const MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct Config {
     pub corpus: PathBuf,
@@ -86,7 +84,7 @@ pub struct Config {
     /// drawn more often.
     pub intents: Vec<Intent>,
     /// The number of requests: model calls, or replacements drawn without a model.
-    pub requests: u64,
+    pub requests: NonZeroU64,
     pub seed: u64,
     /// Whether accepted mutants that reach new kernel regions join the corpus.
     /// Without growth, every arm with the same seed mutates the same parents
@@ -95,6 +93,9 @@ pub struct Config {
     pub model: String,
     /// The Ollama server's `host:port`.
     pub ollama: String,
+    /// The deadline for each Ollama request.
+    pub model_timeout: Duration,
+    pub sampling: Sampling,
     /// The deadline for each checker process.
     pub timeout: Duration,
 }
@@ -104,13 +105,16 @@ pub struct Config {
 struct RunRecord<'a> {
     arm: Arm,
     intents: &'a [Intent],
-    requests: u64,
+    requests: NonZeroU64,
     seed: u64,
     grow: bool,
+    corpus: &'a Path,
     group: &'a str,
     arena_revision: &'a str,
     model: Option<&'a str>,
     model_digest: Option<&'a str>,
+    ollama: Option<&'a str>,
+    model_timeout_ms: Option<u128>,
     sampling: Option<Sampling>,
     checkers: BTreeMap<&'static str, CheckerSetup<'a>>,
     coverage: Tools,
@@ -130,12 +134,10 @@ struct Lead<'a> {
 
 /// Runs one campaign and returns its summary.
 pub fn run(config: &Config) -> Result<Summary> {
-    if config.requests == 0 {
-        return Err("the number of requests must be positive".into());
-    }
     if config.intents.is_empty() {
         return Err("at least one intent is needed".into());
     }
+    config.sampling.validate()?;
     let started = Instant::now();
     let arena = Arena::open(&config.corpus)?;
     let checkers = Checkers::new(
@@ -145,10 +147,14 @@ pub fn run(config: &Config) -> Result<Summary> {
         &config.llvm,
         config.timeout,
     )?;
-    let ollama = config
-        .arm
-        .uses_model()
-        .then(|| Ollama::new(&config.ollama, &config.model, MODEL_TIMEOUT));
+    let ollama = config.arm.uses_model().then(|| {
+        Ollama::new(
+            &config.ollama,
+            &config.model,
+            config.model_timeout,
+            config.sampling,
+        )
+    });
     let digest = ollama.as_ref().map(Ollama::digest).transpose()?;
 
     let output = &config.output;
@@ -158,11 +164,14 @@ pub fn run(config: &Config) -> Result<Summary> {
         requests: config.requests,
         seed: config.seed,
         grow: config.grow,
+        corpus: &config.corpus,
         group: &config.group,
         arena_revision: &arena.revision,
         model: ollama.is_some().then_some(config.model.as_str()),
         model_digest: digest.as_deref(),
-        sampling: ollama.is_some().then(ollama::sampling),
+        ollama: ollama.is_some().then_some(config.ollama.as_str()),
+        model_timeout_ms: ollama.is_some().then_some(config.model_timeout.as_millis()),
+        sampling: ollama.is_some().then_some(config.sampling),
         checkers: checkers.describe()?,
         coverage: checkers.profiler.describe()?,
         checker_timeout_ms: config.timeout.as_millis(),
@@ -238,7 +247,7 @@ pub fn run(config: &Config) -> Result<Summary> {
         &mut executor,
         &mut state,
         &mut manager,
-        config.requests,
+        config.requests.get(),
     )?;
 
     let journal = journal.borrow();

@@ -15,7 +15,8 @@ use std::{
 use libafl_llm::{
     arms::{Arm, Intent},
     fuzz::{self, Config},
-    ollama, sha256,
+    ollama::Sampling,
+    sha256,
 };
 use serde_json::{Value, json};
 
@@ -177,7 +178,7 @@ fn ollama(replies: Vec<&'static str>) -> (String, Receiver<Value>) {
             let (status, body) = if request.starts_with("GET /api/tags") {
                 (
                     "200 OK",
-                    json!({"models": [{"name": ollama::DEFAULT_MODEL, "digest": "stub"}]}),
+                    json!({"models": [{"name": "test-model", "digest": "stub"}]}),
                 )
             } else {
                 assert!(request.starts_with("POST /api/generate "));
@@ -221,11 +222,18 @@ fn config(
         output: root.join("runs/run"),
         arm,
         intents: Intent::ALL.to_vec(),
-        requests,
+        requests: requests.try_into().unwrap(),
         seed: 1,
         grow,
-        model: ollama::DEFAULT_MODEL.into(),
+        model: "test-model".into(),
         ollama: address,
+        model_timeout: Duration::from_secs(15),
+        sampling: Sampling {
+            temperature: 0.2,
+            top_p: 0.8,
+            num_ctx: 4096.try_into().unwrap(),
+            num_predict: 256.try_into().unwrap(),
+        },
         timeout: Duration::from_secs(5),
     }
 }
@@ -295,9 +303,13 @@ fn every_model_request_is_accounted_for() {
     let run: Value =
         serde_json::from_slice(&fs::read(config.output.join("run.json")).unwrap()).unwrap();
     assert_eq!(run["model_digest"], "stub");
+    assert_eq!(run["ollama"], config.ollama);
+    assert_eq!(run["model_timeout_ms"], 15_000);
+    assert_eq!(run["checker_timeout_ms"], 5_000);
+    assert_eq!(run["requests"], 7);
     assert_eq!(
         run["sampling"],
-        json!({"temperature": 0.7, "top_p": 0.9, "num_ctx": 8192, "num_predict": 512})
+        json!({"temperature": 0.2, "top_p": 0.8, "num_ctx": 4096, "num_predict": 256})
     );
     let official = &run["checkers"]["official"];
     assert_eq!(
@@ -335,7 +347,7 @@ fn every_model_request_is_accounted_for() {
         let mut options = run["sampling"].clone();
         options["seed"] = attempt["seed"].clone();
         assert_eq!(request["options"], options);
-        assert_eq!(request["model"], ollama::DEFAULT_MODEL);
+        assert_eq!(request["model"], config.model);
         assert_eq!(request["stream"], false);
         assert_eq!(request["think"], false);
         assert_eq!(
