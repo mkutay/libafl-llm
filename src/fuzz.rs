@@ -43,12 +43,12 @@ use serde_json::json;
 use crate::{
     Result,
     arena::Arena,
-    arms::{Arm, Intent, model::Model},
+    arms::{Arm, Intent},
     checkers::{Checked, CheckerSetup, Checkers, Verdict},
     coverage::Tools,
     export::Graph,
     mutator::{Attempt, Journal, Local},
-    ollama::{Ollama, Sampling},
+    ollama::{Ollama, Reply, Sampling},
     sha256,
     summary::{Summary, totals},
     typing::sites,
@@ -132,8 +132,28 @@ struct Lead<'a> {
     reproduced: bool,
 }
 
-/// Runs one campaign and returns its summary.
+/// Runs one campaign using the configured Ollama server for model requests.
 pub fn run(config: &Config) -> Result<Summary> {
+    let ollama = Ollama::new(
+        &config.ollama,
+        &config.model,
+        config.model_timeout,
+        config.sampling,
+    );
+    run_with_model(
+        config,
+        || ollama.digest(),
+        |prompt, seed| ollama.generate(prompt, seed),
+    )
+}
+
+/// Runs the same campaign with a supplied model, for example to replay saved
+/// replies. Model arms read the digest before and after the campaign.
+pub fn run_with_model(
+    config: &Config,
+    digest: impl Fn() -> Result<String>,
+    mut generate: impl FnMut(&str, u32) -> Result<Reply>,
+) -> Result<Summary> {
     if config.intents.is_empty() {
         return Err("at least one intent is needed".into());
     }
@@ -147,15 +167,8 @@ pub fn run(config: &Config) -> Result<Summary> {
         &config.llvm,
         config.timeout,
     )?;
-    let ollama = config.arm.uses_model().then(|| {
-        Ollama::new(
-            &config.ollama,
-            &config.model,
-            config.model_timeout,
-            config.sampling,
-        )
-    });
-    let digest = ollama.as_ref().map(Ollama::digest).transpose()?;
+    let uses_model = config.arm.uses_model();
+    let initial_digest = uses_model.then(&digest).transpose()?;
 
     let output = &config.output;
     let record = RunRecord {
@@ -167,11 +180,11 @@ pub fn run(config: &Config) -> Result<Summary> {
         corpus: &config.corpus,
         group: &config.group,
         arena_revision: &arena.revision,
-        model: ollama.is_some().then_some(config.model.as_str()),
-        model_digest: digest.as_deref(),
-        ollama: ollama.is_some().then_some(config.ollama.as_str()),
-        model_timeout_ms: ollama.is_some().then_some(config.model_timeout.as_millis()),
-        sampling: ollama.is_some().then_some(config.sampling),
+        model: uses_model.then_some(config.model.as_str()),
+        model_digest: initial_digest.as_deref(),
+        ollama: uses_model.then_some(config.ollama.as_str()),
+        model_timeout_ms: uses_model.then_some(config.model_timeout.as_millis()),
+        sampling: uses_model.then_some(config.sampling),
         checkers: checkers.describe()?,
         coverage: checkers.profiler.describe()?,
         checker_timeout_ms: config.timeout.as_millis(),
@@ -226,15 +239,11 @@ pub fn run(config: &Config) -> Result<Summary> {
     };
     let mutator = Local {
         arm: config.arm,
-        model: ollama.clone().map(|ollama| Model {
-            ollama,
-            typed: config.arm == Arm::Typed,
-            prompts: output.join("prompts"),
-        }),
-        inputs: output.join("inputs"),
+        generate: &mut generate,
+        output,
         journal: journal.clone(),
         seen,
-        intents: config.intents.clone(),
+        intents: &config.intents,
     };
     // One iteration per stage run, so each corpus entry yields one request.
     let mut stages = tuple_list!(StdMutationalStage::with_max_iterations(
@@ -280,7 +289,7 @@ pub fn run(config: &Config) -> Result<Summary> {
         corpus: state.corpus().count(),
         leads: leads.len(),
         reproduced_leads: leads.iter().filter(|lead| lead.reproduced).count(),
-        model_unchanged: ollama.as_ref().map(Ollama::digest).transpose()? == digest,
+        model_unchanged: uses_model.then(digest).transpose()? == initial_digest,
         seconds: started.elapsed().as_secs_f64(),
     };
     write(&output.join("summary.json"), &summary)?;

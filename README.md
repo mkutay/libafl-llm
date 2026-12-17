@@ -98,6 +98,8 @@ Each model request uses its request seed and a JSON schema for the reply. The de
 - `leads.json`: the leads with their two repeat checks.
 - `summary.json`: totals for the run and for each intent: dispositions, verdicts, kernel errors, the measures above, tokens and time, plus the run's leads and final corpus size.
 
+Each attempt records `tokens` as `[prompt_tokens, output_tokens]` or `null` when either count is missing. The summary totals complete pairs and counts model requests without a pair in `requests_missing_tokens`.
+
 ## Limits
 
 - **Sites.** Only the value of the last definition, theorem or opaque constant is edited. Types come from annotations, visible function domains and partial inference that never unfolds definitions, so some subterms have no site. A walk takes at most 128 sites.
@@ -126,4 +128,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Unit tests live in their modules and integration tests in `tests/`. They use stub checkers, LLVM tools and Ollama server, so they need neither Lean, LLVM nor Ollama.
+Unit tests live in their modules and integration tests in `tests/`. Tests run offline with stub checkers and LLVM tools. Campaign tests pass fixed replies to `fuzz::run_with_model` and the Ollama client uses JSON fixtures in its unit tests.

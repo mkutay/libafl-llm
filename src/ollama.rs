@@ -4,7 +4,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::json;
 use ureq::{Agent, Body, http::Response};
 
 use crate::Result;
@@ -32,37 +32,27 @@ impl Sampling {
     }
 }
 
-/// One generated reply and its token counts.
+/// Ollama's non-streaming generation response.
+#[derive(Debug, Deserialize)]
 pub struct Reply {
+    #[serde(rename = "response")]
     pub text: String,
-    pub prompt_tokens: u64,
-    pub output_tokens: u64,
-    /// Generation stopped at the token limit.
-    pub truncated: bool,
+    pub done: bool,
+    pub done_reason: Option<String>,
+    #[serde(rename = "prompt_eval_count")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(rename = "eval_count")]
+    pub output_tokens: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct Generated {
-    response: String,
-    done: bool,
-    done_reason: Option<String>,
-    #[serde(default)]
-    prompt_eval_count: u64,
-    #[serde(default)]
-    eval_count: u64,
-}
+impl Reply {
+    pub fn tokens(&self) -> Option<[u64; 2]> {
+        Some([self.prompt_tokens?, self.output_tokens?])
+    }
 
-#[derive(Deserialize)]
-struct Tags {
-    models: Vec<Tag>,
-}
-
-#[derive(Deserialize)]
-struct Tag {
-    name: String,
-    #[serde(default)]
-    model: String,
-    digest: String,
+    pub fn truncated(&self) -> bool {
+        self.done_reason.as_deref() == Some("length")
+    }
 }
 
 #[derive(Clone)]
@@ -93,57 +83,105 @@ impl Ollama {
 
     /// The digest of the installed model.
     pub fn digest(&self) -> Result<String> {
-        let tags: Tags = read(self.agent.get(format!("{}/api/tags", self.base)).call())?;
-        let mut models = tags.models.into_iter();
-        let model = models.find(|tag| tag.name == self.model || tag.model == self.model);
-        model
-            .map(|tag| tag.digest)
-            .ok_or_else(|| format!("Ollama has no model {}", self.model).into())
+        let response = self.agent.get(format!("{}/api/tags", self.base)).call()?;
+        model_digest(response, &self.model)
     }
 
-    /// Generates one reply constrained by the JSON `schema`.
-    pub fn generate(&self, prompt: &str, schema: &Value, seed: u32) -> Result<Reply> {
-        #[derive(Serialize)]
-        struct Options {
-            #[serde(flatten)]
-            sampling: Sampling,
-            seed: u32,
-        }
-        let options = Options {
-            sampling: self.sampling,
-            seed,
-        };
+    /// Generates one JSON replacement with the request's seed.
+    pub fn generate(&self, prompt: &str, seed: u32) -> Result<Reply> {
         let request = json!({
             "model": self.model,
             "prompt": prompt,
-            "format": schema,
+            "format": {
+                "type": "object",
+                "properties": {"replacement": {"type": "string"}},
+                "required": ["replacement"],
+            },
             "stream": false,
             "think": false,
-            "options": options,
+            "options": {
+                "seed": seed,
+                "temperature": self.sampling.temperature,
+                "top_p": self.sampling.top_p,
+                "num_ctx": self.sampling.num_ctx,
+                "num_predict": self.sampling.num_predict,
+            },
         });
         let url = format!("{}/api/generate", self.base);
-        let generated: Generated = read(self.agent.post(url).send_json(&request))?;
-        if !generated.done {
+        let reply: Reply = read(self.agent.post(url).send_json(request)?)?;
+        if !reply.done {
             return Err("Ollama returned no complete reply".into());
         }
-        Ok(Reply {
-            text: generated.response,
-            prompt_tokens: generated.prompt_eval_count,
-            output_tokens: generated.eval_count,
-            truncated: generated.done_reason.as_deref() == Some("length"),
-        })
+        Ok(reply)
     }
 }
 
-/// The JSON body of a successful response.
-fn read<T: DeserializeOwned>(
-    response: std::result::Result<Response<Body>, ureq::Error>,
-) -> Result<T> {
-    let mut response = response?;
+fn model_digest(response: Response<Body>, name: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Tags {
+        models: Vec<Tag>,
+    }
+    #[derive(Deserialize)]
+    struct Tag {
+        name: String,
+        model: Option<String>,
+        digest: String,
+    }
+    let tags: Tags = read(response)?;
+    tags.models
+        .into_iter()
+        .find(|tag| tag.name == name || tag.model.as_deref() == Some(name))
+        .map(|tag| tag.digest)
+        .ok_or_else(|| format!("Ollama has no model {name}").into())
+}
+
+fn read<T: DeserializeOwned>(mut response: Response<Body>) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
         let body = response.body_mut().read_to_string().unwrap_or_default();
         return Err(format!("Ollama answered HTTP {}: {body}", status.as_u16()).into());
     }
     Ok(response.body_mut().read_json()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(body: &str) -> Response<Body> {
+        Response::new(Body::builder().data(body))
+    }
+
+    #[test]
+    fn digest_matches_either_model_identifier() {
+        let tags = r#"{"models":[{"name":"first","digest":"a"},{"name":"second","model":"alias","digest":"b"}]}"#;
+        assert_eq!(model_digest(response(tags), "first").unwrap(), "a");
+        assert_eq!(model_digest(response(tags), "alias").unwrap(), "b");
+        assert!(model_digest(response(tags), "missing").is_err());
+    }
+
+    #[test]
+    fn token_counts_are_a_pair_even_when_one_is_zero() {
+        let full: Reply = read(response(
+            r#"{"done":true,"response":"ok","prompt_eval_count":0,"eval_count":3}"#,
+        ))
+        .unwrap();
+        assert_eq!(full.tokens(), Some([0, 3]));
+        let cut: Reply = read(response(
+            r#"{"done":true,"done_reason":"length","response":"partial","eval_count":2}"#,
+        ))
+        .unwrap();
+        assert!(cut.truncated());
+        assert_eq!(cut.tokens(), None);
+    }
+
+    #[test]
+    fn http_errors_include_the_status_and_diagnostic() {
+        let error = Response::builder()
+            .status(500)
+            .body(Body::builder().data("model failed"))
+            .unwrap();
+        let message = read::<Reply>(error).unwrap_err().to_string();
+        assert!(message.contains("500") && message.contains("model failed"));
+    }
 }

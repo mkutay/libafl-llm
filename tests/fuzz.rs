@@ -1,21 +1,17 @@
-//! End-to-end campaigns with stub checkers and a stub Ollama server.
+//! End-to-end campaigns with stub checkers and fixed model replies.
 
 use std::{
     env::consts::DLL_SUFFIX,
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
-    thread,
     time::Duration,
 };
 
 use libafl_llm::{
     arms::{Arm, Intent},
     fuzz::{self, Config},
-    ollama::Sampling,
+    ollama::{Reply, Sampling},
     sha256,
 };
 use serde_json::{Value, json};
@@ -149,68 +145,17 @@ fn corpus(root: &Path, seeds: &[String]) -> PathBuf {
     directory
 }
 
-/// Serves `/api/tags` and answers each `/api/generate` with the next reply;
-/// `ERROR` is an HTTP error.
-fn ollama(replies: Vec<&'static str>) -> (String, Receiver<Value>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let (sent, requests) = mpsc::channel();
-    thread::spawn(move || {
-        let mut replies = replies.into_iter();
-        for stream in listener.incoming() {
-            let mut reader = BufReader::new(stream.unwrap());
-            let (mut request, mut length) = (String::new(), 0);
-            reader.read_line(&mut request).unwrap();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    length = value.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut payload = vec![0; length];
-            reader.read_exact(&mut payload).unwrap();
-            let (status, body) = if request.starts_with("GET /api/tags") {
-                (
-                    "200 OK",
-                    json!({"models": [{"name": "test-model", "digest": "stub"}]}),
-                )
-            } else {
-                assert!(request.starts_with("POST /api/generate "));
-                sent.send(serde_json::from_slice(&payload).unwrap())
-                    .unwrap();
-                match replies.next().unwrap() {
-                    "ERROR" => ("500 Internal Server Error", json!({"error": "stub"})),
-                    reply => (
-                        "200 OK",
-                        json!({"done": true, "done_reason": "stop", "response": reply, "prompt_eval_count": 10, "eval_count": 3}),
-                    ),
-                }
-            };
-            let body = body.to_string();
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            reader.get_mut().write_all(response.as_bytes()).unwrap();
-        }
-    });
-    (address, requests)
+fn reply(text: &str) -> Reply {
+    Reply {
+        text: text.into(),
+        done: true,
+        done_reason: Some("stop".into()),
+        prompt_tokens: Some(10),
+        output_tokens: Some(3),
+    }
 }
 
-fn config(
-    root: &Path,
-    seeds: &[String],
-    arm: Arm,
-    requests: u64,
-    grow: bool,
-    address: String,
-) -> Config {
+fn config(root: &Path, seeds: &[String], arm: Arm, requests: u64, grow: bool) -> Config {
     let (lean, nanoda, con_leche, llvm) = checkers(root);
     Config {
         corpus: corpus(root, seeds),
@@ -226,7 +171,7 @@ fn config(
         seed: 1,
         grow,
         model: "test-model".into(),
-        ollama: address,
+        ollama: "fixture".into(),
         model_timeout: Duration::from_secs(15),
         sampling: Sampling {
             temperature: 0.2,
@@ -248,19 +193,38 @@ fn lines(path: &Path) -> Vec<Value> {
 #[test]
 fn every_model_request_is_accounted_for() {
     let root = tempfile::tempdir().unwrap();
-    let replies = vec![
-        r#"{"replacement": "(fun (x : Type) => x) Prop"}"#,
-        r#"{"replacement": "let x : Type := Prop; x"}"#,
-        r#"{"replacement": "Prop"}"#,
-        r#"{"replacement": "fun x => x"}"#,
-        r#"{"replacement": "List.nil"}"#,
-        "ERROR",
-        r#"{"replacement": "(fun (y : Type) => y) Prop"}"#,
+    let replies = [
+        Ok(reply(r#"{"replacement": "(fun (x : Type) => x) Prop"}"#)),
+        Ok(reply(r#"{"replacement": "let x : Type := Prop; x"}"#)),
+        Ok(reply(r#"{"replacement": "Prop"}"#)),
+        Ok(reply(r#"{"replacement": "fun x => x"}"#)),
+        Ok(reply(r#"{"replacement": "List.nil"}"#)),
+        Err("generation failed".into()),
+        Ok(reply(r#"{"replacement": "(fun (y : Type) => y) Prop"}"#)),
+        Ok(Reply {
+            done_reason: Some("length".into()),
+            prompt_tokens: None,
+            ..reply("partial")
+        }),
     ];
-    let (address, requests) = ollama(replies);
-    let config = config(root.path(), &[one_site()], Arm::Typed, 7, false, address);
-    let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
-    let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 1, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
+    let config = config(root.path(), &[one_site()], Arm::Typed, 8, false);
+    let mut requests = Vec::new();
+    let mut replies = replies.into_iter();
+    let summary = fuzz::run_with_model(
+        &config,
+        || Ok("stub".into()),
+        |prompt, seed| {
+            requests.push((sha256(prompt.as_bytes()), seed));
+            replies.next().unwrap()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.totals.prompt_tokens, 60);
+    assert_eq!(summary.totals.output_tokens, 18);
+    assert_eq!(summary.totals.requests_missing_tokens, 2);
+    assert!(summary.model_unchanged);
+    let summary = serde_json::to_value(summary).unwrap();
+    let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 2, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
     assert_eq!(summary["dispositions"], dispositions);
     assert_eq!(
         summary["verdicts"],
@@ -275,7 +239,7 @@ fn every_model_request_is_accounted_for() {
         (Some(0), Some(1))
     );
     // The seed reaches one region; the accepted wrapper adds `app` and the
-    // rejected let `letE`. The last reply differs from the first only in a
+    // rejected let `letE`. The seventh reply differs from the first only in a
     // binder name, so it makes the same mutant.
     let coverage = json!({"kernel_regions": 3, "reporting_regions": 0, "seed_regions": 1, "new_regions": 1, "new_checking_regions": 2, "partial_runs": 0});
     assert_eq!(summary["coverage"], coverage);
@@ -290,23 +254,15 @@ fn every_model_request_is_accounted_for() {
         ),
         (Some(1), Some(1))
     );
-    assert_eq!(
-        (
-            summary["prompt_tokens"].as_u64(),
-            summary["model_unchanged"].as_bool()
-        ),
-        (Some(60), Some(true))
-    );
-
     let attempts = lines(&config.output.join("attempts.jsonl"));
-    assert_eq!(attempts.len(), 7);
+    assert_eq!(attempts.len(), 8);
     let run: Value =
         serde_json::from_slice(&fs::read(config.output.join("run.json")).unwrap()).unwrap();
     assert_eq!(run["model_digest"], "stub");
     assert_eq!(run["ollama"], config.ollama);
     assert_eq!(run["model_timeout_ms"], 15_000);
     assert_eq!(run["checker_timeout_ms"], 5_000);
-    assert_eq!(run["requests"], 7);
+    assert_eq!(run["requests"], 8);
     assert_eq!(
         run["sampling"],
         json!({"temperature": 0.2, "top_p": 0.8, "num_ctx": 4096, "num_predict": 256})
@@ -341,24 +297,15 @@ fn every_model_request_is_accounted_for() {
         assert_eq!(run["coverage"][&field], json!(path));
         assert_eq!(run["coverage"][format!("{field}_sha256")], digest);
     }
-    let requests: Vec<_> = requests.try_iter().collect();
     assert_eq!(requests.len(), attempts.len());
-    for (request, attempt) in requests.iter().zip(&attempts) {
-        let mut options = run["sampling"].clone();
-        options["seed"] = attempt["seed"].clone();
-        assert_eq!(request["options"], options);
-        assert_eq!(request["model"], config.model);
-        assert_eq!(request["stream"], false);
-        assert_eq!(request["think"], false);
-        assert_eq!(
-            request["format"],
-            json!({
-                "type": "object", "properties": {"replacement": {"type": "string"}}, "required": ["replacement"],
-            })
-        );
-        let prompt = request["prompt"].as_str().unwrap();
-        assert_eq!(sha256(prompt.as_bytes()), attempt["prompt"]);
+    for ((hash, seed), attempt) in requests.iter().zip(&attempts) {
+        assert_eq!(attempt["prompt"], *hash);
+        assert_eq!(attempt["seed"], *seed);
     }
+    assert_eq!(attempts[5]["error"], "generation failed");
+    assert_eq!(attempts[7]["error"], "the reply reached the token limit");
+    assert_eq!(attempts[7]["reply"], "partial");
+    assert_eq!(attempts[7]["tokens"], Value::Null);
     assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
     assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) Prop");
     assert_eq!(attempts[4]["error"], "unknown constant List.nil");
@@ -396,14 +343,7 @@ fn every_model_request_is_accounted_for() {
 #[test]
 fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(
-        root.path(),
-        &[one_site()],
-        Arm::Random,
-        12,
-        true,
-        String::new(),
-    );
+    let config = config(root.path(), &[one_site()], Arm::Random, 12, true);
     let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
     assert_eq!(summary["requests"], 12);
     // Every accepted mutant reaches the `app` region, so only the first is new.
@@ -423,14 +363,7 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
 #[test]
 fn the_bundled_nanoda_is_rejected_before_calibration() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(
-        root.path(),
-        &[one_site()],
-        Arm::Structured,
-        1,
-        false,
-        String::new(),
-    );
+    let config = config(root.path(), &[one_site()], Arm::Structured, 1, false);
     script(
         &config.nanoda,
         r#"[ "$1" = --help ] || exit 3
@@ -446,14 +379,7 @@ echo 'nanoda_bin 0.4.17'"#,
 #[test]
 fn a_broken_oracle_stops_the_run_before_fuzzing() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(
-        root.path(),
-        &[one_site()],
-        Arm::Random,
-        1,
-        true,
-        String::new(),
-    );
+    let config = config(root.path(), &[one_site()], Arm::Random, 1, true);
     script(
         &root.path().join("bin/leanchecker"),
         &format!("{PROFILE}\necho 'Lean default kernel accepts the solution'"),
@@ -465,11 +391,16 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
 
 #[test]
 fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
-    let visits = |arm, address: String| {
+    let visits = |arm| {
         let root = tempfile::tempdir().unwrap();
         let seeds = [one_site(), identity()];
-        let config = config(root.path(), &seeds, arm, 8, false, address);
-        fuzz::run(&config).unwrap();
+        let config = config(root.path(), &seeds, arm, 8, false);
+        fuzz::run_with_model(
+            &config,
+            || Ok("stub".into()),
+            |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
+        )
+        .unwrap();
         let attempts = lines(&config.output.join("attempts.jsonl"));
         let visit = |attempt: &Value| {
             (
@@ -481,12 +412,11 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         };
         attempts.iter().map(visit).collect::<Vec<_>>()
     };
-    let random = visits(Arm::Random, String::new());
+    let random = visits(Arm::Random);
     assert_eq!(random.len(), 8);
-    assert_eq!(random, visits(Arm::Structured, String::new()));
+    assert_eq!(random, visits(Arm::Structured));
     for arm in [Arm::Minimal, Arm::Typed] {
-        let (address, _requests) = ollama(vec![r#"{"replacement": "Prop"}"#; 8]);
-        assert_eq!(random, visits(arm, address));
+        assert_eq!(random, visits(arm));
     }
     assert!(
         random
@@ -507,14 +437,7 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
 fn the_structured_arm_follows_each_request_intent() {
     let root = tempfile::tempdir().unwrap();
     let seeds = [identity()];
-    let mut config = config(
-        root.path(),
-        &seeds,
-        Arm::Structured,
-        24,
-        false,
-        String::new(),
-    );
+    let mut config = config(root.path(), &seeds, Arm::Structured, 24, false);
     config.intents = vec![Intent::Same, Intent::Cost];
     let summary = serde_json::to_value(fuzz::run(&config).unwrap()).unwrap();
     let attempts = lines(&config.output.join("attempts.jsonl"));

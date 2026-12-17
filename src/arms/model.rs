@@ -5,59 +5,25 @@
 //! expected type, the binders in scope and the types of the constants that
 //! the subterm and its type use.
 
-use std::{fs, path::PathBuf};
-
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use super::Intent;
 use crate::{
     Result,
     export::Graph,
-    mutator::{Attempt, Disposition},
-    ollama::Ollama,
-    sha256,
     term::Term,
     text::{parse, render},
     typing::Site,
 };
 
-/// Asks the model for replacements and records each exchange.
-pub(crate) struct Model {
-    pub ollama: Ollama,
-    /// Whether the prompt includes the local context.
-    pub typed: bool,
-    /// Where each prompt is saved, named by its SHA-256.
-    pub prompts: PathBuf,
-}
-
-impl Model {
-    /// The model's replacement for the attempt's site, or `None` with the
-    /// reason recorded in `attempt`.
-    pub(crate) fn propose(&self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
-        let (original, context) = context(graph, &attempt.site)?;
-        let context = self.typed.then_some(context.as_str());
-        let prompt = prompt(attempt.intent, &original, context, attempt.site.depth);
-        let hash = sha256(prompt.as_bytes());
-        fs::write(self.prompts.join(format!("{hash}.txt")), &prompt)?;
-        attempt.prompt = Some(hash);
-        let reply = match self.ollama.generate(&prompt, &schema(), attempt.seed) {
-            Ok(reply) => reply,
-            Err(error) => return Ok(attempt.refuse(Disposition::Failed, error)),
-        };
-        attempt.tokens = Some([reply.prompt_tokens, reply.output_tokens]);
-        let term = serde_json::from_str::<Answer>(&reply.text)
-            .map_err(Into::into)
-            .and_then(|answer| parse(&answer.replacement));
-        attempt.reply = Some(reply.text);
-        Ok(match term {
-            _ if reply.truncated => {
-                attempt.refuse(Disposition::Failed, "the reply reached the token limit")
-            }
-            Err(error) => attempt.refuse(Disposition::Invalid, error),
-            Ok(term) => Some(term.anonymous()),
-        })
+/// Parse the replacement in a model reply.
+pub(crate) fn replacement(text: &str) -> Result<Term> {
+    #[derive(Deserialize)]
+    struct Answer {
+        replacement: String,
     }
+    let answer: Answer = serde_json::from_str(text)?;
+    parse(&answer.replacement)
 }
 
 /// What the model should aim for under each intent, and how its replacement
@@ -81,12 +47,13 @@ fn goal(intent: Intent) -> &'static str {
 
 /// The prompt: the goal of the intent, the notation, the original subterm
 /// with its scope and, for the typed arm, its local context.
-fn prompt(intent: Intent, original: &str, context: Option<&str>, depth: u32) -> String {
-    let scope = match depth {
+pub(crate) fn prompt(graph: &Graph, site: &Site, intent: Intent, typed: bool) -> Result<String> {
+    let (current, original) = render_original(graph, site)?;
+    let scope = match site.depth {
         0 => "No variables are bound outside the subterm.".to_owned(),
         _ => format!(
             "Variables #0 to #{} are bound outside the subterm; #0 is the nearest binder.",
-            depth - 1
+            site.depth - 1
         ),
     };
     let mut prompt = format!(
@@ -97,24 +64,11 @@ fn prompt(intent: Intent, original: &str, context: Option<&str>, depth: u32) -> 
          The original subterm:\n{original}\n",
         goal(intent)
     );
-    if let Some(context) = context {
+    if typed {
+        let context = render_context(graph, site, current)?;
         prompt += &format!("\nIts local context:\n{context}");
     }
-    prompt
-}
-
-/// The JSON schema that constrains a reply.
-fn schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {"replacement": {"type": "string"}},
-        "required": ["replacement"],
-    })
-}
-
-#[derive(Deserialize)]
-struct Answer {
-    replacement: String,
+    Ok(prompt)
 }
 
 /// The original subterm and its local context as text: the expected type,
@@ -122,9 +76,17 @@ struct Answer {
 /// subterm and its type use. A variable bound outside the subterm is
 /// written `#N`, its de Bruijn index at the site.
 pub fn context(graph: &Graph, site: &Site) -> Result<(String, String)> {
+    let (current, original) = render_original(graph, site)?;
+    Ok((original, render_context(graph, site, current)?))
+}
+
+fn render_original(graph: &Graph, site: &Site) -> Result<(u64, String)> {
     let current = graph.subterm(&site.path)?;
+    Ok((current, render(graph, current, 0, 1200)?))
+}
+
+fn render_context(graph: &Graph, site: &Site, current: u64) -> Result<String> {
     let binders = graph.scope(&site.path)?;
-    let original = render(graph, current, 0, 1200)?;
     // An inferred type need not be a row of the parent. It is rendered from a
     // copy, so that preparing a prompt adds no rows to the mutant.
     let scratch;
@@ -172,7 +134,7 @@ pub fn context(graph: &Graph, site: &Site) -> Result<(String, String)> {
         context += "Constants used:\n";
         context += &constants.concat();
     }
-    Ok((original, context))
+    Ok(context)
 }
 
 #[cfg(test)]
@@ -203,26 +165,34 @@ mod tests {
 
     #[test]
     fn only_the_typed_arm_sees_the_context() {
-        let context = "Expected type: #1\n#0 a : #1\n#1 α : Type\n";
-        let minimal = prompt(Intent::Same, "#0", None, 2);
-        let typed = prompt(Intent::Same, "#0", Some(context), 2);
+        let graph = identity_with_let();
+        let mut site = sites(&graph)
+            .unwrap()
+            .into_iter()
+            .find(|site| site.path == [Step::LamBody, Step::LamBody, Step::LetValue])
+            .unwrap();
+        let minimal = prompt(&graph, &site, Intent::Same, false).unwrap();
+        let typed = prompt(&graph, &site, Intent::Same, true).unwrap();
         assert!(
             typed.starts_with(&minimal),
             "the arms share instructions and subterm"
         );
         assert!(!minimal.contains("local context"));
-        assert!(typed.ends_with(context));
+        assert!(typed.ends_with(&context(&graph, &site).unwrap().1));
         assert!(minimal.contains("The original subterm:\n#0\n"));
         assert!(minimal.contains("Variables #0 to #1 are bound outside the subterm"));
-        assert!(
-            prompt(Intent::Same, "#0", None, 0)
-                .contains("No variables are bound outside the subterm")
-        );
+        // A missing type row must not prevent a minimal request.
+        site.ty = Term::Row(u64::MAX);
+        assert_eq!(prompt(&graph, &site, Intent::Same, false).unwrap(), minimal);
+        assert!(prompt(&graph, &site, Intent::Same, true).is_err());
     }
 
     #[test]
     fn intents_change_only_the_goal() {
-        let prompts = Intent::ALL.map(|intent| prompt(intent, "#0", None, 1));
+        let graph = identity_with_let();
+        let root = &sites(&graph).unwrap()[0];
+        let prompts = Intent::ALL.map(|intent| prompt(&graph, root, intent, false).unwrap());
+        assert!(prompts[0].contains("No variables are bound outside the subterm"));
         for (intent, prompt) in Intent::ALL.into_iter().zip(&prompts) {
             let rest = prompt.replacen(goal(intent), "", 1);
             assert_eq!(rest, prompts[0].replacen(goal(Intent::Same), "", 1));

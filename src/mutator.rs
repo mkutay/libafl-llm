@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
     time::Instant,
 };
@@ -31,10 +31,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Result,
-    arms::{Arm, Intent, model::Model, random, structured},
+    arms::{Arm, Intent, model, random, structured},
     checkers::Checked,
     export::{Graph, OutOfScope},
     fuzz::failure,
+    ollama::Reply,
     sha256,
     term::Term,
     text::render,
@@ -74,7 +75,7 @@ pub struct Attempt {
     /// The SHA-256 of the prompt, saved in `prompts/`.
     pub prompt: Option<String>,
     pub reply: Option<String>,
-    /// Prompt and output tokens.
+    /// Prompt and output tokens, when both counts are available.
     pub tokens: Option<[u64; 2]>,
     /// Time spent proposing the replacement, including any model request.
     pub seconds: f64,
@@ -162,33 +163,29 @@ impl Journal {
 }
 
 /// Replaces one subterm of the parent per request.
-pub(crate) struct Local {
+pub(crate) struct Local<'a> {
     pub(crate) arm: Arm,
-    /// The model, for the model arms.
-    pub(crate) model: Option<Model>,
-    /// Where checked mutants are saved.
-    pub(crate) inputs: PathBuf,
+    pub(crate) generate: &'a mut dyn FnMut(&str, u32) -> Result<Reply>,
+    pub(crate) output: &'a Path,
     pub(crate) journal: Rc<RefCell<Journal>>,
     /// Hashes of the seeds and of every checked mutant.
     pub(crate) seen: HashSet<String>,
     /// The intents that requests draw from.
-    pub(crate) intents: Vec<Intent>,
+    pub(crate) intents: &'a [Intent],
 }
 
-impl Local {
+impl Local<'_> {
     /// The arm's replacement, or `None` with the reason recorded in `attempt`.
-    fn propose(&self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
-        if let Some(model) = &self.model {
-            return model.propose(graph, attempt);
-        }
-        let mut rand = StdRand::with_seed(attempt.seed.into());
+    fn propose(&mut self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
+        let rand = || StdRand::with_seed(attempt.seed.into());
         let site = &attempt.site;
         match self.arm {
-            Arm::Random => random::replacement(&mut rand, graph, site).map(Some),
+            Arm::Minimal | Arm::Typed => self.ask_model(graph, attempt),
+            Arm::Random => random::replacement(&mut rand(), graph, site).map(Some),
             Arm::Structured => {
                 let intent = attempt.intent;
                 Ok(
-                    match structured::replacement(&mut rand, graph, site, intent)? {
+                    match structured::replacement(&mut rand(), graph, site, intent)? {
                         Some(edit) => {
                             attempt.edit = Some(edit.family.to_owned());
                             Some(edit.term.anonymous())
@@ -200,8 +197,31 @@ impl Local {
                     },
                 )
             }
-            Arm::Minimal | Arm::Typed => Err("a model arm needs a model".into()),
         }
+    }
+
+    fn ask_model(&mut self, graph: &Graph, attempt: &mut Attempt) -> Result<Option<Term>> {
+        let prompt = model::prompt(graph, &attempt.site, attempt.intent, self.arm == Arm::Typed)?;
+        let hash = sha256(prompt.as_bytes());
+        fs::write(
+            self.output.join("prompts").join(format!("{hash}.txt")),
+            &prompt,
+        )?;
+        attempt.prompt = Some(hash);
+        let reply = match (self.generate)(&prompt, attempt.seed) {
+            Ok(reply) => reply,
+            Err(error) => return Ok(attempt.refuse(Disposition::Failed, error)),
+        };
+        attempt.tokens = reply.tokens();
+        let truncated = reply.truncated();
+        let text = attempt.reply.insert(reply.text);
+        if truncated {
+            return Ok(attempt.refuse(Disposition::Failed, "the reply reached the token limit"));
+        }
+        Ok(match model::replacement(text) {
+            Ok(term) => Some(term.anonymous()),
+            Err(error) => attempt.refuse(Disposition::Invalid, error),
+        })
     }
 }
 
@@ -224,14 +244,14 @@ fn edit(mut graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<V
     Ok(edited)
 }
 
-impl Named for Local {
+impl Named for Local<'_> {
     fn name(&self) -> &Cow<'static, str> {
         static NAME: Cow<'static, str> = Cow::Borrowed("local");
         &NAME
     }
 }
 
-impl<S: HasRand> Mutator<BytesInput, S> for Local {
+impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
     fn mutate(
         &mut self,
         state: &mut S,
@@ -262,7 +282,10 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local {
             let hash = sha256(&bytes);
             let new = self.seen.insert(hash.clone());
             if new {
-                fs::write(self.inputs.join(format!("{hash}.ndjson")), &bytes)?;
+                fs::write(
+                    self.output.join("inputs").join(format!("{hash}.ndjson")),
+                    &bytes,
+                )?;
                 *input = BytesInput::new(bytes);
             }
             attempt.mutant = Some(hash);

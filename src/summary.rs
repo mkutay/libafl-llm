@@ -39,8 +39,12 @@ pub struct Totals {
     pub admitted: usize,
     pub coverage: CoverageTotals,
     pub cost: CostTotals,
+    /// Totals from requests with both token counts.
     pub prompt_tokens: u64,
     pub output_tokens: u64,
+    /// Model requests missing either count, including requests with no reply.
+    #[serde(default)]
+    pub requests_missing_tokens: usize,
     pub request_seconds: f64,
     pub checker_seconds: f64,
 }
@@ -82,13 +86,16 @@ pub(crate) fn totals(
     let mut kernel_errors = BTreeMap::new();
     let (mut accepted, mut reached, mut partial) = (BTreeSet::new(), BTreeSet::new(), 0);
     let (mut seconds, mut executions, mut timeouts) = (Vec::new(), Vec::new(), 0);
-    let (mut tokens, mut request_seconds, mut checker_seconds) = ([0; 2], 0.0, 0.0);
+    let (mut prompt_tokens, mut output_tokens, mut requests_missing_tokens) = (0, 0, 0);
+    let (mut request_seconds, mut checker_seconds) = (0.0, 0.0);
     for attempt in attempts {
         *dispositions.entry(attempt.disposition).or_insert(0) += 1;
         request_seconds += attempt.seconds;
         if let Some([prompt, output]) = attempt.tokens {
-            tokens[0] += prompt;
-            tokens[1] += output;
+            prompt_tokens += prompt;
+            output_tokens += output;
+        } else if attempt.prompt.is_some() {
+            requests_missing_tokens += 1;
         }
         let Some(checked) = &attempt.checked else {
             continue;
@@ -139,8 +146,9 @@ pub(crate) fn totals(
             official_seconds_max: seconds.last().copied(),
             official_timeouts: timeouts,
         },
-        prompt_tokens: tokens[0],
-        output_tokens: tokens[1],
+        prompt_tokens,
+        output_tokens,
+        requests_missing_tokens,
         request_seconds,
         checker_seconds,
     }
