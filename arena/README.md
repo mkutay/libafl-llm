@@ -20,7 +20,7 @@ python3 arena/download.py --output runs/arena-refresh
 
 The downloader reads [results.json](https://arena.lean-lang.org/results.json) and [the export bundle](https://arena.lean-lang.org/lean-arena-tests.tar.gz). It checks each file's label, size and SHA-256 and copies its bytes unchanged. Use `--revision FULL_GIT_SHA` to refuse a different revision. The live site serves its latest snapshot. A compatible mirror can be selected with `--base-url HTTPS_DIRECTORY`.
 
-Compare the new manifests and provenance with `arena/corpus/` before replacing that directory. To try the refreshed tutorials with the [fuzz command](../README.md#run), add these flags together.
+Compare the new manifests and provenance with `arena/corpus/` before replacing that directory. The Rust test checks the manifests against provenance and verifies the listed exports. To try the refreshed tutorials with the [fuzz command](../README.md#run), add these flags together.
 
 ```sh
 --seeds runs/arena-refresh/inputs/seeds.json --group tutorial/ \

@@ -91,18 +91,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bundled_candidates_and_controls_are_pinned_separately() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus/inputs");
+    fn bundled_manifests_match_provenance() {
+        #[derive(Deserialize)]
+        struct Provenance {
+            revision: String,
+            original_outcomes: BTreeMap<String, String>,
+        }
+
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus");
+        let provenance: Provenance =
+            serde_json::from_slice(&fs::read(corpus.join("provenance.json")).unwrap()).unwrap();
+        let root = corpus.join("inputs");
         let seeds = load(&root.join("seeds.json"), "").unwrap();
         let controls = load(&root.join("controls.json"), "").unwrap();
         assert_eq!(
             seeds.revision.as_deref(),
-            Some("e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b")
+            Some(provenance.revision.as_str())
         );
         assert_eq!(controls.revision, seeds.revision);
-        assert_eq!(seeds.entries.len(), 122);
-        assert_eq!(bundled("tutorial/").len(), 90);
-        assert_eq!(controls.entries.len(), 6);
+        for (entries, outcome) in [(&seeds.entries, "accept"), (&controls.entries, "reject")] {
+            for seed in entries {
+                let file = format!("{}.ndjson", seed.name);
+                assert_eq!(
+                    provenance.original_outcomes.get(&file).map(String::as_str),
+                    Some(outcome),
+                    "{file}"
+                );
+            }
+        }
         assert!(
             controls
                 .entries
