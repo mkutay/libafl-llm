@@ -54,7 +54,7 @@ pub enum Disposition {
     Unchanged,
     /// The mutant was already checked in this run.
     Duplicate,
-    /// A new mutant, checked by all three checkers.
+    /// A new mutant, checked by all configured checkers.
     Checked,
 }
 

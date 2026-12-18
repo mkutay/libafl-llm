@@ -42,30 +42,19 @@ const CON_LECHE_ENV: &[&str] = &[
     "CON_LECHE_VERBOSE",
 ];
 
-/// The three checkers, in the order of [`Checked::verdicts`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Checker {
-    Official,
+/// Differential checkers are keyed by name. Only official Lean supplies coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Comparison {
     Nanoda,
     ConLeche,
 }
 
-impl Checker {
-    pub const ALL: [Self; 3] = [Self::Official, Self::Nanoda, Self::ConLeche];
-
+impl Comparison {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Official => "official",
             Self::Nanoda => "nanoda",
             Self::ConLeche => "con-leche",
-        }
-    }
-
-    fn args(self) -> &'static [&'static str] {
-        match self {
-            Self::Official => &["--from-export", INPUT],
-            Self::Nanoda => &[NANODA_CONFIG_FILE],
-            Self::ConLeche => &["--verified", "--jobs=1", INPUT],
         }
     }
 }
@@ -88,13 +77,13 @@ impl Binary {
 
 /// A checker's identity and invocation, as recorded in a run.
 #[derive(Serialize)]
-pub(crate) struct CheckerSetup<'a> {
+struct CheckerSetup {
     #[serde(flatten)]
     binary: Binary,
     /// Source pin from the setup instructions.
     expected_revision: &'static str,
     /// The reported version, when the checker provides one.
-    version: Option<&'a str>,
+    version: Option<String>,
     args: &'static [&'static str],
     #[serde(skip_serializing_if = "Option::is_none")]
     config: Option<Value>,
@@ -116,6 +105,7 @@ pub enum Verdict {
     /// A Nanoda panic, its usual way of refusing an ill-typed term.
     Panic,
     ParseError,
+    SetupError,
     Unsupported,
     Signal,
     Timeout,
@@ -123,249 +113,306 @@ pub enum Verdict {
     Unknown,
 }
 
-/// The three verdicts on one export.
+/// A single checker's result for an export.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub verdict: Verdict,
+    pub seconds: f64,
+}
+
+impl CheckResult {
+    fn from_run(run: &Record, interpret: fn(&Record) -> Verdict) -> Self {
+        let verdict = match run.outcome {
+            Outcome::Timeout => Verdict::Timeout,
+            Outcome::Signal => Verdict::Signal,
+            Outcome::Exited => interpret(run),
+        };
+        Self {
+            verdict,
+            seconds: run.seconds,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Checked {
-    pub verdicts: [Verdict; 3],
-    /// The official kernel's `(kernel) …` error line when it rejects the export.
+    pub official: CheckResult,
+    pub comparisons: BTreeMap<Comparison, CheckResult>,
+    /// The official kernel's error line when it rejects the export.
     pub kernel_error: Option<String>,
-    pub seconds: [f64; 3],
-    /// The official kernel's coverage; absent when a stopped run left no profile.
+    /// Absent on setup failure or when a stopped official run left no profile.
     pub coverage: Option<Coverage>,
 }
 
 impl Checked {
-    pub fn accepted(&self) -> bool {
-        self.verdicts.iter().all(|v| *v == Verdict::Accepted)
+    pub fn results(&self) -> impl Iterator<Item = (&'static str, &CheckResult)> {
+        std::iter::once(("official", &self.official)).chain(
+            self.comparisons
+                .iter()
+                .map(|(kind, result)| (kind.name(), result)),
+        )
     }
 
-    /// A disagreement on acceptance or an outcome that needs a closer look.
-    /// A panic alone is Nanoda refusing, not a lead.
+    pub fn verdicts(&self) -> impl Iterator<Item = (&'static str, Verdict)> {
+        self.results().map(|(name, result)| (name, result.verdict))
+    }
+
+    pub fn accepted(&self) -> bool {
+        self.verdicts().all(|(_, v)| v == Verdict::Accepted)
+    }
+
+    /// An acceptance disagreement or an unexplained outcome. A Nanoda panic
+    /// on a rejected export is an expected refusal.
     pub fn lead(&self) -> bool {
-        let accepted = self
-            .verdicts
-            .iter()
-            .filter(|v| **v == Verdict::Accepted)
-            .count();
-        (1..3).contains(&accepted)
-            || self
-                .verdicts
-                .iter()
-                .any(|v| matches!(v, Verdict::Signal | Verdict::Timeout | Verdict::Unknown))
+        use Verdict::*;
+        let official = self.official.verdict;
+        self.verdicts().any(|(_, v)| match v {
+            Signal | Timeout | Unknown => true,
+            SetupError => false,
+            _ => official != SetupError && (v == Accepted) != (official == Accepted),
+        })
     }
 }
 
+/// The recorded setup is the one used to launch each checker.
+#[derive(Serialize)]
 pub struct Checkers {
-    programs: [PathBuf; 3],
-    lean_version: String,
+    official: CheckerSetup,
+    #[serde(flatten)]
+    comparisons: BTreeMap<Comparison, CheckerSetup>,
+    #[serde(skip)]
     timeout: Duration,
+    #[serde(skip)]
     pub profiler: Profiler,
 }
 
 impl Checkers {
-    /// Finds `leanchecker` and the kernel library beside `lean`, checks the
-    /// Lean revision and Nanoda version, and selects the LLVM coverage tools.
     pub fn new(
         lean: &Path,
-        nanoda: &Path,
-        con_leche: &Path,
+        comparisons: &BTreeMap<Comparison, PathBuf>,
         llvm: &Path,
         timeout: Duration,
     ) -> Result<Self> {
         let lean = canonical(lean)?;
         let bin = lean.parent().ok_or("lean has no parent directory")?;
-        let programs = [
-            canonical(&bin.join("leanchecker"))?,
-            canonical(nanoda)?,
-            canonical(con_leche)?,
-        ];
         let library = bin.join(format!("../lib/lean/libleanshared{DLL_SUFFIX}"));
         let scratch = tempfile::tempdir()?;
         let version = process::run(&lean, &["--version"], OFFICIAL_ENV, scratch.path(), timeout)?;
         if version.exit_code != Some(0) || !version.stdout.contains(LEAN_REVISION) {
-            let lean = lean.display();
-            return Err(format!("{lean} is not at revision {LEAN_REVISION}").into());
+            return Err(format!("{} is not at revision {LEAN_REVISION}", lean.display()).into());
         }
-        let nanoda = &programs[1];
-        let help = process::run(nanoda, &["--help"], &[], scratch.path(), timeout)
-            .map_err(|error| format!("{} --help: {error}", nanoda.display()))?;
-        let banner = help.stdout.lines().next().unwrap_or_default();
-        if help.exit_code != Some(0) || banner.strip_prefix("nanoda_bin ") != Some(NANODA_VERSION) {
-            return Err(format!(
-                "{} --help must report nanoda_bin {NANODA_VERSION}. Got {banner:?} ({:?}, exit code {:?}). \
-                 Install revision {NANODA_REVISION} with Cargo as shown in the README.",
-                nanoda.display(),
-                help.outcome,
-                help.exit_code
-            )
-            .into());
+        let official = CheckerSetup {
+            binary: Binary::of(&canonical(&bin.join("leanchecker"))?)?,
+            expected_revision: LEAN_REVISION,
+            version: Some(version.stdout.trim().to_owned()),
+            args: &["--from-export", INPUT],
+            env: OFFICIAL_ENV
+                .iter()
+                .map(|&(k, v)| (k, v.to_owned()))
+                .collect(),
+            config: None,
+        };
+        let mut programs = BTreeMap::new();
+        for (&kind, path) in comparisons {
+            programs.insert(kind, kind.setup(path, scratch.path(), timeout)?);
         }
-        let profiler = Profiler::new(llvm, &library)?;
         Ok(Self {
-            programs,
-            lean_version: version.stdout.trim().to_owned(),
+            official,
+            comparisons: programs,
             timeout,
-            profiler,
+            profiler: Profiler::new(llvm, &library)?,
         })
     }
 
-    /// Each checker binary by checker name.
-    pub fn binaries(&self) -> Result<BTreeMap<&'static str, Binary>> {
-        Ok(self
-            .describe()?
-            .into_iter()
-            .map(|(name, setup)| (name, setup.binary))
-            .collect())
-    }
-
-    pub(crate) fn describe(&self) -> Result<BTreeMap<&'static str, CheckerSetup<'_>>> {
-        Checker::ALL
-            .into_iter()
-            .zip(&self.programs)
-            .map(|(checker, path)| {
-                let (version, expected_revision, env) = match checker {
-                    Checker::Official => (
-                        Some(self.lean_version.as_str()),
-                        LEAN_REVISION,
-                        OFFICIAL_ENV
-                            .iter()
-                            .map(|&(name, value)| (name, value.to_owned()))
-                            .collect(),
-                    ),
-                    Checker::Nanoda => (Some(NANODA_VERSION), NANODA_REVISION, BTreeMap::new()),
-                    Checker::ConLeche => (
-                        None,
-                        CON_LECHE_REVISION,
-                        CON_LECHE_ENV
-                            .iter()
-                            .filter_map(|&name| {
-                                env::var_os(name)
-                                    .map(|value| (name, value.to_string_lossy().into_owned()))
-                            })
-                            .collect(),
-                    ),
-                };
-                let config = match checker {
-                    Checker::Nanoda => Some(serde_json::from_str(NANODA_CONFIG)?),
-                    _ => None,
-                };
-                Ok((
-                    checker.name(),
-                    CheckerSetup {
-                        binary: Binary::of(path)?,
-                        expected_revision,
-                        version,
-                        args: checker.args(),
-                        config,
-                        env,
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    /// Checks `export` with all three checkers, using `dir` as their working directory.
+    /// Read the official profile before running any comparison.
     pub fn check(&self, export: &[u8], dir: &Path) -> Result<Checked> {
-        fs::write(dir.join(INPUT), export)?;
-        fs::write(dir.join(NANODA_CONFIG_FILE), NANODA_CONFIG)?;
         self.profiler.clear(dir)?;
-        let official = process::run(
-            &self.programs[0],
-            Checker::Official.args(),
-            OFFICIAL_ENV,
-            dir,
-            self.timeout,
-        )?;
-        let coverage = self
-            .profiler
-            .read(dir, official.outcome == Outcome::Exited)?;
-        let runs = [
-            official,
-            process::run(
-                &self.programs[1],
-                Checker::Nanoda.args(),
-                &[],
-                dir,
-                self.timeout,
-            )?,
-            process::run(
-                &self.programs[2],
-                Checker::ConLeche.args(),
-                &[],
-                dir,
-                self.timeout,
-            )?,
-        ];
-        let verdicts = [0, 1, 2].map(|i| verdict(Checker::ALL[i], &runs[i]));
-        let stdout = &runs[0].stdout;
-        let kernel_error = (verdicts[0] == Verdict::Rejected).then(|| {
-            stdout
+        let run = self.official.run(export, dir, self.timeout)?;
+        let official = CheckResult::from_run(&run, lean_verdict);
+        let coverage = match official.verdict {
+            Verdict::SetupError => None,
+            _ => self.profiler.read(dir, run.outcome == Outcome::Exited)?,
+        };
+        let kernel_error = (official.verdict == Verdict::Rejected).then(|| {
+            run.stdout
                 .lines()
                 .find(|line| line.starts_with("(kernel)"))
-                .or_else(|| stdout.lines().next())
+                .or_else(|| run.stdout.lines().next())
                 .unwrap_or_default()
                 .to_owned()
         });
+        let mut comparisons = BTreeMap::new();
+        for (&kind, program) in &self.comparisons {
+            let result = kind.check(program, export, dir, self.timeout)?;
+            comparisons.insert(kind, result);
+        }
         Ok(Checked {
-            verdicts,
+            official,
+            comparisons,
             kernel_error,
-            seconds: runs.map(|run| run.seconds),
             coverage,
         })
     }
 }
 
-/// Reads a verdict from a checker's exit status and output.
-pub(crate) fn verdict(checker: Checker, run: &Record) -> Verdict {
-    use {Checker::*, Verdict::*};
-    match run.outcome {
-        Outcome::Timeout => return Timeout,
-        Outcome::Signal => return Signal,
-        Outcome::Exited => {}
+impl CheckerSetup {
+    fn run(&self, export: &[u8], dir: &Path, timeout: Duration) -> Result<Record> {
+        fs::write(dir.join(INPUT), export)?;
+        let env: Vec<_> = self.env.iter().map(|(&k, v)| (k, v.as_str())).collect();
+        process::run(&self.binary.path, self.args, &env, dir, timeout)
     }
+}
+
+impl Comparison {
+    fn setup(self, path: &Path, dir: &Path, timeout: Duration) -> Result<CheckerSetup> {
+        let path = canonical(path)?;
+        let binary = Binary::of(&path)?;
+        match self {
+            Self::Nanoda => {
+                let help = process::run(&path, &["--help"], &[], dir, timeout)?;
+                let banner = help.stdout.lines().next().unwrap_or_default();
+                if help.exit_code != Some(0)
+                    || banner.strip_prefix("nanoda_bin ") != Some(NANODA_VERSION)
+                {
+                    return Err(format!(
+                        "{} --help must report nanoda_bin {NANODA_VERSION}. Got {banner:?} ({:?}, exit code {:?}). \
+                         Install revision {NANODA_REVISION} as shown in the README.",
+                        path.display(), help.outcome, help.exit_code
+                    ).into());
+                }
+                Ok(CheckerSetup {
+                    binary,
+                    expected_revision: NANODA_REVISION,
+                    version: Some(NANODA_VERSION.into()),
+                    args: &[NANODA_CONFIG_FILE],
+                    config: Some(serde_json::from_str(NANODA_CONFIG)?),
+                    env: BTreeMap::new(),
+                })
+            }
+            Self::ConLeche => Ok(CheckerSetup {
+                binary,
+                expected_revision: CON_LECHE_REVISION,
+                version: None,
+                args: &["--verified", "--jobs=1", INPUT],
+                config: None,
+                env: CON_LECHE_ENV
+                    .iter()
+                    .filter_map(|&name| {
+                        env::var_os(name).map(|value| (name, value.to_string_lossy().into_owned()))
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    fn check(
+        self,
+        program: &CheckerSetup,
+        export: &[u8],
+        dir: &Path,
+        timeout: Duration,
+    ) -> Result<CheckResult> {
+        let interpret = match self {
+            Self::Nanoda => {
+                fs::write(dir.join(NANODA_CONFIG_FILE), NANODA_CONFIG)?;
+                nanoda_verdict
+            }
+            Self::ConLeche => con_leche_verdict,
+        };
+        let run = program.run(export, dir, timeout)?;
+        Ok(CheckResult::from_run(&run, interpret))
+    }
+}
+
+fn lean_verdict(run: &Record) -> Verdict {
+    use Verdict::*;
     let says = |text: &str| run.stdout.contains(text) || run.stderr.contains(text);
-    let checked_all = || {
-        run.stdout.lines().any(|line| {
-            line.starts_with("Checked ") && line.ends_with(" declarations with no errors")
-        })
-    };
-    let verified = || {
-        run.stdout.lines().any(|line| {
-            line.starts_with("con-leche: accepted ") && line.ends_with(" declarations (--verified)")
-        })
-    };
-    match (checker, run.exit_code) {
-        (Official, Some(0)) if says("Lean default kernel accepts the solution") => Accepted,
-        (Official, Some(1))
-            if says("Lean default kernel rejects the solution:")
-                || says("Quotient post-check rejects the solution:") =>
-        {
-            Rejected
-        }
-        (Official, Some(1)) => ParseError,
-        (Nanoda, Some(0)) if checked_all() => Accepted,
-        (Nanoda, Some(101)) if run.stderr.contains("panicked at") => Panic,
-        (Nanoda, Some(1)) if run.stderr.starts_with("Error: ") => ParseError,
-        (Nanoda, Some(2)) if run.stderr.contains("not supported by this checker") => Unsupported,
-        (ConLeche, Some(0)) if verified() => Accepted,
-        (ConLeche, Some(1)) if says("con-leche: invalid:") => Rejected,
-        (ConLeche, Some(2)) => Unsupported,
-        // con-leche also exits 3 on usage errors and internal failures.
-        (ConLeche, Some(3))
-            if run
-                .stderr
-                .lines()
-                .any(|line| line.starts_with("con-leche: input.ndjson:")) =>
-        {
-            ParseError
-        }
+    let rejected = says("Lean default kernel rejects the solution:")
+        || says("Quotient post-check rejects the solution:");
+    let setup = says("Exactly one export file expected")
+        || says("no such file or directory")
+        || says("permission denied");
+    let mut lines = run.stderr.lines().chain(run.stdout.lines());
+    match run.exit_code {
+        Some(0) if says("Lean default kernel accepts the solution") => Accepted,
+        Some(1) if rejected => Rejected,
+        Some(1) if lines.any(export_error) => ParseError,
+        Some(1) if setup => SetupError,
+        _ => Unknown,
+    }
+}
+
+/// Recognise LeanExport.Parse diagnostics without treating every exception as a parse error.
+fn export_error(line: &str) -> bool {
+    let msg = line.strip_prefix("uncaught exception: ").unwrap_or(line);
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| msg.starts_with(prefix));
+    if starts(&["Name", "Expr", "Level", "RecursorRule"]) {
+        return msg.contains(" not found ")
+            || msg.ends_with(" bound twice")
+            || msg.ends_with(" invalid");
+    }
+    msg.ends_with("Info invalid")
+        || starts(&[
+            "Invalid JSON",
+            "Expected JSON object",
+            "Unknown export object",
+            "Invalid binder info:",
+            "Duplicate declaration:",
+            "Unknown safety parameter:",
+            "unknown quot kind:",
+            "failed to convert to name idx",
+            "Inductive invalid",
+        ])
+}
+
+fn nanoda_verdict(run: &Record) -> Verdict {
+    use Verdict::*;
+    let accepted = run
+        .stdout
+        .lines()
+        .any(|line| line.starts_with("Checked ") && line.ends_with(" declarations with no errors"));
+    let error = run.stderr.strip_prefix("Error: ");
+    let setup = error.is_some_and(|msg| {
+        msg.starts_with("failed to open configuration file:")
+            || msg.starts_with("Failed to open export file:")
+            || msg.starts_with("incompatible config options:")
+    });
+    match run.exit_code {
+        Some(0) if accepted => Accepted,
+        Some(101) if run.stderr.contains("panicked at") => Panic,
+        Some(1) if setup => SetupError,
+        Some(1) if error.is_some() => ParseError,
+        Some(2) if run.stderr.contains("not supported by this checker") => Unsupported,
+        _ => Unknown,
+    }
+}
+
+fn con_leche_verdict(run: &Record) -> Verdict {
+    use Verdict::*;
+    let verified = run.stdout.lines().any(|line| {
+        line.starts_with("con-leche: accepted ") && line.ends_with(" declarations (--verified)")
+    });
+    let says = |text: &str| run.stdout.contains(text) || run.stderr.contains(text);
+    let setup = says("usage: con-leche")
+        || says("con-leche: unknown option")
+        || says("con-leche: CON_LECHE_");
+    let malformed = run
+        .stderr
+        .lines()
+        .any(|line| line.starts_with("con-leche: input.ndjson:"));
+    match run.exit_code {
+        Some(0) if verified => Accepted,
+        Some(1) if says("con-leche: invalid:") => Rejected,
+        Some(2) => Unsupported,
+        Some(3) if malformed => ParseError,
+        Some(3) if setup => SetupError,
         _ => Unknown,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Checker::*, Verdict::*, *};
+    use super::{Verdict::*, *};
 
     fn exited(code: i32, stdout: &str, stderr: &str) -> Record {
         Record {
@@ -380,63 +427,81 @@ mod tests {
 
     #[test]
     fn an_exit_status_alone_is_not_a_verdict() {
-        assert_eq!(verdict(Official, &exited(0, "", "")), Unknown);
-        assert_eq!(verdict(Nanoda, &exited(0, "", "")), Unknown);
-        assert_eq!(verdict(Nanoda, &exited(101, "", "")), Unknown);
-        assert_eq!(verdict(ConLeche, &exited(1, "", "unrelated")), Unknown);
+        assert_eq!(lean_verdict(&exited(0, "", "")), Unknown);
+        assert_eq!(lean_verdict(&exited(1, "", "unrelated failure")), Unknown);
+        assert_eq!(nanoda_verdict(&exited(0, "", "")), Unknown);
+        assert_eq!(nanoda_verdict(&exited(101, "", "")), Unknown);
+        assert_eq!(con_leche_verdict(&exited(1, "", "unrelated")), Unknown);
         let bad_option = "con-leche: unknown option --bad-option\n";
-        assert_eq!(verdict(ConLeche, &exited(3, "", bad_option)), Unknown);
+        assert_eq!(con_leche_verdict(&exited(3, "", bad_option)), SetupError);
         let trusted = "con-leche: accepted 1 declarations (--trusted)\n";
-        assert_eq!(verdict(ConLeche, &exited(0, trusted, "")), Unknown);
+        assert_eq!(con_leche_verdict(&exited(0, trusted, "")), Unknown);
+    }
+
+    #[test]
+    fn setup_failures_are_distinct_from_export_errors() {
+        let lean = |message: &str| lean_verdict(&exited(1, "", message));
+        assert_eq!(lean("uncaught exception: Expr not found 12"), ParseError);
+        assert_eq!(lean("uncaught exception: permission denied"), SetupError);
+        assert_eq!(lean("uncaught exception: internal error"), Unknown);
+        let config = "Error: failed to open configuration file: NotFound";
+        assert_eq!(nanoda_verdict(&exited(1, "", config)), SetupError);
+        assert_eq!(con_leche_verdict(&exited(3, "", "internal error")), Unknown);
     }
 
     #[test]
     fn checker_outputs_have_distinct_verdicts() {
         let rejection = "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n";
-        assert_eq!(verdict(Official, &exited(1, rejection, "")), Rejected);
+        assert_eq!(lean_verdict(&exited(1, rejection, "")), Rejected);
         assert_eq!(
-            verdict(Official, &exited(1, "", "uncaught exception: Invalid JSON")),
+            lean_verdict(&exited(1, "", "uncaught exception: Invalid JSON")),
             ParseError
         );
         let accepted = "Checked 3 declarations with no errors\n";
-        assert_eq!(verdict(Nanoda, &exited(0, accepted, "")), Accepted);
+        assert_eq!(nanoda_verdict(&exited(0, accepted, "")), Accepted);
         let panic = "\nthread 'thread_0' panicked at src/tc.rs:1006:9:\nassertion failed\n";
-        assert_eq!(verdict(Nanoda, &exited(101, "", panic)), Panic);
+        assert_eq!(nanoda_verdict(&exited(101, "", panic)), Panic);
         let unread = "Error: export file declares unpermitted axiom \"ax\"\n";
-        assert_eq!(verdict(Nanoda, &exited(1, "", unread)), ParseError);
+        assert_eq!(nanoda_verdict(&exited(1, "", unread)), ParseError);
         let duplicate = "Attempted to insert duplicate Expr; not supported by this checker\n";
-        assert_eq!(verdict(Nanoda, &exited(2, "", duplicate)), Unsupported);
+        assert_eq!(nanoda_verdict(&exited(2, "", duplicate)), Unsupported);
         let verified = "con-leche: accepted 1 declarations (--verified)\n";
-        assert_eq!(verdict(ConLeche, &exited(0, verified, "")), Accepted);
+        assert_eq!(con_leche_verdict(&exited(0, verified, "")), Accepted);
         assert_eq!(
-            verdict(
-                ConLeche,
-                &exited(1, "", "con-leche: invalid: type mismatch")
-            ),
+            con_leche_verdict(&exited(1, "", "con-leche: invalid: type mismatch")),
             Rejected
         );
-        assert_eq!(verdict(ConLeche, &exited(2, "", "")), Unsupported);
+        assert_eq!(con_leche_verdict(&exited(2, "", "")), Unsupported);
         let malformed = "con-leche: input.ndjson:2: expected ',' or '}' (byte 1)\n";
-        assert_eq!(verdict(ConLeche, &exited(3, "", malformed)), ParseError);
+        assert_eq!(con_leche_verdict(&exited(3, "", malformed)), ParseError);
         let killed = Record {
             outcome: Outcome::Signal,
             ..exited(0, "", "")
         };
-        assert_eq!(verdict(Official, &killed), Signal);
+        assert_eq!(CheckResult::from_run(&killed, lean_verdict).verdict, Signal);
     }
 
     #[test]
     fn leads_are_disagreements_or_unexplained_outcomes() {
-        let checked = |verdicts| Checked {
-            verdicts,
+        use Comparison::*;
+        let result = |verdict| CheckResult {
+            verdict,
+            seconds: 0.0,
+        };
+        let checked = |official, comparisons: &[(Comparison, Verdict)]| Checked {
+            official: result(official),
+            comparisons: comparisons.iter().map(|&(k, v)| (k, result(v))).collect(),
             kernel_error: None,
-            seconds: [0.0; 3],
             coverage: None,
         };
-        assert!(checked([Accepted; 3]).accepted());
-        assert!(!checked([Accepted; 3]).lead());
-        assert!(!checked([Rejected, Panic, Rejected]).lead());
-        assert!(checked([Rejected, Accepted, Rejected]).lead());
-        assert!(checked([Rejected, Panic, Timeout]).lead());
+        assert!(checked(Accepted, &[]).accepted());
+        assert!(!checked(Accepted, &[]).lead());
+        assert!(checked(Unknown, &[]).lead());
+        assert!(!checked(Accepted, &[(Nanoda, SetupError)]).lead());
+        assert!(!checked(SetupError, &[(Nanoda, Accepted)]).lead());
+        assert!(checked(Accepted, &[(ConLeche, Rejected)]).lead());
+        assert!(!checked(Rejected, &[(Nanoda, Panic), (ConLeche, Rejected)]).lead());
+        assert!(checked(Rejected, &[(Nanoda, Accepted), (ConLeche, Rejected)]).lead());
+        assert!(checked(Rejected, &[(Nanoda, Panic), (ConLeche, Timeout)]).lead());
     }
 }

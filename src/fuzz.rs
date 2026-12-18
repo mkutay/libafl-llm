@@ -1,8 +1,8 @@
 //! The LibAFL fuzzing loop.
 //!
 //! Each iteration takes the next corpus entry, picks one of its sites and an
-//! intent, asks the model for one replacement and checks a new export with all
-//! three checkers, recording the official kernel's region coverage. When the
+//! intent, asks the model for one replacement and checks a new export with the
+//! configured checkers, recording the official kernel's region coverage. When the
 //! corpus grows, exports that every checker accepts and that reach a kernel
 //! region no corpus entry reached join it. Acceptance disagreements and
 //! unexplained outcomes are objectives ("leads") and are checked twice more
@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use crate::{
     Result,
     arms::{Arm, Intent},
-    checkers::{Checked, CheckerSetup, Checkers, Verdict},
+    checkers::{Checked, Checkers, Comparison, Verdict},
     coverage::Tools,
     export::Graph,
     mutator::{Attempt, Journal, Local},
@@ -63,10 +63,8 @@ pub struct Config {
     pub controls: PathBuf,
     /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
     pub lean: PathBuf,
-    /// Nanoda's `nanoda_bin` at revision `7aa17cf`.
-    pub nanoda: PathBuf,
-    /// The `con-leche` executable at revision `b46cb0e`, run in verified mode.
-    pub con_leche: PathBuf,
+    /// Executables to compare with the official kernel.
+    pub comparisons: BTreeMap<Comparison, PathBuf>,
     /// The directory of the `llvm-profdata` and `llvm-cov` that match the
     /// Clang that built Lean.
     pub llvm: PathBuf,
@@ -111,7 +109,7 @@ struct RunRecord<'a> {
     ollama: &'a str,
     model_timeout_ms: u128,
     sampling: Sampling,
-    checkers: BTreeMap<&'static str, CheckerSetup<'a>>,
+    checkers: &'a Checkers,
     coverage: Tools,
     checker_timeout_ms: u128,
     version: &'static str,
@@ -122,7 +120,7 @@ struct RunRecord<'a> {
 struct Lead<'a> {
     request: usize,
     mutant: String,
-    checked: Option<&'a Checked>,
+    checked: &'a Checked,
     repeats: [Checked; 2],
     reproduced: bool,
 }
@@ -158,8 +156,7 @@ pub fn run_with_model(
     let controls = seed::load(&config.controls, "")?;
     let checkers = Checkers::new(
         &config.lean,
-        &config.nanoda,
-        &config.con_leche,
+        &config.comparisons,
         &config.llvm,
         config.timeout,
     )?;
@@ -182,7 +179,7 @@ pub fn run_with_model(
         ollama: &config.ollama,
         model_timeout_ms: config.model_timeout.as_millis(),
         sampling: config.sampling,
-        checkers: checkers.describe()?,
+        checkers: &checkers,
         coverage: checkers.profiler.describe()?,
         checker_timeout_ms: config.timeout.as_millis(),
         version: env!("CARGO_PKG_VERSION"),
@@ -323,16 +320,19 @@ fn recheck<'a>(bytes: &[u8], attempts: &'a [Attempt], executor: &Kernels) -> Res
         .iter()
         .find(|attempt| attempt.mutant.as_deref() == Some(mutant.as_str()))
         .ok_or("a lead has no attempt")?;
+    let checked = attempt
+        .checked
+        .as_ref()
+        .ok_or("a lead has no checker results")?;
     let repeats = [
         executor.checkers.check(bytes, &executor.work)?,
         executor.checkers.check(bytes, &executor.work)?,
     ];
-    let first = attempt.checked.as_ref().map(|checked| checked.verdicts);
     Ok(Lead {
         request: attempt.request,
         mutant,
-        checked: attempt.checked.as_ref(),
-        reproduced: repeats.iter().all(|r| Some(r.verdicts) == first),
+        checked,
+        reproduced: repeats.iter().all(|r| r.verdicts().eq(checked.verdicts())),
         repeats,
     })
 }
@@ -348,9 +348,8 @@ fn validate_checkers(
     for fixture in fixtures {
         let checked = checkers.check(&fixture.bytes, work)?;
         sound &= checked
-            .verdicts
-            .iter()
-            .all(|v| matches!(v, Verdict::Rejected | Verdict::Panic));
+            .verdicts()
+            .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
         controls.push(json!({"name": fixture.name, "sha256": fixture.sha256, "checked": checked}));
     }
     // A valid header followed by a broken row must be a parse error everywhere.
@@ -363,7 +362,7 @@ fn validate_checkers(
         .unwrap_or_default();
     let malformed = [header, b"\n{\n".as_slice()].concat();
     let checked = checkers.check(&malformed, work)?;
-    sound &= checked.verdicts.iter().all(|v| *v == Verdict::ParseError);
+    sound &= checked.verdicts().all(|(_, v)| v == Verdict::ParseError);
     controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
     if !sound {
         return Err("an oracle control was not refused as expected; see calibration.json".into());
@@ -452,7 +451,7 @@ pub(crate) fn failure(error: impl ToString) -> Error {
     Error::unknown(error.to_string())
 }
 
-/// Runs the three checkers on each input.
+/// Runs the configured checkers on each input.
 struct Kernels {
     checkers: Checkers,
     work: PathBuf,
@@ -485,9 +484,9 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for Kernels {
             .checkers
             .check(input.as_ref(), &self.work)
             .map_err(failure)?;
-        let exit = if checked.verdicts.contains(&Verdict::Timeout) {
+        let exit = if checked.verdicts().any(|(_, v)| v == Verdict::Timeout) {
             ExitKind::Timeout
-        } else if checked.verdicts.contains(&Verdict::Signal) {
+        } else if checked.verdicts().any(|(_, v)| v == Verdict::Signal) {
             ExitKind::Crash
         } else {
             ExitKind::Ok

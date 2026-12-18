@@ -21,7 +21,7 @@ Each request carries an _intent_ that sets the goal and the measure of success.
 
 ## How it works
 
-1. **Calibrate.** Negative controls and a malformed export test the checker setup first. The walker looks for editable sites in the first copy of each distinct export by SHA-256. All three checkers must accept a candidate with a site before it joins the initial corpus. The runner prints the selected and admitted seed counts before the first model request.
+1. **Calibrate.** Negative controls and a malformed export test the checker setup first. The walker looks for editable sites in the first copy of each distinct export by SHA-256. All configured checkers must accept a candidate with a site before it joins the initial corpus. The runner prints the selected and admitted seed counts before the first model request.
 2. **Pick a site.** For the next corpus entry, the walker lists its _sites_: subterms of the value whose type is known from an annotation, a visible function domain or inference. A site is a path from the value, the binders in scope and the expected type.
 3. **Request.** The request takes one site uniformly, an intent and a request seed.
 4. **Replace.** Prompts print terms in a Lean-like notation, and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
@@ -81,6 +81,8 @@ The six [negative controls](arena/corpus/inputs/controls.json) stay fixed when y
 
 `--intents` is the list requests draw from uniformly, so repeating an intent weights it (`same,near,near,boundary,cost`). To compare `--arm minimal` and `--arm typed`, keep the same input files, `--group`, `--seed`, `--intents` and `--requests`, and set `--grow false`. Both arms then get the same parents, sites, intents and request seeds.
 
+The CLI requires both comparison checkers. In the Rust API, `fuzz::Config::comparisons` maps each `checkers::Comparison` to its executable path. Include `Nanoda`, `ConLeche`, both, or neither. Official Lean always runs and supplies coverage.
+
 Each model request uses its request seed and a JSON schema for the reply. The defaults are `--temperature 0.7`, `--top-p 0.9`, `--num-ctx 8192` context tokens and `--num-predict 512` output tokens. Set `--model-timeout-ms` for Ollama requests (default 300,000 ms) and `--timeout-ms` for checker processes (default 10,000 ms).
 
 ## Output
@@ -97,13 +99,15 @@ Each model request uses its request seed and a JSON schema for the reply. The de
 
 Each attempt records `tokens` as `[prompt_tokens, output_tokens]` or `null` when either count is missing. The summary totals complete pairs and counts model requests without a pair in `requests_missing_tokens`.
 
+Each `checked` record pairs the verdict and elapsed seconds under `official` and under each name in `comparisons`. The summary counts combinations such as `official=Rejected/nanoda=Panic/con-leche=Rejected`. A lead reproduces when each named verdict matches on both repeats. Timing can vary.
+
 ## Limits
 
 - **Sites.** Only the value of the last definition, theorem or opaque constant is edited. Types come from annotations, visible function domains and partial inference that never unfolds definitions, so some subterms have no site. A walk takes at most 128 sites.
 - **Model.** The prompt does not list the environment's constants, so the model knows only those in the subterm and, for `typed`, its context. Binder names are dropped, as the kernel ignores them.
 - **Coverage.** Only the official kernel is measured, not Nanoda or con-leche. Regions include kernel code called by the export parser, not only by checking. A rejected run's coverage ends at the rejected declaration, so error printing is excluded. A run stopped at its deadline leaves no complete profile, so it neither adds regions nor admits an export.
 - **Processes.** Each checker process has a deadline (10 s by default, `--timeout-ms`). Output size and descendant processes are not bounded.
-- **Verdicts.** Acceptance, typed rejection, parse error, unsupported input, Nanoda panic (how Nanoda refuses an ill-typed term), signal, timeout and unknown outcomes stay distinct, but a Nanoda panic while parsing is not told apart from one while checking. A lead is not by itself a kernel bug, and agreement does not prove soundness. Lean 4.36.0's level normalisation misses that `imax 1 (u+1)` equals `u+1` (fixed upstream after 4.36.0), so such mutants are known leads. con-leche treats theorem bodies as opaque, so it rejects a mutant that the official kernel accepts only by unfolding a theorem.
+- **Verdicts.** Acceptance, typed rejection, parse error, setup error, unsupported input, Nanoda panic, signal, timeout and unknown outcomes stay distinct. A setup error supplies no acceptance verdict. Nanoda can panic while parsing or checking. A lead alone does not establish a kernel bug, and agreement does not prove soundness. Lean 4.36.0's level normalisation misses that `imax 1 (u+1)` equals `u+1` (fixed upstream after 4.36.0), so such mutants are known leads. con-leche treats theorem bodies as opaque, so it rejects a mutant that the official kernel accepts only by unfolding a theorem.
 - **Labels.** Arena's expected outcomes apply only to the original exports. A mutant's verdict is unknown until it is observed.
 
 ## Development

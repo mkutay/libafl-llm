@@ -4,7 +4,7 @@ The [Lean Kernel Arena contributors](https://github.com/leanprover/lean-kernel-a
 
 [The published bundle](corpus/inputs/) contains 238 exports. Each list pins a revision and a SHA-256 hash for each file.
 
-- [seeds.json](corpus/inputs/seeds.json) selects 122 candidates, including 90 tutorials. Arena expects acceptance, the export format is 3.1.0 and there are no axiom declarations. Calibration still requires an editable site and acceptance by all three checkers.
+- [seeds.json](corpus/inputs/seeds.json) selects 122 candidates, including 90 tutorials. Arena expects acceptance, the export format is 3.1.0 and there are no axiom declarations. Calibration still requires an editable site and acceptance by all configured checkers.
 - [controls.json](corpus/inputs/controls.json) selects six rejection fixtures independently of the seeds.
 - [provenance.json](corpus/provenance.json) records the hashes of the two downloads and Arena's expectations for the original exports. Mutants have no expected verdict.
 

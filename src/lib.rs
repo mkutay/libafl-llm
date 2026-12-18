@@ -2,8 +2,8 @@
 //!
 //! A LibAFL loop asks a local Ollama model to replace one subterm of an
 //! exported Lean declaration per request. It checks every new export with
-//! the official Lean kernel, Nanoda and con-leche, and measures the official
-//! kernel's region coverage and work.
+//! the official Lean kernel and the configured comparison checkers, and
+//! measures the official kernel's region coverage and work.
 //!
 //! - [`export`] reads exports into typed rows and edits them; [`term`] is the
 //!   tree form of a replacement and [`text`] its notation.

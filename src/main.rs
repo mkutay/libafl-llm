@@ -9,6 +9,7 @@ use clap::{ArgAction, Args, CommandFactory, Parser, builder::ArgPredicate};
 use libafl_llm::{
     Result,
     arms::{Arm, Intent},
+    checkers::Comparison,
     fuzz::{self, Config},
     mutator::Disposition,
     ollama::Sampling,
@@ -121,8 +122,11 @@ fn run() -> Result<()> {
     let summary = fuzz::run(&Config {
         arm: args.arm,
         lean: args.lean,
-        nanoda: args.nanoda,
-        con_leche: args.con_leche,
+        comparisons: [
+            (Comparison::Nanoda, args.nanoda),
+            (Comparison::ConLeche, args.con_leche),
+        ]
+        .into(),
         llvm: args.llvm,
         output: args.output,
         seeds: args

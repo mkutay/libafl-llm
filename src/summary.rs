@@ -33,7 +33,7 @@ pub struct Summary {
 pub struct Totals {
     pub requests: usize,
     pub dispositions: BTreeMap<Disposition, usize>,
-    /// Counts of verdict triples, such as `Accepted/Accepted/Accepted`.
+    /// Counts of verdict combinations, labelled by checker name.
     pub verdicts: BTreeMap<String, usize>,
     pub kernel_errors: BTreeMap<String, usize>,
     pub admitted: usize,
@@ -101,20 +101,24 @@ pub(crate) fn totals(
             continue;
         };
         let names = checked
-            .verdicts
-            .map(|verdict| format!("{verdict:?}"))
+            .verdicts()
+            .map(|(name, verdict)| format!("{name}={verdict:?}"))
+            .collect::<Vec<_>>()
             .join("/");
         *verdicts.entry(names).or_insert(0) += 1;
         if let Some(error) = &checked.kernel_error {
             *kernel_errors.entry(error.clone()).or_insert(0) += 1;
         }
-        checker_seconds += checked.seconds.iter().sum::<f64>();
-        seconds.push(checked.seconds[0]);
-        timeouts += usize::from(checked.verdicts[0] == Verdict::Timeout);
+        checker_seconds += checked
+            .results()
+            .map(|(_, result)| result.seconds)
+            .sum::<f64>();
+        seconds.push(checked.official.seconds);
+        timeouts += usize::from(checked.official.verdict == Verdict::Timeout);
         match &checked.coverage {
             Some(coverage) if coverage.complete => {
                 executions.push(coverage.executions);
-                if checked.verdicts[0] == Verdict::Accepted {
+                if checked.official.verdict == Verdict::Accepted {
                     accepted.extend(&coverage.regions);
                 }
                 reached.extend(&coverage.regions);

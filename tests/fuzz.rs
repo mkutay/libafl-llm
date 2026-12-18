@@ -10,6 +10,7 @@ use std::{
 
 use libafl_llm::{
     arms::{Arm, Intent},
+    checkers::{Checked, Comparison, Verdict},
     fuzz::{self, Config},
     ollama::{Reply, Sampling},
     sha256,
@@ -141,8 +142,11 @@ fn config(root: &Path, seeds: &[String], arm: Arm, requests: u64, grow: bool) ->
         group: "seed-".into(),
         controls,
         lean,
-        nanoda,
-        con_leche,
+        comparisons: [
+            (Comparison::Nanoda, nanoda),
+            (Comparison::ConLeche, con_leche),
+        ]
+        .into(),
         llvm,
         output: root.join("runs/run"),
         arm,
@@ -212,7 +216,10 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(summary["dispositions"], dispositions);
     assert_eq!(
         summary["verdicts"],
-        json!({"Accepted/Accepted/Accepted": 1, "Rejected/Accepted/Rejected": 1})
+        json!({
+            "official=Accepted/nanoda=Accepted/con-leche=Accepted": 1,
+            "official=Rejected/nanoda=Accepted/con-leche=Rejected": 1
+        })
     );
     assert_eq!(
         summary["kernel_errors"],
@@ -328,7 +335,43 @@ fn every_model_request_is_accounted_for() {
         json!(["type_checker.cpp", "check", [2, 1, 2, 9]])
     );
     assert_eq!(attempts[0]["checked"]["coverage"]["regions"], json!([0, 1]));
+    let disagreement = &attempts[1]["checked"];
+    assert_eq!(disagreement["official"]["verdict"], "rejected");
+    assert_eq!(disagreement["comparisons"]["nanoda"]["verdict"], "accepted");
+    assert_eq!(
+        disagreement["comparisons"]["con-leche"]["verdict"],
+        "rejected"
+    );
     assert!(!config.output.join("work").exists());
+}
+
+#[test]
+fn only_configured_comparisons_participate() {
+    for with_nanoda in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(root.path(), &[one_site()], Arm::Typed, 1, false);
+        config
+            .comparisons
+            .retain(|&kind, _| with_nanoda && kind == Comparison::Nanoda);
+        let summary = fuzz::run_with_model(
+            &config,
+            || Ok("stub".into()),
+            |_, _| Ok(reply(r#"{"replacement": "let x : Type := Prop; x"}"#)),
+        )
+        .unwrap();
+        let run = read_json(config.output.join("run.json"));
+        assert_eq!(
+            run["checkers"].as_object().unwrap().len(),
+            1 + config.comparisons.len()
+        );
+        let mut attempts = lines(&config.output.join("attempts.jsonl"));
+        let checked: Checked = serde_json::from_value(attempts[0]["checked"].take()).unwrap();
+        assert_eq!(checked.official.verdict, Verdict::Rejected);
+        assert!(checked.comparisons.keys().eq(config.comparisons.keys()));
+        assert_eq!(summary.reproduced_leads, usize::from(with_nanoda));
+        let seconds = summary.totals.cost.official_seconds_max.unwrap();
+        assert!((seconds - checked.official.seconds).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -389,7 +432,10 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
         |_, _| Ok(reply(replies.next().unwrap())),
     )
     .unwrap();
-    assert_eq!(summary.totals.verdicts["Accepted/Accepted/Accepted"], 2);
+    assert_eq!(
+        summary.totals.verdicts["official=Accepted/nanoda=Accepted/con-leche=Accepted"],
+        2
+    );
     assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts[1]["admitted"], true);
@@ -400,7 +446,7 @@ fn the_bundled_nanoda_is_rejected_before_calibration() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[one_site()], Arm::Typed, 1, false);
     script(
-        &config.nanoda,
+        &config.comparisons[&Comparison::Nanoda],
         r#"[ "$1" = --help ] || exit 3
 echo 'nanoda_bin 0.4.17'"#,
     );
