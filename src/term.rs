@@ -57,7 +57,7 @@ impl Level {
     }
 
     /// `max a b` with the simplifications of Lean's `mk_max`.
-    pub(crate) fn simplified_max(a: Self, b: Self) -> Self {
+    fn simplified_max(a: Self, b: Self) -> Self {
         let contains = |l: &Self, x: &Self| matches!(l, Self::Max(p, q) if **p == *x || **q == *x);
         if a == Self::Zero || contains(&b, &a) {
             return b;
@@ -75,7 +75,7 @@ impl Level {
     }
 
     /// Whether the level is at least 1 for every value of its parameters.
-    pub(crate) fn positive(&self) -> bool {
+    fn positive(&self) -> bool {
         match self {
             Self::Zero | Self::Param(_) => false,
             Self::Succ(_) => true,
@@ -149,48 +149,6 @@ impl Term {
         Self::App(Box::new(function), Box::new(argument))
     }
 
-    /// `fun (x : ty) => body`.
-    pub fn lam(ty: Self, body: Self) -> Self {
-        Self::Lam(Binder {
-            name: Name::default(),
-            info: BinderInfo::Default,
-            ty: Box::new(ty),
-            body: Box::new(body),
-        })
-    }
-
-    /// `(fun (x : ty) => x) value`: the value through a beta redex.
-    pub fn identity(ty: Self, value: Self) -> Self {
-        Self::app(Self::lam(ty, Self::Bvar(0)), value)
-    }
-
-    /// `let x : ty := value; x`: the value through a `let`.
-    pub fn binding(ty: Self, value: Self) -> Self {
-        Self::Let(Let {
-            name: Name::default(),
-            ty: Box::new(ty),
-            value: Box::new(value),
-            body: Box::new(Self::Bvar(0)),
-            nondep: false,
-        })
-    }
-
-    /// Each direct subterm and the number of binders entered on the way to it.
-    pub(crate) fn children_mut(&mut self) -> impl Iterator<Item = (&mut Self, u64)> {
-        let children: [Option<(&mut Self, u64)>; 3] = match self {
-            Self::App(function, argument) => [Some((function, 0)), Some((argument, 0)), None],
-            Self::Lam(b) | Self::Pi(b) => [Some((&mut b.ty, 0)), Some((&mut b.body, 1)), None],
-            Self::Let(l) => [
-                Some((&mut l.ty, 0)),
-                Some((&mut l.value, 0)),
-                Some((&mut l.body, 1)),
-            ],
-            Self::Proj(_, _, value) => [Some((value, 0)), None, None],
-            _ => [None, None, None],
-        };
-        children.into_iter().flatten()
-    }
-
     /// Whether this term refers to the binder at `index`.
     pub(crate) fn uses(&self, index: u64) -> bool {
         match self {
@@ -208,12 +166,28 @@ impl Term {
     pub fn anonymous(mut self) -> Self {
         fn clear(term: &mut Term) {
             match term {
-                Term::Lam(b) | Term::Pi(b) => b.name = Name::default(),
-                Term::Let(l) => l.name = Name::default(),
-                _ => {}
-            }
-            for (child, _) in term.children_mut() {
-                clear(child);
+                Term::App(function, argument) => {
+                    clear(function);
+                    clear(argument);
+                }
+                Term::Lam(b) | Term::Pi(b) => {
+                    b.name = Name::default();
+                    clear(&mut b.ty);
+                    clear(&mut b.body);
+                }
+                Term::Let(l) => {
+                    l.name = Name::default();
+                    clear(&mut l.ty);
+                    clear(&mut l.value);
+                    clear(&mut l.body);
+                }
+                Term::Proj(_, _, value) => clear(value),
+                Term::Bvar(_)
+                | Term::Sort(_)
+                | Term::Const(..)
+                | Term::Nat(_)
+                | Term::Str(_)
+                | Term::Row(_) => {}
             }
         }
         clear(&mut self);
@@ -239,7 +213,7 @@ impl Budget {
         }
     }
 
-    /// Enough to copy a subterm or a definition's value whole.
+    /// Allow larger universe levels when rendering expressions for the model.
     pub(crate) fn large() -> Self {
         Self {
             remaining: 16_384,
@@ -351,6 +325,15 @@ impl Substitution<'_> {
 mod tests {
     use super::*;
     use crate::text::parse;
+
+    #[test]
+    fn anonymising_nested_binders_preserves_outer_references() {
+        let anonymous = |text| parse(text).unwrap().anonymous();
+        let term = anonymous("(let f : ∀ (a : Pair), Pair := fun (b : Pair) => b; f #0 : Pair).1");
+        let renamed = "(let g : ∀ (x : Pair), Pair := fun (y : Pair) => y; g #0 : Pair).1";
+        assert_eq!(term, anonymous(renamed));
+        assert_ne!(term, anonymous(&renamed.replace("#0", "#1")));
+    }
 
     #[test]
     fn substitution_lifts_values_under_binders() {

@@ -48,7 +48,7 @@ pub fn sites(graph: &Graph) -> Result<Vec<Site>> {
 
 /// The type of expression `id` under binders whose types are these
 /// expressions, innermost last.
-pub(crate) fn infer(graph: &Graph, id: u64, binders: &[u64], budget: &mut Budget) -> Option<Term> {
+fn infer(graph: &Graph, id: u64, binders: &[u64], budget: &mut Budget) -> Option<Term> {
     budget.visit(|budget| {
         let under = |domain| [binders, &[domain]].concat();
         match graph.expr(id).ok()? {

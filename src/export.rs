@@ -624,11 +624,6 @@ impl Graph {
         })
     }
 
-    /// The expression with this id as a term, if it is small enough to copy whole.
-    pub fn term(&self, id: u64) -> Option<Term> {
-        self.decode(id, &mut Budget::large())
-    }
-
     /// The expression at `path` from the last declaration's value.
     pub fn subterm(&self, path: &[Step]) -> Result<u64> {
         path.iter().try_fold(self.value(), |id, step| {
@@ -652,46 +647,23 @@ impl Graph {
         Ok(binders)
     }
 
-    /// The head of application `id` and its arguments in order.
-    pub fn spine(&self, mut id: u64) -> Result<(u64, Vec<u64>)> {
-        let mut arguments = Vec::new();
-        while let Expr::App { function, arg } = self.expr(id)? {
-            arguments.push(*arg);
-            id = *function;
-        }
-        arguments.reverse();
-        Ok((id, arguments))
-    }
-
-    pub(crate) fn constant(&self, name: &Name) -> Option<&Constant> {
-        self.constants.get(&self.find_name(name)?)
-    }
-
     /// The constant whose name has this id.
     pub(crate) fn constant_named(&self, id: u64) -> Option<&Constant> {
         self.constants.get(&id)
     }
 
+    fn constant_id(&self, name: &Name) -> Option<u64> {
+        self.find_name(name)
+            .filter(|id| self.constants.contains_key(id))
+    }
+
     pub fn is_constant(&self, name: &Name) -> bool {
-        self.constant(name).is_some()
+        self.constant_id(name).is_some()
     }
 
     /// The names of these name ids.
     pub fn names(&self, ids: &[u64]) -> Vec<Name> {
         ids.iter().map(|id| self.name(*id)).collect()
-    }
-
-    /// Every declared constant with its number of universe parameters.
-    pub fn environment(&self) -> Vec<(Name, usize)> {
-        let constants = self.constants.iter();
-        constants
-            .map(|(id, constant)| (self.name(*id), constant.level_params.len()))
-            .collect()
-    }
-
-    /// The universe parameters of the last declaration.
-    pub fn universes(&self) -> Vec<Name> {
-        self.names(&self.last.level_params)
     }
 
     /// The name ids of the constants used by the expressions reachable from
@@ -724,6 +696,10 @@ impl Graph {
 
     /// Adds `term` under `inner` binders of its own inside the place.
     fn place(&mut self, term: &Term, depth: u64, inner: u64) -> Result<u64> {
+        let constant = |name: &Name| {
+            self.constant_id(name)
+                .ok_or_else(|| OutOfScope(format!("unknown constant {name}")))
+        };
         let row = match term {
             Term::Bvar(index) if *index < depth + inner => Expr::Bvar(*index),
             Term::Bvar(_) => return Err(OutOfScope("a variable is out of scope".into()).into()),
@@ -732,7 +708,7 @@ impl Graph {
             Term::Row(_) => return Err("an existing expression is placed under a binder".into()),
             Term::Sort(level) => Expr::Sort(self.insert_level(level)?),
             Term::Const(name, levels) => Expr::Const {
-                name: self.constant_id(name)?,
+                name: constant(name)?,
                 us: levels
                     .iter()
                     .map(|level| self.insert_level(level))
@@ -765,7 +741,7 @@ impl Graph {
             Term::Nat(digits) => Expr::NatVal(digits.clone()),
             Term::Str(text) => Expr::StrVal(text.clone()),
             Term::Proj(structure, idx, value) => Expr::Proj {
-                structure: self.constant_id(structure)?,
+                structure: constant(structure)?,
                 idx: *idx,
                 value: self.place(value, depth, inner)?,
             },
@@ -826,13 +802,6 @@ impl Graph {
             }
             Ok(id)
         })
-    }
-
-    /// The name id of a declared constant.
-    fn constant_id(&self, name: &Name) -> Result<u64> {
-        self.find_name(name)
-            .filter(|id| self.constants.contains_key(id))
-            .ok_or_else(|| OutOfScope(format!("unknown constant {name}")).into())
     }
 
     fn find_name(&self, name: &Name) -> Option<u64> {
@@ -919,6 +888,15 @@ pub(crate) mod tests {
         ])
     }
 
+    fn lambda(ty: Term, body: Term) -> Term {
+        Term::Lam(Binder {
+            name: Name::default(),
+            info: BinderInfo::Default,
+            ty: Box::new(ty),
+            body: Box::new(body),
+        })
+    }
+
     fn edit(graph: &Graph, path: &[Step], depth: u64, term: &Term) -> Result<Option<Vec<u8>>> {
         let mut graph = graph.clone();
         let new = graph.insert(term, depth)?;
@@ -971,7 +949,7 @@ pub(crate) mod tests {
     fn edits_append_rows_and_keep_the_prefix_type_and_scope() {
         let graph = identity();
         let path = [Step::LamBody, Step::LamBody];
-        let wrapper = Term::identity(Term::Bvar(1), Term::Row(1));
+        let wrapper = Term::app(lambda(Term::Bvar(1), Term::Bvar(0)), Term::Row(1));
         let edited = edit(&graph, &path, 2, &wrapper).unwrap().unwrap();
         assert!(edited.starts_with(&graph.prefix));
         let edited = Graph::parse(&edited).unwrap();
@@ -1002,7 +980,7 @@ pub(crate) mod tests {
         let renamed = text::parse("fun (b : #0) => b").unwrap();
         assert_eq!(edit(&graph, &[Step::LamBody], 1, &renamed).unwrap(), None);
         assert!(edit(&graph, &inner, 2, &Term::Bvar(2)).is_err());
-        let row_under_binder = Term::lam(Term::Bvar(0), Term::Row(1));
+        let row_under_binder = lambda(Term::Bvar(0), Term::Row(1));
         assert!(edit(&graph, &inner, 2, &row_under_binder).is_err());
     }
 
@@ -1067,9 +1045,9 @@ pub(crate) mod tests {
             let Ok(graph) = Graph::parse(&seed.bytes) else {
                 continue;
             };
-            for site in typing::sites(&graph).unwrap().iter().take(4) {
+            for site in typing::sites(&graph).unwrap().into_iter().take(4) {
                 let original = graph.subterm(&site.path).unwrap();
-                let wrapper = Term::identity(site.ty.clone(), Term::Row(original));
+                let wrapper = Term::app(lambda(site.ty, Term::Bvar(0)), Term::Row(original));
                 let bytes = edit(&graph, &site.path, site.depth.into(), &wrapper).unwrap();
                 let parsed = Graph::parse(&bytes.unwrap()).unwrap();
                 assert_eq!(parsed.ty(), graph.ty(), "{}", seed.name);
