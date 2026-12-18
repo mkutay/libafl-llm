@@ -89,17 +89,19 @@ Each model request uses its request seed and a JSON schema for the reply. The de
 
 `--output` must be a new directory. It receives:
 
-- `run.json` records the seed and control paths and manifest revisions, run settings, the model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
+- `run.json` records the output `schema_version`, seed and control paths and revisions, settings, model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
 - `calibration.json` records the names and SHA-256 hashes of seeds and controls in order. Checked inputs have verdicts and coverage. For skipped seeds, `skipped.reason` is `duplicate`, `parse_error`, `unsupported_declaration`, `traversal_error` or `no_sites`. Parsing and traversal errors include a diagnostic in `skipped.detail`.
 - `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.
 - `leads.json`: the leads with their two repeat checks.
-- `summary.json`: totals for the run and for each intent: dispositions, verdicts, kernel errors, the measures above, tokens and time, plus the run's leads and final corpus size.
+- `summary.json` totals dispositions, verdicts, new regions, partial profiles, official timeouts, tokens and time for the whole run and for each observed intent. It records the region catalog and baseline counts, lead counts and final corpus size once for the run.
 
 Each attempt records `tokens` as `[prompt_tokens, output_tokens]` or `null` when either count is missing. The summary totals complete pairs and counts model requests without a pair in `requests_missing_tokens`.
 
 Each `checked` record pairs the verdict and elapsed seconds under `official` and under each name in `comparisons`. The summary counts combinations such as `official=Rejected/nanoda=Panic/con-leche=Rejected`. A lead reproduces when each named verdict matches on both repeats. Timing can vary.
+
+Run `python3 analyze.py runs/typed` to derive kernel error counts and the median and maximum official checker time and kernel work from the attempts. The reader supports schema version 2 and older runs, including the positional checker results in the held-out comparison.
 
 ## Limits
 

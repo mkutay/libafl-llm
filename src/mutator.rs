@@ -44,7 +44,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
-    /// No usable reply: a transport or HTTP error, or a truncated reply.
+    /// No usable reply, including transport errors and incomplete replies.
     Failed,
     /// The reply is not a replacement in JSON, or the term does not parse.
     Invalid,
@@ -95,6 +95,12 @@ impl Attempt {
         self.tokens = reply.tokens();
         let truncated = reply.truncated();
         let text = self.reply.insert(reply.text);
+        if !reply.done {
+            return self.refuse(
+                Disposition::Failed,
+                "the model returned an incomplete reply",
+            );
+        }
         if truncated {
             return self.refuse(Disposition::Failed, "the reply reached the token limit");
         }

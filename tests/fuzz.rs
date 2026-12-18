@@ -194,8 +194,12 @@ fn every_model_request_is_accounted_for() {
             prompt_tokens: None,
             ..reply("partial")
         }),
+        Ok(Reply {
+            done: false,
+            ..reply(r#"{"replacement": "let x : Type := Prop; x"}"#)
+        }),
     ];
-    let config = config(root.path(), &[one_site()], Arm::Typed, 8, false);
+    let config = config(root.path(), &[one_site()], Arm::Typed, 9, false);
     let mut requests = Vec::new();
     let mut replies = replies.into_iter();
     let summary = fuzz::run_with_model(
@@ -207,12 +211,12 @@ fn every_model_request_is_accounted_for() {
         },
     )
     .unwrap();
-    assert_eq!(summary.totals.prompt_tokens, 60);
-    assert_eq!(summary.totals.output_tokens, 18);
+    assert_eq!(summary.totals.prompt_tokens, 70);
+    assert_eq!(summary.totals.output_tokens, 21);
     assert_eq!(summary.totals.requests_missing_tokens, 2);
     assert!(summary.model_unchanged);
     let summary = serde_json::to_value(summary).unwrap();
-    let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 2, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
+    let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 3, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
     assert_eq!(summary["dispositions"], dispositions);
     assert_eq!(
         summary["verdicts"],
@@ -222,22 +226,18 @@ fn every_model_request_is_accounted_for() {
         })
     );
     assert_eq!(
-        summary["kernel_errors"],
-        json!({"(kernel) type mismatch": 1})
-    );
-    assert_eq!(
         (summary["admitted"].as_u64(), summary["corpus"].as_u64()),
         (Some(0), Some(1))
     );
     // The seed reaches one region; the accepted wrapper adds `app` and the
     // rejected let `letE`. The seventh reply differs from the first only in a
     // binder name, so it makes the same mutant.
-    let coverage = json!({"kernel_regions": 3, "reporting_regions": 0, "seed_regions": 1, "new_regions": 1, "new_checking_regions": 2, "partial_runs": 0});
+    assert_eq!(summary["kernel_regions"], 3);
+    assert_eq!(summary["reporting_regions"], 0);
+    assert_eq!(summary["seed_regions"], 1);
+    let coverage = json!({"new_regions": 1, "new_checking_regions": 2, "partial_runs": 0});
     assert_eq!(summary["coverage"], coverage);
-    assert_eq!(summary["cost"]["official_timeouts"], 0);
-    assert!(summary["cost"]["official_seconds_max"].as_f64().unwrap() >= 0.0);
-    // Every run executes the first region once; `app` and `letE` add one each.
-    assert_eq!(summary["cost"]["kernel_executions_max"], 2);
+    assert_eq!(summary["official_timeouts"], 0);
     assert_eq!(
         (
             summary["leads"].as_u64(),
@@ -246,8 +246,9 @@ fn every_model_request_is_accounted_for() {
         (Some(1), Some(1))
     );
     let attempts = lines(&config.output.join("attempts.jsonl"));
-    assert_eq!(attempts.len(), 8);
+    assert_eq!(attempts.len(), 9);
     let run = read_json(config.output.join("run.json"));
+    assert_eq!(run["schema_version"], 2);
     assert_eq!(run["seeds"], json!(config.seeds));
     assert_eq!(run["group"], config.group);
     assert_eq!(run["controls"], json!(config.controls));
@@ -255,7 +256,7 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(run["ollama"], config.ollama);
     assert_eq!(run["model_timeout_ms"], 15_000);
     assert_eq!(run["checker_timeout_ms"], 5_000);
-    assert_eq!(run["requests"], 8);
+    assert_eq!(run["requests"], 9);
     assert_eq!(
         run["sampling"],
         json!({"temperature": 0.2, "top_p": 0.8, "num_ctx": 4096, "num_predict": 256})
@@ -299,6 +300,16 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(attempts[7]["error"], "the reply reached the token limit");
     assert_eq!(attempts[7]["reply"], "partial");
     assert_eq!(attempts[7]["tokens"], Value::Null);
+    assert_eq!(
+        attempts[8]["error"],
+        "the model returned an incomplete reply"
+    );
+    assert_eq!(
+        attempts[8]["reply"],
+        r#"{"replacement": "let x : Type := Prop; x"}"#
+    );
+    assert_eq!(attempts[8]["tokens"], json!([10, 3]));
+    assert_eq!(attempts[8]["checked"], Value::Null);
     assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
     assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) Prop");
     assert_eq!(attempts[4]["error"], "unknown constant List.nil");
@@ -335,7 +346,9 @@ fn every_model_request_is_accounted_for() {
         json!(["type_checker.cpp", "check", [2, 1, 2, 9]])
     );
     assert_eq!(attempts[0]["checked"]["coverage"]["regions"], json!([0, 1]));
+    assert_eq!(attempts[0]["checked"]["coverage"]["executions"], 2);
     let disagreement = &attempts[1]["checked"];
+    assert_eq!(disagreement["kernel_error"], "(kernel) type mismatch");
     assert_eq!(disagreement["official"]["verdict"], "rejected");
     assert_eq!(disagreement["comparisons"]["nanoda"]["verdict"], "accepted");
     assert_eq!(
@@ -369,8 +382,9 @@ fn only_configured_comparisons_participate() {
         assert_eq!(checked.official.verdict, Verdict::Rejected);
         assert!(checked.comparisons.keys().eq(config.comparisons.keys()));
         assert_eq!(summary.reproduced_leads, usize::from(with_nanoda));
-        let seconds = summary.totals.cost.official_seconds_max.unwrap();
-        assert!((seconds - checked.official.seconds).abs() < 1e-9);
+        let seconds: f64 = checked.results().map(|(_, result)| result.seconds).sum();
+        assert!((summary.totals.checker_seconds - seconds).abs() < 1e-9);
+        assert_eq!(summary.intents.len(), 1);
     }
 }
 
@@ -486,7 +500,7 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         let root = tempfile::tempdir().unwrap();
         let seeds = [one_site(), identity()];
         let mut config = config(root.path(), &seeds, arm, 8, false);
-        config.intents = vec![Intent::Same, Intent::Cost];
+        config.intents = vec![Intent::Same, Intent::Cost, Intent::Cost];
         let summary = fuzz::run_with_model(
             &config,
             || Ok("stub".into()),

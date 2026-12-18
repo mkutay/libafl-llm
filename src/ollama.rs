@@ -87,7 +87,7 @@ impl Ollama {
         model_digest(response, &self.model)
     }
 
-    /// Generates one JSON replacement with the request's seed.
+    /// Request one JSON replacement and read the response, even if incomplete.
     pub fn generate(&self, prompt: &str, seed: u32) -> Result<Reply> {
         let request = json!({
             "model": self.model,
@@ -108,11 +108,7 @@ impl Ollama {
             },
         });
         let url = format!("{}/api/generate", self.base);
-        let reply: Reply = read(self.agent.post(url).send_json(request)?)?;
-        if !reply.done {
-            return Err("Ollama returned no complete reply".into());
-        }
-        Ok(reply)
+        read(self.agent.post(url).send_json(request)?)
     }
 }
 

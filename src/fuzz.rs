@@ -50,7 +50,7 @@ use crate::{
     ollama::{Ollama, Reply, Sampling},
     seed::{self, Seed},
     sha256,
-    summary::{Summary, totals},
+    summary::{Lead, Summary},
     typing::sites,
 };
 
@@ -94,6 +94,7 @@ pub struct Config {
 /// `run.json`: the configuration and every program the run used.
 #[derive(Serialize)]
 struct RunRecord<'a> {
+    schema_version: u32,
     arm: Arm,
     intents: &'a [Intent],
     requests: NonZeroU64,
@@ -113,16 +114,6 @@ struct RunRecord<'a> {
     coverage: Tools,
     checker_timeout_ms: u128,
     version: &'static str,
-}
-
-/// A lead in `leads.json`, with two more checks of the same export.
-#[derive(Serialize)]
-struct Lead<'a> {
-    request: usize,
-    mutant: String,
-    checked: &'a Checked,
-    repeats: [Checked; 2],
-    reproduced: bool,
 }
 
 /// Runs one campaign using the configured Ollama server for model requests.
@@ -164,6 +155,7 @@ pub fn run_with_model(
 
     let output = &config.output;
     let record = RunRecord {
+        schema_version: 2,
         arm: config.arm,
         intents: &config.intents,
         requests: config.requests,
@@ -278,25 +270,15 @@ pub fn run_with_model(
     write_json(&output.join("regions.json"), catalog)?;
     fs::remove_dir_all(&executor.work)?;
 
-    let attempts: Vec<&Attempt> = journal.attempts().iter().collect();
-    let intents = config.intents.iter().map(|intent| {
-        let subset: Vec<&Attempt> = attempts
-            .iter()
-            .copied()
-            .filter(|attempt| attempt.intent == *intent)
-            .collect();
-        (*intent, totals(&subset, &baseline, catalog))
-    });
-    let summary = Summary {
-        totals: totals(&attempts, &baseline, catalog),
-        intents: intents.collect(),
-        arm: config.arm,
-        corpus: state.corpus().count(),
-        leads: leads.len(),
-        reproduced_leads: leads.iter().filter(|lead| lead.reproduced).count(),
-        model_unchanged: digest()? == initial_digest,
-        seconds: started.elapsed().as_secs_f64(),
-    };
+    let summary = Summary::new(
+        journal.attempts(),
+        &baseline,
+        catalog,
+        &leads,
+        state.corpus().count(),
+        digest()? == initial_digest,
+        started.elapsed().as_secs_f64(),
+    );
     write_json(&output.join("summary.json"), &summary)?;
     Ok(summary)
 }
