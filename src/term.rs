@@ -306,11 +306,24 @@ impl Substitution<'_> {
             Some(match level {
                 Level::Zero => Level::Zero,
                 Level::Succ(l) => sub(l)?.succ(),
-                Level::Max(a, b) => Level::simplified_max(sub(a)?, sub(b)?),
-                Level::IMax(a, b) => Level::simplified_imax(sub(a)?, sub(b)?),
+                Level::Max(a, b) | Level::IMax(a, b) => {
+                    let (left, right) = (sub(a)?, sub(b)?);
+                    // Lean simplifies only when rebuilding a changed level. In
+                    // particular, lifting a term must leave its universes alone.
+                    let imax = matches!(level, Level::IMax(..));
+                    let changed = matches!(self, Self::Levels(..)) && (left != **a || right != **b);
+                    if !changed {
+                        let constructor = if imax { Level::IMax } else { Level::Max };
+                        constructor(Box::new(left), Box::new(right))
+                    } else if imax {
+                        Level::simplified_imax(left, right)
+                    } else {
+                        Level::simplified_max(left, right)
+                    }
+                }
                 Level::Param(name) => match self {
                     Self::Levels(params, levels) => match params.iter().position(|p| p == name) {
-                        // Rebuilt, so that the supplied level is simplified too.
+                        // Copy within budget without substituting inside the supplied level.
                         Some(i) => return Self::Lift(0).level(levels.get(i)?, budget),
                         None => level.clone(),
                     },
@@ -365,6 +378,38 @@ mod tests {
                 .apply(&parse("Sort u").unwrap(), &mut Budget::small())
                 .unwrap(),
             Term::Sort(Level::one())
+        );
+    }
+
+    // Reference results from Lean 4.36.0's Expr.liftLooseBVars and Expr.instantiate1.
+    #[test]
+    fn changing_scope_preserves_universe_syntax() {
+        let term = parse("∀ (x : Sort (imax 1 (u+1))), let y : #0 := x; #0 (#1 y)").unwrap();
+        let lifted = Substitution::Lift(2).apply(&term, &mut Budget::small());
+        assert_eq!(
+            lifted.unwrap(),
+            parse("∀ (x : Sort (imax 1 (u+1))), let y : #2 := x; #2 (#3 y)").unwrap()
+        );
+        let instantiated = Substitution::Value(&Term::Bvar(3)).apply(&term, &mut Budget::small());
+        assert_eq!(
+            instantiated.unwrap(),
+            parse("∀ (x : Sort (imax 1 (u+1))), let y : #3 := x; #3 (#0 y)").unwrap()
+        );
+    }
+
+    #[test]
+    fn level_substitution_preserves_supplied_and_unaffected_levels() {
+        // Lean 4.36.0's Expr.instantiateLevelParams substitutes simultaneously.
+        let term = parse("F.{a, u, imax a u, max 0 1}").unwrap();
+        let Term::Sort(raw) = parse("Sort (imax 1 (u+1))").unwrap() else {
+            unreachable!()
+        };
+        let params = [Name::new(&["a"]), Name::new(&["u"])];
+        let levels = [raw, Level::Zero];
+        let result = Substitution::Levels(&params, &levels).apply(&term, &mut Budget::small());
+        assert_eq!(
+            result.unwrap(),
+            parse("F.{imax 1 (u+1), 0, 0, max 0 1}").unwrap()
         );
     }
 
