@@ -170,6 +170,10 @@ fn lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn read_json(path: PathBuf) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
 #[test]
 fn every_model_request_is_accounted_for() {
     let root = tempfile::tempdir().unwrap();
@@ -236,8 +240,7 @@ fn every_model_request_is_accounted_for() {
     );
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts.len(), 8);
-    let run: Value =
-        serde_json::from_slice(&fs::read(config.output.join("run.json")).unwrap()).unwrap();
+    let run = read_json(config.output.join("run.json"));
     assert_eq!(run["seeds"], json!(config.seeds));
     assert_eq!(run["group"], config.group);
     assert_eq!(run["controls"], json!(config.controls));
@@ -309,8 +312,7 @@ fn every_model_request_is_accounted_for() {
     let prompt = attempts[0]["prompt"].as_str().unwrap();
     let prompt = fs::read_to_string(config.output.join(format!("prompts/{prompt}.txt"))).unwrap();
     assert!(prompt.contains("local context"));
-    let calibration: Value =
-        serde_json::from_slice(&fs::read(config.output.join("calibration.json")).unwrap()).unwrap();
+    let calibration = read_json(config.output.join("calibration.json"));
     assert_eq!(calibration["seeds"][0]["admitted"], true);
     assert_eq!(calibration["seeds"][0]["name"], "seed-0000");
     assert_eq!(
@@ -320,14 +322,53 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(calibration["controls"].as_array().unwrap().len(), 2);
     assert_eq!(calibration["controls"][0]["name"], "bad");
     assert_eq!(calibration["controls"][1]["name"], "malformed");
-    let regions: Value =
-        serde_json::from_slice(&fs::read(config.output.join("regions.json")).unwrap()).unwrap();
+    let regions = read_json(config.output.join("regions.json"));
     assert_eq!(
         regions[1],
         json!(["type_checker.cpp", "check", [2, 1, 2, 9]])
     );
     assert_eq!(attempts[0]["checked"]["coverage"]["regions"], json!([0, 1]));
     assert!(!config.output.join("work").exists());
+}
+
+#[test]
+fn calibration_explains_skips_and_schedules_each_export_once() {
+    let root = tempfile::tempdir().unwrap();
+    let seeds = [
+        one_site(),
+        one_site(),
+        "{".into(),
+        ndjson(&[json!({"axiom": {"name": 0, "type": 0}})]),
+        ndjson(&[json!({"def": {"name": 0, "type": 7, "value": 0}})]),
+        identity(),
+    ];
+    let config = config(root.path(), &seeds, Arm::Minimal, 6, false);
+    let summary = fuzz::run_with_model(
+        &config,
+        || Ok("stub".into()),
+        |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
+    )
+    .unwrap();
+    assert_eq!(summary.corpus, 2);
+    let attempts = lines(&config.output.join("attempts.jsonl"));
+    let first = sha256(seeds[0].as_bytes());
+    assert_eq!(attempts.iter().filter(|a| a["parent"] == first).count(), 3);
+
+    let report = read_json(config.output.join("calibration.json"));
+    let rows = report["seeds"].as_array().unwrap();
+    assert_eq!(rows.len(), seeds.len());
+    assert_eq!(rows[0]["admitted"], true);
+    for (row, reason) in rows[1..5].iter().zip([
+        "duplicate",
+        "parse_error",
+        "unsupported_declaration",
+        "traversal_error",
+    ]) {
+        assert_eq!(row["skipped"]["reason"], reason);
+        assert_eq!(row["checked"], Value::Null);
+        assert_eq!(row["admitted"], false);
+    }
+    assert_eq!(rows[4]["skipped"]["detail"], "missing expression 7");
 }
 
 #[test]
@@ -386,6 +427,10 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("oracle control"), "{error}");
+    let report = read_json(config.output.join("calibration.json"));
+    assert_eq!(report["controls"].as_array().unwrap().len(), 2);
+    assert_eq!(report["seeds"], json!([]));
+    assert_eq!(config.output.join("inputs").read_dir().unwrap().count(), 0);
     assert!(!config.output.join("attempts.jsonl").exists());
 }
 

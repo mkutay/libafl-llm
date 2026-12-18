@@ -21,7 +21,7 @@ Each request carries an _intent_ that sets the goal and the measure of success.
 
 ## How it works
 
-1. **Calibrate.** The walker looks for editable sites in each candidate. All three checkers must accept a candidate with a site before it joins the initial corpus. Separate negative controls test the checker setup.
+1. **Calibrate.** Negative controls and a malformed export test the checker setup first. The walker looks for editable sites in the first copy of each distinct export by SHA-256. All three checkers must accept a candidate with a site before it joins the initial corpus. The runner prints the selected and admitted seed counts before the first model request.
 2. **Pick a site.** For the next corpus entry, the walker lists its _sites_: subterms of the value whose type is known from an annotation, a visible function domain or inference. A site is a path from the value, the binders in scope and the expected type.
 3. **Request.** The request takes one site uniformly, an intent and a request seed.
 4. **Replace.** Prompts print terms in a Lean-like notation, and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
@@ -88,7 +88,7 @@ Each model request uses its request seed and a JSON schema for the reply. The de
 `--output` must be a new directory. It receives:
 
 - `run.json` records the seed and control paths and manifest revisions, run settings, the model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
-- `calibration.json` records the names and SHA-256 hashes of selected seeds and controls in order, with verdicts and coverage for those checked.
+- `calibration.json` records the names and SHA-256 hashes of seeds and controls in order. Checked inputs have verdicts and coverage. For skipped seeds, `skipped.reason` is `duplicate`, `parse_error`, `unsupported_declaration`, `traversal_error` or `no_sites`. Parsing and traversal errors include a diagnostic in `skipped.detail`.
 - `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.

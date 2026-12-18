@@ -266,7 +266,7 @@ enum Line {
     Expr(ExprLine<Expr>),
     Level(LevelLine<LevelRow>),
     Name(NameLine<NameRow>),
-    Declaration(DeclarationRow),
+    Declaration(DeclarationRow<Valued>),
     Meta {
         #[serde(rename = "meta")]
         _meta: IgnoredAny,
@@ -297,10 +297,10 @@ struct NameLine<T> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum DeclarationRow {
-    Def(Valued),
-    Thm(Valued),
-    Opaque(Valued),
+enum DeclarationRow<T> {
+    Def(T),
+    Thm(T),
+    Opaque(T),
     Axiom(Constant),
     Quot(Constant),
     Inductive {
@@ -351,14 +351,6 @@ struct ConstructorRow {
 }
 
 /// The last declaration, whose value is edited.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Last {
-    Def(Edited),
-    Thm(Edited),
-    Opaque(Edited),
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Edited {
@@ -458,15 +450,22 @@ pub struct Graph {
 
 impl Graph {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::editable(bytes)?.ok_or_else(|| "the last declaration has no editable value".into())
+    }
+
+    /// A recognised declaration without a value (e.g. an inductive) is uneditable.
+    pub(crate) fn editable(bytes: &[u8]) -> Result<Option<Self>> {
         let text = std::str::from_utf8(bytes)?.trim_end_matches(['\n', '\r']);
         let split = text.rfind('\n').map_or(0, |i| i + 1);
-        let last = serde_json::from_str(&text[split..]).map_err(|error| {
-            format!("the last export row is not a definition, theorem or opaque constant: {error}")
-        })?;
+        let last = serde_json::from_str(&text[split..])
+            .map_err(|error| format!("unreadable last export row: {error}"))?;
         let (kind, last) = match last {
-            Last::Def(last) => ("def", last),
-            Last::Thm(last) => ("thm", last),
-            Last::Opaque(last) => ("opaque", last),
+            DeclarationRow::Def(last) => ("def", last),
+            DeclarationRow::Thm(last) => ("thm", last),
+            DeclarationRow::Opaque(last) => ("opaque", last),
+            DeclarationRow::Axiom(_)
+            | DeclarationRow::Quot(_)
+            | DeclarationRow::Inductive { .. } => return Ok(None),
         };
         let mut graph = Self {
             prefix: text.as_bytes()[..split].to_vec(),
@@ -491,10 +490,10 @@ impl Graph {
                 Line::Meta { .. } => {}
             }
         }
-        Ok(graph)
+        Ok(Some(graph))
     }
 
-    fn declare(&mut self, row: DeclarationRow) {
+    fn declare(&mut self, row: DeclarationRow<Valued>) {
         let mut add = |constant: Constant| {
             self.constants.insert(constant.name, constant);
         };

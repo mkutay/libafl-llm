@@ -38,7 +38,7 @@ use libafl_bolts::{
     tuples::{RefIndexable, tuple_list},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     Result,
@@ -187,9 +187,19 @@ pub fn run_with_model(
         checker_timeout_ms: config.timeout.as_millis(),
         version: env!("CARGO_PKG_VERSION"),
     };
-    create(output)?;
-    write(&output.join("run.json"), &record)?;
-    let (seeds, baseline) = calibrate(candidates.entries, &controls.entries, &checkers, output)?;
+    create_run_dir(output)?;
+    write_json(&output.join("run.json"), &record)?;
+
+    let work = output.join("work");
+    let (mut seed_log, mut control_log) = (Vec::new(), Vec::new());
+    let calibration = validate_checkers(&controls.entries, &checkers, &work, &mut control_log)
+        .and_then(|()| calibrate_seeds(candidates.entries, &checkers, output, &mut seed_log));
+    // Keep the diagnostics even when validation fails or no seeds qualify.
+    write_json(
+        &output.join("calibration.json"),
+        &BTreeMap::from([("seeds", seed_log), ("controls", control_log)]),
+    )?;
+    let (seeds, baseline) = calibration?;
 
     // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
     let (grow, mut covered) = (config.grow, baseline.clone());
@@ -231,7 +241,7 @@ pub fn run_with_model(
     )?));
     let mut executor = Kernels {
         checkers,
-        work: output.join("work"),
+        work,
         journal: journal.clone(),
         observers: (Verdicts::default(), ()),
     };
@@ -266,9 +276,9 @@ pub fn run_with_model(
             recheck(bytes.as_ref(), journal.attempts(), &executor)
         })
         .collect::<Result<Vec<_>>>()?;
-    write(&output.join("leads.json"), &leads)?;
+    write_json(&output.join("leads.json"), &leads)?;
     let catalog = executor.checkers.profiler.regions();
-    write(&output.join("regions.json"), catalog)?;
+    write_json(&output.join("regions.json"), catalog)?;
     fs::remove_dir_all(&executor.work)?;
 
     let attempts: Vec<&Attempt> = journal.attempts().iter().collect();
@@ -290,12 +300,12 @@ pub fn run_with_model(
         model_unchanged: digest()? == initial_digest,
         seconds: started.elapsed().as_secs_f64(),
     };
-    write(&output.join("summary.json"), &summary)?;
+    write_json(&output.join("summary.json"), &summary)?;
     Ok(summary)
 }
 
 /// Creates the run's new output directory and its subdirectories.
-fn create(output: &Path) -> Result<()> {
+fn create_run_dir(output: &Path) -> Result<()> {
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -327,44 +337,16 @@ fn recheck<'a>(bytes: &[u8], attempts: &'a [Attempt], executor: &Kernels) -> Res
     })
 }
 
-/// Checks the seeds and the oracle controls. Returns the seeds that have a
-/// site and that every checker accepts, and the kernel regions they reach.
-fn calibrate(
-    candidates: Vec<Seed>,
+/// Require rejection of the negative controls and a parse error on a broken row.
+fn validate_checkers(
     fixtures: &[Seed],
     checkers: &Checkers,
-    output: &Path,
-) -> Result<(Vec<Seed>, BTreeSet<u32>)> {
-    let work = output.join("work");
-    let (mut seeds, mut corpus, mut baseline) = (Vec::new(), Vec::new(), BTreeSet::new());
-    for seed in candidates {
-        let sites = Graph::parse(&seed.bytes).and_then(|graph| sites(&graph));
-        let sites = sites.map_or(0, |sites| sites.len());
-        let checked = (sites > 0)
-            .then(|| checkers.check(&seed.bytes, &work))
-            .transpose()?;
-        let admitted = checked.as_ref().is_some_and(Checked::accepted);
-        seeds.push(json!({
-            "name": seed.name,
-            "sha256": seed.sha256,
-            "sites": sites,
-            "checked": checked,
-            "admitted": admitted,
-        }));
-        if admitted {
-            let coverage = checked.as_ref().and_then(|c| c.coverage.as_ref());
-            baseline.extend(coverage.into_iter().flat_map(|c| &c.regions));
-            fs::write(
-                output.join(format!("inputs/{}.ndjson", seed.sha256)),
-                &seed.bytes,
-            )?;
-            corpus.push(seed);
-        }
-    }
-
-    let (mut controls, mut sound) = (Vec::new(), true);
+    work: &Path,
+    controls: &mut Vec<Value>,
+) -> Result<()> {
+    let mut sound = true;
     for fixture in fixtures {
-        let checked = checkers.check(&fixture.bytes, &work)?;
+        let checked = checkers.check(&fixture.bytes, work)?;
         sound &= checked
             .verdicts
             .iter()
@@ -380,26 +362,89 @@ fn calibrate(
         .next()
         .unwrap_or_default();
     let malformed = [header, b"\n{\n".as_slice()].concat();
-    let checked = checkers.check(&malformed, &work)?;
+    let checked = checkers.check(&malformed, work)?;
     sound &= checked.verdicts.iter().all(|v| *v == Verdict::ParseError);
     controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
+    if !sound {
+        return Err("an oracle control was not refused as expected; see calibration.json".into());
+    }
+    Ok(())
+}
 
-    write(
-        &output.join("calibration.json"),
-        &BTreeMap::from([("seeds", seeds), ("controls", controls)]),
-    )?;
+/// Why a candidate never reached the checkers.
+#[derive(Serialize)]
+#[serde(tag = "reason", content = "detail", rename_all = "snake_case")]
+enum Skipped {
+    Duplicate,
+    ParseError(String),
+    UnsupportedDeclaration,
+    TraversalError(String),
+    NoSites,
+}
+
+fn inspect_seed(
+    seed: &Seed,
+    seen: &mut HashSet<String>,
+) -> std::result::Result<NonZeroUsize, Skipped> {
+    if !seen.insert(seed.sha256.clone()) {
+        return Err(Skipped::Duplicate);
+    }
+    let graph = Graph::editable(&seed.bytes)
+        .map_err(|e| Skipped::ParseError(e.to_string()))?
+        .ok_or(Skipped::UnsupportedDeclaration)?;
+    let sites = sites(&graph).map_err(|e| Skipped::TraversalError(e.to_string()))?;
+    NonZeroUsize::new(sites.len()).ok_or(Skipped::NoSites)
+}
+
+/// Admit the first copy of each editable export accepted by all checkers.
+fn calibrate_seeds(
+    candidates: Vec<Seed>,
+    checkers: &Checkers,
+    output: &Path,
+    log: &mut Vec<Value>,
+) -> Result<(Vec<Seed>, BTreeSet<u32>)> {
+    let work = output.join("work");
+    let mut seen = HashSet::new();
+    let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
+    for seed in candidates {
+        let (sites, checked, skipped) = match inspect_seed(&seed, &mut seen) {
+            Ok(n) => (n.get(), Some(checkers.check(&seed.bytes, &work)?), None),
+            Err(reason) => (0, None, Some(reason)),
+        };
+        let admitted = checked.as_ref().is_some_and(Checked::accepted);
+        log.push(json!({
+            "name": seed.name,
+            "sha256": seed.sha256,
+            "sites": sites,
+            "skipped": skipped,
+            "checked": checked,
+            "admitted": admitted,
+        }));
+        if admitted {
+            if let Some(coverage) = checked.and_then(|c| c.coverage) {
+                baseline.extend(coverage.regions);
+            }
+            fs::write(
+                output.join(format!("inputs/{}.ndjson", seed.sha256)),
+                &seed.bytes,
+            )?;
+            corpus.push(seed);
+        }
+    }
+    eprintln!(
+        "Seed calibration ({} selected, {} admitted)",
+        log.len(),
+        corpus.len()
+    );
     if corpus.is_empty() {
         return Err(
             "no seed has a site and is accepted by every checker, see calibration.json".into(),
         );
     }
-    if !sound {
-        return Err("an oracle control was not refused as expected; see calibration.json".into());
-    }
     Ok((corpus, baseline))
 }
 
-fn write(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
+fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
     Ok(fs::write(path, serde_json::to_vec_pretty(value)?)?)
 }
 
