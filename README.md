@@ -103,7 +103,7 @@ An explicit checker setup error stops the run and names the checker. Its result 
 
 Each `checked` record pairs the verdict and elapsed seconds under `official` and under each name in `comparisons`. The summary counts combinations such as `official=Rejected/nanoda=Panic/con-leche=Rejected`. A lead reproduces when each named verdict matches on both repeats. Timing can vary.
 
-Run `python3 analyze.py runs/typed` to derive kernel error counts and the median and maximum official checker time and kernel work from the attempts. The reader supports schema version 2 and older runs, including the positional checker results in the held-out comparison.
+Run `python3 analyze.py runs/typed` to count kernel errors and report the upper median and maximum of official checker time and kernel work, overall and by intent. Only complete profiles with recorded execution counts contribute to kernel work. Missing measurements appear as `null`. Runs that predate intents have an empty `intents` object.
 
 ## Limits
 
@@ -130,6 +130,7 @@ Before committing:
 cargo fmt --package libafl-llm -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 -m unittest discover -s tests
 ```
 
 Unit tests live in their modules and integration tests in `tests/`. Tests run offline with stub checkers and LLVM tools. Campaign tests pass fixed replies to `fuzz::run_with_model` and the Ollama client uses JSON fixtures in its unit tests.
