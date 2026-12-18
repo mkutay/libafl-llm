@@ -8,7 +8,7 @@ The [bundled exports](arena/README.md) come from [Lean Kernel Arena](https://git
 
 The kernel is the core of Lean, so a bug in it could "verify" a false theorem. Its input is a fully elaborated term and most changes to such a term are ill-typed. Instead, editing one local subterm keeps the rest of a valid declaration intact, and an LLM may write terms that fit where they go.
 
-Does local context make mutations more effective per unit of inference cost? Both arms give the same model the original subterm, the range of bound variable indices and an edit goal. The `minimal` prompt stops there. The `typed` prompt adds the expected type, the type of each binder in scope and the types of up to 12 constants used by the subterm or its type.
+Does local context make mutations more effective per unit of inference cost? Both arms give the same model the original subterm, the names of the locals in scope and an edit goal. The `minimal` prompt stops there. The `typed` prompt adds the expected type, the type of each binder in scope and the types of up to 12 constants used by the subterm or its type.
 
 Each request carries an _intent_ that sets the goal and the measure of success.
 
@@ -21,13 +21,43 @@ Each request carries an _intent_ that sets the goal and the measure of success.
 
 ## How it works
 
-1. **Calibrate.** Negative controls and a malformed export test the checker setup first. The walker looks for editable sites in the first copy of each distinct export by SHA-256. All configured checkers must accept a candidate with a site before it joins the initial corpus. The runner prints the selected and admitted seed counts before the first model request.
+1. **Calibrate.** Negative controls and a malformed export test the checker setup first. The walker looks for editable sites in the first copy of each distinct export by SHA-256. All configured checkers must accept a candidate and it must have a site that survives the Lean round trip before it joins the initial corpus. The runner prints the selected and admitted seed counts before the first model request.
 2. **Pick a site.** For the next corpus entry, the walker lists its _sites_: subterms of the value whose type is known from an annotation, a visible function domain or inference. A site is a path from the value, the binders in scope and the expected type.
-3. **Request.** The request takes one site uniformly, an intent and a request seed.
-4. **Replace.** Prompts print terms in a Lean-like notation, and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
+3. **Prepare.** Replay the export without its last declaration. Print each site in its local scope and read it back through Lean. Keep sites where writing the term back leaves the original unchanged up to binder names. Both arms sample uniformly from this same list.
+4. **Request.** Show a Lean fragment with the goal in a comment. The model replies with one Lean term. Elaborate it in the original scope, including local definitions, without an expected type hint.
 5. **Edit.** The reply must parse and use only variables, constants, and universes in scope. Its rows are appended and the path to the site is copied, so rows shared elsewhere stay unchanged. A reply that fails to parse, is out of scope, equals the original up to binder names or repeats an earlier mutant is recorded but not checked.
 6. **Check.** The official kernel, Nanoda and con-leche check identical bytes. The kernel's profile gives the code regions the run reached and how often each ran.
 7. **Record.** Each request is one line of `attempts.jsonl`. A disagreement on acceptance, a timeout, a signal, a parse panic or an unexplained outcome is a _lead_ and is checked twice more at the end.
+
+### What the model sees
+
+For example, this is the complete `minimal` prompt at a site in `PSigma.snd`.
+
+```lean
+-- Replace the right-hand side of the example with a different term
+-- that is definitionally equal to it. Return only the replacement Lean term.
+
+-- x1 and x2 are in scope.
+example :=
+  @PSigma.{u, v} x1 x2
+```
+
+The `typed` prompt replaces the scope comment with the following Lean declarations and checks. Each dependency has its own universe scope. Showing the expected type separately keeps the example identical in both arms.
+
+```lean
+section
+  universe u v
+  #check (@PSigma.{u, v} : {α : Sort u} → (β : α → Sort v) → Sort (max (max 1 u) v))
+end
+
+universe u v
+variable (x1 : Sort u) (x2 : x1 → Sort v)
+
+-- Expected type of the replacement
+#check (Sort (max (max 1 u) v))
+```
+
+One possible reply is `PSigma (fun x : x1 => x2 x)`. Lean infers the implicit arguments. The helper abstracts local variables back to de Bruijn indices. Rust receives the expression and copies the path to this occurrence. The official checker judges the enclosing declaration. A reply can elaborate on its own and still trigger a kernel rejection.
 
 ### Measures
 
@@ -35,7 +65,7 @@ Each request carries an _intent_ that sets the goal and the measure of success.
 - **New checking regions**: new regions reached by any completed run, accepted or not, excluding code that only builds or catches a kernel exception. It also rewards near misses that the kernel checks deeply before rejecting.
 - **Kernel work**: the sum of every kernel region's execution count in a run. Unlike checker time, which is also recorded, it is deterministic.
 
-A region is a span of C++ under `src/kernel/` in the Lean code
+A region is a span of C++ under `src/kernel/` in the Lean code.
 
 ## Setup
 
@@ -83,15 +113,15 @@ The six [negative controls](arena/corpus/inputs/controls.json) stay fixed when y
 
 The CLI requires both comparison checkers. In the Rust API, `fuzz::Config::comparisons` maps each `checkers::Comparison` to its executable path. Include `Nanoda`, `ConLeche`, both, or neither. Official Lean always runs and supplies coverage.
 
-Each model request uses its request seed and a JSON schema for the reply. The defaults are `--temperature 0.7`, `--top-p 0.9`, `--num-ctx 8192` context tokens and `--num-predict 512` output tokens. Set `--model-timeout-ms` for Ollama requests (default 300,000 ms) and `--timeout-ms` for checker processes (default 10,000 ms).
+Each model request uses its request seed and asks for plain Lean text. The defaults are `--temperature 0.7`, `--top-p 0.9`, `--num-ctx 8192` context tokens and `--num-predict 512` output tokens. Set `--model-timeout-ms` for Ollama requests (default 300,000 ms) and `--timeout-ms` for checker processes (default 10,000 ms).
 
 ## Output
 
 `--output` must be a new directory. It receives:
 
-- `run.json` records the output `schema_version`, seed and control paths and revisions, settings, model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
-- `calibration.json` records the names and SHA-256 hashes of seeds and controls in order. Checked inputs have verdicts and coverage. For skipped seeds, `skipped.reason` is `duplicate`, `parse_error`, `unsupported_declaration`, `traversal_error` or `no_sites`. Parsing and traversal errors include a diagnostic in `skipped.detail`.
-- `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
+- `run.json` records the output `schema_version` (3), Lean frontend binary and helper source hashes, seed and control paths and revisions, settings, model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
+- `calibration.json` records the names and SHA-256 hashes of seeds and controls in order. Checked inputs have verdicts and coverage. For skipped seeds, `skipped.reason` is `duplicate`, `parse_error`, `unsupported_declaration`, `traversal_error`, `no_sites` or `no_faithful_sites`. The `sites` count is before the round trip and `eligible_sites` is the surviving count for accepted candidates. Parsing and traversal errors include a diagnostic in `skipped.detail`.
+- `attempts.jsonl`: one line per request: parent, site, intent, prompt hash, raw Lean reply, tokens, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.
 - `leads.json` records leads and the repeat checks completed for each.
@@ -107,7 +137,8 @@ Run `python3 scripts/analyze.py runs/typed` to count kernel errors and report th
 
 ## Limits
 
-- **Sites.** Only the value of the last definition, theorem or opaque constant is edited. Types come from annotations, visible function domains and partial inference that never unfolds definitions, so some subterms have no site. A walk takes at most 128 sites.
+- **Sites.** Only the value of the last definition, theorem or opaque constant is edited. Types come from annotations, visible function domains and partial inference that never unfolds definitions, so some subterms have no site. A walk takes at most 128 sites. Exclude unprintable terms and fields over the UTF-8 limits of 1,200 bytes for the term, 600 for its type and 400 per binder or dependency type. A simplification that changes the original expression excludes the site even if the expressions are definitionally equal.
+- **Lean frontend.** The runner compiles the embedded [helper](src/Bridge.lean) once per run with the pinned `--lean` executable. It uses Lean's term parser and allows a subset including applications, lambdas, dependent functions, lets, projections, sorts and literals. Commands, tactics, holes and unsupported syntax are invalid replies. Exported declarations omit notation and instance registrations, so some ordinary Lean source will fail to elaborate. The helper disables the binder annotation registration check and automatic implicit binding. It never adds the declaration under test to the environment. Its processes have a 60-second deadline. Their profiles do not contribute to coverage.
 - **Model.** The prompt does not list the environment's constants, so the model knows only those in the subterm and, for `typed`, its context. Binder names are dropped, as the kernel ignores them.
 - **Coverage.** Only the official kernel is measured, not Nanoda or con-leche. Regions include kernel code called by the export parser, not only by checking. A rejected run's coverage ends at the rejected declaration, so error printing is excluded. A run stopped at its deadline leaves no complete profile, so it neither adds regions nor admits an export.
 - **Processes.** Each checker process has a deadline (10 s by default, `--timeout-ms`). Output size and descendant processes are not bounded.
@@ -118,9 +149,9 @@ Run `python3 scripts/analyze.py runs/typed` to count kernel errors and report th
 
 In `src/`:
 
-- `export.rs` reads an export into typed rows and edits the last value copy-on-write; `term.rs` is the tree form of a replacement and `text.rs` its notation.
+- `export.rs` reads an export into typed rows and edits the last value copy-on-write; `term.rs` is the tree form of a replacement and `lean.rs` exchanges expressions with `Bridge.lean`.
 - `typing.rs` finds the typed edit sites.
-- `arms.rs` defines the two context settings and four intents. `model.rs` builds prompts and parses replies.
+- `arms.rs` defines the two context settings and four intents. `model.rs` caches eligible sites and builds prompts.
 - `mutator.rs` turns a request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop; `summary.rs` totals a run.
 - `seed.rs` loads seed candidates and negative controls. `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile. `ollama.rs` talks to Ollama.
 
@@ -135,6 +166,6 @@ cargo test --locked
 python3 -m unittest discover -s scripts
 ```
 
-Rust unit tests live in their modules and integration tests in `tests/`. Tests run offline with stub checkers and LLVM tools. Campaign tests pass fixed replies to `fuzz::run_with_model` and the Ollama client uses JSON fixtures in its unit tests.
+Rust unit tests live in their modules and integration tests in `tests/`. Tests run offline using Python 3 and shell fixtures for the Lean frontend, checkers and LLVM tools. Campaign tests pass fixed replies to `fuzz::run_with_model` and the Ollama client uses JSON fixtures in its unit tests.
 
 For Python lint, formatting and type checks, run `uv run --locked ruff check .`, `uv run --locked ruff format --check .` and `uv run --locked ty check` from `scripts/`.

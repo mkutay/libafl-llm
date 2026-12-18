@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Arm {
-    /// The original subterm and the range of bound variable indices.
+    /// The original subterm and the names of the locals in scope.
     Minimal,
     /// The model also sees the expected type, the binders in scope and the
     /// types of the constants used.

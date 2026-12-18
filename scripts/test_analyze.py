@@ -37,6 +37,13 @@ class AnalyzeTests(unittest.TestCase):
         report = analyze({}, [{"intent": "near", "checked": check}])
         self.assertIsNone(report["intents"]["near"]["kernel_executions_median"])
 
+    def test_plain_lean_reply(self):
+        report = analyze(
+            {"schema_version": 3},
+            [{"intent": "same", "reply": "Prop", "checked": None}],
+        )
+        self.assertIsNone(report["intents"]["same"]["official_seconds_max"])
+
     def test_only_complete_profiles_contribute_work(self):
         def attempt(seconds, count, complete):
             return {

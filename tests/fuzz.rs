@@ -47,7 +47,50 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     script(&llvm.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     script(
         &bin.join("lean"),
-        "echo 'Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)'",
+        r#"case "$1" in
+--version) echo 'Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)' ;;
+-o) test "$2" = Bridge.olean ;;
+--run)
+python3 - <<'PYTHON'
+import json
+rows = [json.loads(line) for line in open('parent.ndjson')]
+exprs = {r['ie']:r for r in rows if 'ie' in r}
+prop = ['zero','sort']
+ty = ['zero','succ','sort']
+var = {'bvar':0}
+lam = {'lam':'default'}
+beta = ty+[var,lam]+prop+['app']
+def respond(req):
+    text = req['reply']
+    if text is None:
+        row = exprs[req['original']]
+        if 'bvar' in row:
+            node = [{'bvar':row['bvar']}]
+            rhs = 'x'+str(len(req['binders'])-row['bvar'])
+        elif row.get('sort')==0:
+            node, rhs = prop, 'Prop'
+        else:
+            return {'error':'unavailable site'}
+        if 'simplified' in rows[0]['meta']:
+            node = ty
+        return {'term':node,'original':rhs,'context':'#check (Type)\n\n'}
+    if text=='fail frontend':
+        raise SystemExit(1)
+    if text=='List.nil':
+        return {'error':'Unknown identifier `List.nil`'}
+    fixtures = {
+        'Prop':prop,
+        'let x : Type := Prop; x':ty+prop+[var,{'let':False}],
+        '(fun (x : Type) => x) Prop':beta,
+        '(fun (y : Type) => y) Prop':beta,
+        '(fun (x : Type) => (fun (y : Type) => y) x) Prop':ty+ty+[var,lam,var,'app',lam]+prop+['app'],
+    }
+    return {'term':fixtures[text]} if text in fixtures else {'error':'invalid term'}
+json.dump([respond(r) for r in json.load(open('request.json'))],open('result.json','w'))
+PYTHON
+;;
+*) exit 1 ;;
+esac"#,
     );
     script(
         &bin.join("leanchecker"),
@@ -214,13 +257,13 @@ const CON_LECHE_SETUP_ERROR: &str = "echo 'con-leche: unknown option' >&2; exit 
 fn every_model_request_is_accounted_for() {
     let root = tempfile::tempdir().unwrap();
     let replies = [
-        Ok(reply(r#"{"replacement": "(fun (x : Type) => x) Prop"}"#)),
-        Ok(reply(r#"{"replacement": "let x : Type := Prop; x"}"#)),
-        Ok(reply(r#"{"replacement": "Prop"}"#)),
-        Ok(reply(r#"{"replacement": "fun x => x"}"#)),
-        Ok(reply(r#"{"replacement": "List.nil"}"#)),
+        Ok(reply("(fun (x : Type) => x) Prop")),
+        Ok(reply("let x : Type := Prop; x")),
+        Ok(reply("Prop")),
+        Ok(reply("fun x => x")),
+        Ok(reply("List.nil")),
         Err("generation failed".into()),
-        Ok(reply(r#"{"replacement": "(fun (y : Type) => y) Prop"}"#)),
+        Ok(reply("(fun (y : Type) => y) Prop")),
         Ok(Reply {
             done_reason: Some("length".into()),
             prompt_tokens: None,
@@ -228,7 +271,7 @@ fn every_model_request_is_accounted_for() {
         }),
         Ok(Reply {
             done: false,
-            ..reply(r#"{"replacement": "let x : Type := Prop; x"}"#)
+            ..reply("let x : Type := Prop; x")
         }),
     ];
     let config = config(root.path(), &[one_site()], Arm::Typed, 9, false);
@@ -280,7 +323,7 @@ fn every_model_request_is_accounted_for() {
     let attempts = lines(&config.output.join("attempts.jsonl"));
     assert_eq!(attempts.len(), 9);
     let run = read_json(config.output.join("run.json"));
-    assert_eq!(run["schema_version"], 2);
+    assert_eq!(run["schema_version"], 3);
     assert_eq!(run["seeds"], json!(config.seeds));
     assert_eq!(run["group"], config.group);
     assert_eq!(run["controls"], json!(config.controls));
@@ -336,15 +379,12 @@ fn every_model_request_is_accounted_for() {
         attempts[8]["error"],
         "the model returned an incomplete reply"
     );
-    assert_eq!(
-        attempts[8]["reply"],
-        r#"{"replacement": "let x : Type := Prop; x"}"#
-    );
+    assert_eq!(attempts[8]["reply"], "let x : Type := Prop; x");
     assert_eq!(attempts[8]["tokens"], json!([10, 3]));
     assert_eq!(attempts[8]["checked"], Value::Null);
     assert_eq!(attempts[6]["mutant"], attempts[0]["mutant"]);
-    assert_eq!(attempts[0]["replacement"], "(fun (x : Type) => x) Prop");
-    assert_eq!(attempts[4]["error"], "unknown constant List.nil");
+    assert_eq!(attempts[0]["reply"], "(fun (x : Type) => x) Prop");
+    assert_eq!(attempts[4]["error"], "Unknown identifier `List.nil`");
     assert!(
         attempts
             .iter()
@@ -361,7 +401,8 @@ fn every_model_request_is_accounted_for() {
     }
     let prompt = attempts[0]["prompt"].as_str().unwrap();
     let prompt = fs::read_to_string(config.output.join(format!("prompts/{prompt}.txt"))).unwrap();
-    assert!(prompt.contains("local context"));
+    assert!(prompt.contains("#check (Type)\n\nexample :=\n  Prop\n"));
+    assert!(!prompt.contains("JSON"));
     let calibration = read_json(config.output.join("calibration.json"));
     assert_eq!(calibration["seeds"][0]["admitted"], true);
     assert_eq!(calibration["seeds"][0]["name"], "seed-0000");
@@ -404,7 +445,7 @@ fn a_coverage_error_records_the_failed_attempt() {
         ),
     )
     .unwrap();
-    let text = r#"{"replacement": "(fun (x : Type) => x) Prop"}"#;
+    let text = "(fun (x : Type) => x) Prop";
     let error = fuzz::run_with_model(
         &config,
         || Ok("stub".into()),
@@ -440,7 +481,7 @@ fn a_final_digest_error_keeps_the_summary() {
             }
             Ok("stub".into())
         },
-        |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
+        |_, _| Ok(reply("Prop")),
     )
     .unwrap_err()
     .to_string();
@@ -525,7 +566,7 @@ fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
             || Ok("stub".into()),
             |_, _| {
                 calls += 1;
-                Ok(reply(r#"{"replacement": "(fun (x : Type) => x) Prop"}"#))
+                Ok(reply("(fun (x : Type) => x) Prop"))
             },
         )
         .unwrap_err()
@@ -561,7 +602,7 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
         let error = fuzz::run_with_model(
             &config,
             || Ok("stub".into()),
-            |_, _| Ok(reply(r#"{"replacement": "let x : Type := Prop; x"}"#)),
+            |_, _| Ok(reply("let x : Type := Prop; x")),
         )
         .unwrap_err()
         .to_string();
@@ -598,7 +639,7 @@ fn only_configured_comparisons_participate() {
         let summary = fuzz::run_with_model(
             &config,
             || Ok("stub".into()),
-            |_, _| Ok(reply(r#"{"replacement": "let x : Type := Prop; x"}"#)),
+            |_, _| Ok(reply("let x : Type := Prop; x")),
         )
         .unwrap();
         let run = read_json(config.output.join("run.json"));
@@ -629,12 +670,8 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
         identity(),
     ];
     let config = config(root.path(), &seeds, Arm::Minimal, 6, false);
-    let summary = fuzz::run_with_model(
-        &config,
-        || Ok("stub".into()),
-        |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
-    )
-    .unwrap();
+    let summary =
+        fuzz::run_with_model(&config, || Ok("stub".into()), |_, _| Ok(reply("Prop"))).unwrap();
     assert_eq!(summary.corpus, 2);
     let attempts = lines(&config.output.join("attempts.jsonl"));
     let first = sha256(seeds[0].as_bytes());
@@ -664,9 +701,9 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     // The checkers disagree on the let. Both applications are accepted,
     // but only the first reaches a new region.
     let mut replies = [
-        r#"{"replacement": "let x : Type := Prop; x"}"#,
-        r#"{"replacement": "(fun (x : Type) => x) Prop"}"#,
-        r#"{"replacement": "(fun (x : Type) => (fun (y : Type) => y) x) Prop"}"#,
+        "let x : Type := Prop; x",
+        "(fun (x : Type) => x) Prop",
+        "(fun (x : Type) => (fun (y : Type) => y) x) Prop",
     ]
     .into_iter();
     let summary = fuzz::run_with_model(
@@ -730,12 +767,8 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         let seeds = [one_site(), identity()];
         let mut config = config(root.path(), &seeds, arm, 8, false);
         config.intents = vec![Intent::Same, Intent::Cost, Intent::Cost];
-        let summary = fuzz::run_with_model(
-            &config,
-            || Ok("stub".into()),
-            |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
-        )
-        .unwrap();
+        let summary =
+            fuzz::run_with_model(&config, || Ok("stub".into()), |_, _| Ok(reply("Prop"))).unwrap();
         assert_eq!(summary.intents.len(), 2);
         assert_eq!(
             summary.intents[&Intent::Same].requests + summary.intents[&Intent::Cost].requests,
@@ -768,4 +801,37 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         minimal.iter().any(|visit| visit.3 != minimal[0].3),
         "requests draw different intents"
     );
+}
+
+#[test]
+fn simplified_originals_never_reach_the_model() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = one_site().replace(r#""meta":{"#, r#""meta":{"simplified":true,"#);
+    let config = config(root.path(), &[seed], Arm::Typed, 1, false);
+    let err =
+        fuzz::run_with_model(&config, || Ok("stub".into()), |_, _| unreachable!()).unwrap_err();
+    assert!(err.to_string().contains("no seed"));
+    let log = read_json(config.output.join("calibration.json"));
+    assert_eq!(log["seeds"][0]["eligible_sites"], 0);
+    assert_eq!(log["seeds"][0]["skipped"]["reason"], "no_faithful_sites");
+}
+
+#[test]
+fn raw_replies_and_frontend_failures_stay_in_the_log() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(root.path(), &[one_site()], Arm::Minimal, 3, false);
+    let mut replies = [r#"{"replacement":"Prop"}"#, "fail frontend", "Prop"].into_iter();
+    fuzz::run_with_model(
+        &cfg,
+        || Ok("stub".into()),
+        |_, _| Ok(reply(replies.next().unwrap())),
+    )
+    .unwrap();
+    let log = lines(&cfg.output.join("attempts.jsonl"));
+    assert_eq!(log.len(), 3);
+    for (r, disposition) in log.iter().zip(["invalid", "failed", "unchanged"]) {
+        assert_eq!(r["tokens"], json!([10, 3]));
+        assert_eq!(r["disposition"], disposition);
+        assert!(r["checked"].is_null());
+    }
 }

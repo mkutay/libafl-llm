@@ -32,12 +32,12 @@ use crate::{
     checkers::Checked,
     export::{Graph, OutOfScope},
     fuzz::failure,
-    model,
+    lean::{Frontend, Invalid},
+    model::{self, Parents},
     ollama::Reply,
     sha256,
     term::Term,
-    text::render,
-    typing::{Site, sites},
+    typing::Site,
 };
 
 /// What became of one request.
@@ -46,7 +46,7 @@ use crate::{
 pub enum Disposition {
     /// The model reply or a later step failed. See the attempt's error.
     Failed,
-    /// The reply is not a replacement in JSON, or the term does not parse.
+    /// The reply does not elaborate as one supported Lean term.
     Invalid,
     /// The term names a variable, constant or universe that is not in scope.
     OutOfScope,
@@ -74,8 +74,6 @@ pub struct Attempt {
     pub tokens: Option<[u64; 2]>,
     /// Time spent preparing the prompt, requesting a replacement and parsing the reply.
     pub seconds: f64,
-    /// The replacement as it was added, in the notation of [`crate::text`].
-    pub replacement: Option<String>,
     pub disposition: Disposition,
     pub error: Option<String>,
     /// The SHA-256 of the mutant, saved in `inputs/` when checked.
@@ -87,7 +85,12 @@ pub struct Attempt {
 
 impl Attempt {
     /// Record the model response before parsing so failed replies count too.
-    fn record_reply(&mut self, reply: Result<Reply>) -> Option<Term> {
+    fn record_reply(
+        &mut self,
+        reply: Result<Reply>,
+        frontend: &mut Frontend,
+        parent: &[u8],
+    ) -> Option<Term> {
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => return self.refuse(Disposition::Failed, error),
@@ -104,9 +107,11 @@ impl Attempt {
         if truncated {
             return self.refuse(Disposition::Failed, "the reply reached the token limit");
         }
-        match model::replacement(text) {
-            Ok(term) => Some(term.anonymous()),
-            Err(error) => self.refuse(Disposition::Invalid, error),
+        match frontend.read(parent, &self.site, text) {
+            Ok(term) => Some(term),
+            Err(error) if error.is::<OutOfScope>() => self.refuse(Disposition::OutOfScope, error),
+            Err(error) if error.is::<Invalid>() => self.refuse(Disposition::Invalid, error),
+            Err(error) => self.refuse(Disposition::Failed, error),
         }
     }
 
@@ -169,6 +174,7 @@ impl Journal {
 /// Replaces one subterm of the parent per request.
 pub(crate) struct Local<'a> {
     pub(crate) arm: Arm,
+    pub(crate) parents: Rc<RefCell<Parents>>,
     pub(crate) generate: &'a mut dyn FnMut(&str, u32) -> Result<Reply>,
     pub(crate) output: &'a Path,
     pub(crate) journal: Rc<RefCell<Journal>>,
@@ -189,7 +195,6 @@ fn edit(mut graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<V
         }
         Err(error) => return Err(error),
     };
-    attempt.replacement = Some(render(&graph, new, 0, 1200)?);
     let edited = graph.replace(&attempt.site.path, new)?;
     if edited.is_none() {
         attempt.disposition = Disposition::Unchanged;
@@ -210,18 +215,17 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         state: &mut S,
         input: &mut BytesInput,
     ) -> std::result::Result<MutationResult, Error> {
-        let graph = Graph::parse(input.as_ref()).map_err(failure)?;
-        let mut sites = sites(&graph).map_err(failure)?;
-        let index = state.rand_mut().below_or_zero(sites.len());
-        if index >= sites.len() {
-            return Err(Error::illegal_state("a corpus entry has no site"));
-        }
-        let site = sites.swap_remove(index);
+        let parent = sha256(input.as_ref());
+        let mut parents = self.parents.borrow_mut();
+        let sites = parents
+            .sites
+            .get(&parent)
+            .ok_or_else(|| Error::illegal_state("missing prepared sites"))?;
+        let prepared = &sites[state.rand_mut().below_or_zero(sites.len())];
         let seed = (state.rand_mut().next() >> 32) as u32;
         let intent = self.intents[state.rand_mut().below_or_zero(self.intents.len())];
-        let parent = sha256(input.as_ref());
         let started = Instant::now();
-        let prompt = model::prompt(&graph, &site, intent, self.arm).map_err(failure)?;
+        let prompt = model::prompt(prepared, intent, self.arm);
         let hash = sha256(prompt.as_bytes());
         fs::write(
             self.output.join("prompts").join(format!("{hash}.txt")),
@@ -230,26 +234,34 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         let mut attempt = Attempt {
             request: self.journal.borrow().attempts.len(),
             parent,
-            site,
+            site: prepared.site.clone(),
             seed,
             intent,
             prompt: hash,
             reply: None,
             tokens: None,
             seconds: 0.0,
-            replacement: None,
             disposition: Disposition::Failed,
             error: None,
             mutant: None,
             checked: None,
             admitted: false,
         };
-        let term = attempt.record_reply((self.generate)(&prompt, seed));
+        let term = attempt.record_reply(
+            (self.generate)(&prompt, seed),
+            &mut parents.frontend,
+            input.as_ref(),
+        );
         attempt.seconds = started.elapsed().as_secs_f64();
         let mut journal = self.journal.borrow_mut();
         let attempt = journal.pending.insert(attempt);
         if let Some(term) = term
-            && let Some(bytes) = edit(graph, &term, attempt).map_err(failure)?
+            && let Some(bytes) = edit(
+                Graph::parse(input.as_ref()).map_err(failure)?,
+                &term,
+                attempt,
+            )
+            .map_err(failure)?
         {
             let hash = sha256(&bytes);
             let new = self.seen.insert(hash.clone());

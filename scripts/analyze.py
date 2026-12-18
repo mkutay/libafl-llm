@@ -41,7 +41,7 @@ def diagnostics(samples):
 def analyze(directory: Path):
     run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
     version = run.get("schema_version", 1)
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError(f"unsupported run schema version {version}")
 
     samples, intents = [], defaultdict(list)

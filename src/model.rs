@@ -1,229 +1,104 @@
-//! The model arms: Gemma 4 under Ollama writes the replacement as text.
-//!
-//! Both arms give the model the same instructions for the request's intent
-//! and the original subterm. `typed` adds the subterm's local context: its
-//! expected type, the binders in scope and the types of the constants that
-//! the subterm and its type use.
-
-use serde::Deserialize;
+//! The whole user message is a Lean fragment. Both arms use the same
+//! instructions and right-hand side, elaborated in the same private scope.
 
 use crate::{
     Result,
     arms::{Arm, Intent},
     export::Graph,
-    term::Term,
-    text::{parse, render},
-    typing::Site,
+    lean::{Frontend, Prepared},
+    sha256,
 };
+use std::collections::HashMap;
 
-/// Parse the replacement in a model reply.
-pub(crate) fn replacement(text: &str) -> Result<Term> {
-    #[derive(Deserialize)]
-    struct Answer {
-        replacement: String,
-    }
-    let answer: Answer = serde_json::from_str(text)?;
-    parse(&answer.replacement)
+/// Prepare each parent once, before admitting it to the scheduler.
+pub(crate) struct Parents {
+    pub(crate) frontend: Frontend,
+    pub(crate) sites: HashMap<String, Vec<Prepared>>,
 }
 
-/// What the model should aim for under each intent, and how its replacement
-/// is scored: the first paragraph of the prompt.
+impl Parents {
+    pub(crate) fn prepare(&mut self, bytes: &[u8]) -> Result<usize> {
+        let eligible = self.frontend.prepare(&Graph::parse(bytes)?)?;
+        let count = eligible.len();
+        if count > 0 {
+            self.sites.insert(sha256(bytes), eligible);
+        }
+        Ok(count)
+    }
+}
+
 fn goal(intent: Intent) -> &'static str {
     match intent {
-        Intent::Same => {
-            "Replace one subterm of a declaration with a different term that has the same value, so that the declaration is still accepted. The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance. Your replacement scores when the kernel accepts it after checking work that the original did not need; a term with a different value is rejected and scores nothing."
-        }
-        Intent::Near => {
-            "Replace one subterm of a declaration with a term that is nearly the same but differs in one small detail, such as one argument, variable, constant, literal or universe level. The kernel will usually reject it, which is expected. Your replacement scores by how much checking the kernel does before it finds the difference, so keep the rest of the term well typed."
-        }
-        Intent::Boundary => {
-            "Replace one subterm of a declaration with a term at the boundary of one of the kernel's typing rules, such as universe levels (`max`, `imax`, `Prop` and `Type`), the impredicativity of `Prop`, elimination from a proposition into data, or projections. Your replacement scores when whether the kernel accepts it depends on exactly how the kernel states the rule."
-        }
-        Intent::Cost => {
-            "Replace one subterm of a declaration with a term that has the same value but costs the kernel much more work to check, for example through repeated reduction, definitions to unfold again and again, or arithmetic on literals. Your replacement scores by how much work the kernel does while still accepting the declaration, so it must keep the value."
+        Intent::Same => "that is definitionally equal to it.",
+        Intent::Near => "that differs in one small detail, such as an argument or variable.",
+        Intent::Boundary => "that tests a typing boundary, such as a universe level or projection.",
+        Intent::Cost => "that is definitionally equal but takes more work to check.",
+    }
+}
+
+fn names(depth: u32) -> String {
+    match depth {
+        0 => String::new(),
+        1 => "-- x1 is in scope.\n".into(),
+        n => {
+            let locals = (1..n).map(|i| format!("x{i}")).collect::<Vec<_>>();
+            format!("-- {} and x{n} are in scope.\n", locals.join(", "))
         }
     }
 }
 
-/// The prompt: the goal of the intent, the notation, the original subterm
-/// with its scope and, for the typed arm, its local context.
-pub(crate) fn prompt(graph: &Graph, site: &Site, intent: Intent, arm: Arm) -> Result<String> {
-    let (current, original) = render_original(graph, site)?;
-    let scope = match site.depth {
-        0 => "No variables are bound outside the subterm.".to_owned(),
-        _ => format!(
-            "Variables #0 to #{} are bound outside the subterm; #0 is the nearest binder.",
-            site.depth - 1
-        ),
+pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
+    let scope = match arm {
+        Arm::Minimal => names(prepared.site.depth),
+        Arm::Typed => prepared.context.clone(),
     };
-    let mut prompt = format!(
-        "You are testing the Lean 4 kernel's type checker. {}\n\n\
-         Write the replacement as a Lean core term in the notation of the original: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `Prop`, `Type`, `Sort u`, constants with their universes such as `List.nil.{{u}}`, numerals, string literals and projections such as `(p : Prod).1`. There is no elaboration: every argument is explicit, including type and instance arguments, and there is no other notation; for example, `Eq.refl.{{1}} Nat 0` proves `Eq.{{1}} Nat 0 0`. Write a variable bound inside your term by its name and one bound outside it as #N. Your term replaces the whole original subterm, so a variable that the original binds is out of scope unless your term binds it again, and it must differ from the original. Use only constants that the environment declares, and keep the replacement short.\n\n\
-         Reply with JSON {{\"replacement\": \"<term>\"}} and nothing else.\n\n\
-         {scope}\n\n\
-         The original subterm:\n{original}\n",
+    let rhs = prepared.original.replace('\n', "\n  ");
+    format!(
+        "-- Replace the right-hand side of the example with a different term\n\
+         -- {} Return only the replacement Lean term.\n\n{scope}example :=\n  {rhs}\n",
         goal(intent)
-    );
-    if arm == Arm::Typed {
-        let context = render_context(graph, site, current)?;
-        prompt += &format!("\nIts local context:\n{context}");
-    }
-    Ok(prompt)
-}
-
-/// The original subterm and its local context as text: the expected type,
-/// the binders in scope and the types of up to 12 constants that the
-/// subterm and its type use. A variable bound outside the subterm is
-/// written `#N`, its de Bruijn index at the site.
-pub fn context(graph: &Graph, site: &Site) -> Result<(String, String)> {
-    let (current, original) = render_original(graph, site)?;
-    Ok((original, render_context(graph, site, current)?))
-}
-
-fn render_original(graph: &Graph, site: &Site) -> Result<(u64, String)> {
-    let current = graph.subterm(&site.path)?;
-    Ok((current, render(graph, current, 0, 1200)?))
-}
-
-fn render_context(graph: &Graph, site: &Site, current: u64) -> Result<String> {
-    let binders = graph.scope(&site.path)?;
-    // An inferred type need not be a row of the parent. It is rendered from a
-    // copy, so that preparing a prompt adds no rows to the mutant.
-    let scratch;
-    let (types, ty) = match &site.ty {
-        Term::Row(row) => (graph, *row),
-        ty => {
-            let mut copy = graph.clone();
-            let row = copy.insert(ty, site.depth.into())?;
-            scratch = copy;
-            (&scratch, row)
-        }
-    };
-    let mut context = format!("Expected type: {}\n", render(types, ty, 0, 600)?);
-    if !binders.is_empty() {
-        context += "Bound variables, nearest first:\n";
-    }
-    let depth = binders.len();
-    for (i, ty) in binders.iter().enumerate().rev() {
-        // Binder i's type lies outside binders i and later, so its free
-        // variables are shifted to their index at the site.
-        let ty = render(graph, *ty, (depth - i) as u64, 400)?;
-        context += &format!("#{} : {ty}\n", depth - 1 - i);
-    }
-    let mut constants = Vec::new();
-    let used = types.used_constants(&[current, ty], 160)?;
-    for (id, constant) in used
-        .into_iter()
-        .filter_map(|id| Some((id, graph.constant_named(id)?)))
-        .take(12)
-    {
-        let params: Vec<String> = graph
-            .names(&constant.level_params)
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let universes = if params.is_empty() {
-            String::new()
-        } else {
-            format!(".{{{}}}", params.join(", "))
-        };
-        let ty = render(graph, constant.ty, 0, 400)?;
-        constants.push(format!("{}{universes} : {ty}\n", graph.name(id)));
-    }
-    if !constants.is_empty() {
-        context += "Constants used:\n";
-        context += &constants.concat();
-    }
-    Ok(context)
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-    use crate::{export::Step, export::tests::rows, typing::sites};
-
-    /// `def id : ∀ (α : Type), α → α := fun α a => a`, with `let` in its body.
-    fn identity_with_let() -> Graph {
-        rows(&[
-            json!({"in": 1, "str": {"pre": 0, "str": "α"}}),
-            json!({"in": 2, "str": {"pre": 0, "str": "a"}}),
-            json!({"in": 3, "str": {"pre": 0, "str": "x"}}),
-            json!({"il": 1, "succ": 0}),
-            json!({"ie": 0, "sort": 1}),
-            json!({"ie": 1, "bvar": 0}),
-            json!({"ie": 2, "bvar": 1}),
-            json!({"ie": 3, "forallE": {"name": 2, "type": 1, "body": 2, "binderInfo": "default"}}),
-            json!({"ie": 4, "forallE": {"name": 1, "type": 0, "body": 3, "binderInfo": "default"}}),
-            json!({"ie": 5, "letE": {"name": 3, "type": 2, "value": 1, "body": 1, "nondep": false}}),
-            json!({"ie": 6, "lam": {"name": 2, "type": 1, "body": 5, "binderInfo": "default"}}),
-            json!({"ie": 7, "lam": {"name": 1, "type": 0, "body": 6, "binderInfo": "default"}}),
-            json!({"def": {"name": 0, "type": 4, "value": 7}}),
-        ])
-    }
+    use crate::{term::Term, typing::Site};
 
     #[test]
-    fn only_the_typed_arm_sees_the_context() {
-        let graph = identity_with_let();
-        let mut site = sites(&graph)
-            .unwrap()
-            .into_iter()
-            .find(|site| site.path == [Step::LamBody, Step::LamBody, Step::LetValue])
-            .unwrap();
-        let minimal = prompt(&graph, &site, Intent::Same, Arm::Minimal).unwrap();
-        let typed = prompt(&graph, &site, Intent::Same, Arm::Typed).unwrap();
-        assert!(
-            typed.starts_with(&minimal),
-            "the arms share instructions and subterm"
-        );
-        assert!(!minimal.contains("local context"));
-        assert!(typed.ends_with(&context(&graph, &site).unwrap().1));
-        assert!(minimal.contains("The original subterm:\n#0\n"));
-        assert!(minimal.contains("Variables #0 to #1 are bound outside the subterm"));
-        // A missing type row must not prevent a minimal request.
-        site.ty = Term::Row(u64::MAX);
-        assert_eq!(
-            prompt(&graph, &site, Intent::Same, Arm::Minimal).unwrap(),
-            minimal
-        );
-        assert!(prompt(&graph, &site, Intent::Same, Arm::Typed).is_err());
-    }
-
-    #[test]
-    fn intents_change_only_the_goal() {
-        let graph = identity_with_let();
-        let root = &sites(&graph).unwrap()[0];
-        let prompts = Intent::ALL.map(|intent| prompt(&graph, root, intent, Arm::Minimal).unwrap());
-        assert!(prompts[0].contains("No variables are bound outside the subterm"));
-        for (intent, prompt) in Intent::ALL.into_iter().zip(&prompts) {
-            let rest = prompt.replacen(goal(intent), "", 1);
-            assert_eq!(rest, prompts[0].replacen(goal(Intent::Same), "", 1));
-        }
-        let goals: std::collections::BTreeSet<_> = Intent::ALL.map(goal).into();
-        assert_eq!(goals.len(), 4);
-    }
-
-    #[test]
-    fn context_names_bound_variables_by_their_index_at_the_site() {
-        let graph = identity_with_let();
-        let sites = sites(&graph).unwrap();
-        let context = |path: &[Step]| {
-            let site = sites.iter().find(|site| site.path == path).unwrap();
-            super::context(&graph, site).unwrap()
+    fn paired_fragments_share_only_the_task_and_original() {
+        let prepared = Prepared {
+            site: Site { depth: 2, path: vec![], ty: Term::Row(0) },
+            original: "@PSigma.{u, v} x1 x2".into(),
+            context: "universe u v\nvariable (x1 : Sort u) (x2 : x1 → Sort v)\n\n-- Expected type of the replacement\n#check (Sort (max (max 1 u) v))\n\n".into(),
         };
-        use Step::*;
+        for intent in Intent::ALL {
+            let minimal = prompt(&prepared, intent, Arm::Minimal);
+            let typed = prompt(&prepared, intent, Arm::Typed);
+            assert!(minimal.contains("-- x1 and x2 are in scope.\n"));
+            assert!(!minimal.contains("Sort"));
+            assert!(typed.contains(&prepared.context));
+            assert_eq!(
+                minimal.replace("-- x1 and x2 are in scope.\n", ""),
+                typed.replace(&prepared.context, "")
+            );
+            assert!(minimal.ends_with("example :=\n  @PSigma.{u, v} x1 x2\n"));
+            assert!(minimal.contains(goal(intent)));
+        }
         assert_eq!(
-            context(&[LamBody, LamBody, LetValue]),
-            (
-                "#0".to_owned(),
-                "Expected type: #1\nBound variables, nearest first:\n#0 : #1\n#1 : Type\n"
-                    .to_owned()
-            )
+            Intent::ALL
+                .map(goal)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
         );
-        assert_eq!(
-            context(&[LamBody, LamBody, LetBody]).1,
-            "Expected type: #2\nBound variables, nearest first:\n#0 : #2\n#1 : #2\n#2 : Type\n"
-        );
+    }
+
+    #[test]
+    fn minimal_discloses_only_the_names_in_scope() {
+        assert_eq!(names(0), "");
+        assert_eq!(names(1), "-- x1 is in scope.\n");
+        assert_eq!(names(3), "-- x1, x2 and x3 are in scope.\n");
     }
 }

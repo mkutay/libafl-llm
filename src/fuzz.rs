@@ -44,9 +44,12 @@ use serde_json::{Value, json};
 use crate::{
     Result,
     arms::{Arm, Intent},
+    canonical,
     checkers::{Checked, Checkers, Comparison, Verdict},
     coverage::Tools,
     export::Graph,
+    lean::Frontend,
+    model::Parents,
     mutator::{Attempt, Journal, Local},
     ollama::{Ollama, Reply, Sampling},
     seed::{self, Seed},
@@ -111,6 +114,7 @@ struct RunRecord<'a> {
     ollama: &'a str,
     model_timeout_ms: u128,
     sampling: Sampling,
+    frontend: Value,
     checkers: &'a Checkers,
     coverage: Tools,
     checker_timeout_ms: u128,
@@ -154,9 +158,19 @@ pub fn run_with_model(
     )?;
     let initial_digest = digest()?;
 
+    let frontend_timeout = Duration::from_secs(60);
+    let mut parents = Parents {
+        frontend: Frontend::new(&config.lean, frontend_timeout)?,
+        sites: Default::default(),
+    };
     let output = &config.output;
     let record = RunRecord {
-        schema_version: 2,
+        schema_version: 3,
+        frontend: json!({
+            "binary":crate::checkers::Binary::of(&canonical(&config.lean)?)?,
+            "source_sha256":sha256(include_bytes!("Bridge.lean")),
+            "timeout_ms":frontend_timeout.as_millis(),
+        }),
         arm: config.arm,
         intents: &config.intents,
         requests: config.requests,
@@ -183,7 +197,15 @@ pub fn run_with_model(
     let work = output.join("work");
     let (mut seed_log, mut control_log) = (Vec::new(), Vec::new());
     let calibration = validate_checkers(&controls.entries, &checkers, &work, &mut control_log)
-        .and_then(|()| calibrate_seeds(candidates.entries, &checkers, output, &mut seed_log));
+        .and_then(|()| {
+            calibrate_seeds(
+                candidates.entries,
+                &checkers,
+                output,
+                &mut seed_log,
+                &mut parents,
+            )
+        });
     // Keep the diagnostics even when validation fails or no seeds qualify.
     write_json(
         &output.join("calibration.json"),
@@ -194,20 +216,30 @@ pub fn run_with_model(
 
     // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
     let (grow, mut covered) = (config.grow, baseline.clone());
+    let parents = Rc::new(RefCell::new(parents));
+    let admission = parents.clone();
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
-        test: Box::new(move |checked: &Checked| match &checked.coverage {
-            Some(coverage) if grow && checked.accepted() => {
-                let before = covered.len();
-                covered.extend(&coverage.regions);
-                covered.len() > before
+        test: Box::new(move |checked, input| {
+            if !grow || !checked.accepted() {
+                return Ok(false);
             }
-            _ => false,
+            let Some(profile) = &checked.coverage else {
+                return Ok(false);
+            };
+            if !profile.complete || profile.regions.iter().all(|id| covered.contains(id)) {
+                return Ok(false);
+            }
+            if admission.borrow_mut().prepare(input.as_ref())? == 0 {
+                return Ok(false);
+            }
+            covered.extend(&profile.regions);
+            Ok(true)
         }),
     };
     let mut objective = Judge {
         name: Cow::Borrowed("lead"),
-        test: Box::new(Checked::lead),
+        test: Box::new(|checked, _| Ok(checked.lead())),
     };
     let mut state = StdState::new(
         StdRand::with_seed(config.seed),
@@ -237,6 +269,7 @@ pub fn run_with_model(
         observers: (Verdicts::default(), ()),
     };
     let mutator = Local {
+        parents,
         arm: config.arm,
         generate: &mut generate,
         output,
@@ -375,7 +408,7 @@ fn validate_checkers(
     Ok(())
 }
 
-/// Why a candidate never reached the checkers.
+/// Why a candidate was skipped before or after checking.
 #[derive(Serialize)]
 #[serde(tag = "reason", content = "detail", rename_all = "snake_case")]
 enum Skipped {
@@ -384,6 +417,7 @@ enum Skipped {
     UnsupportedDeclaration,
     TraversalError(String),
     NoSites,
+    NoFaithfulSites,
 }
 
 fn inspect_seed(
@@ -406,20 +440,31 @@ fn calibrate_seeds(
     checkers: &Checkers,
     output: &Path,
     log: &mut Vec<Value>,
+    parents: &mut Parents,
 ) -> Result<(Vec<Seed>, BTreeSet<u32>)> {
     let work = output.join("work");
     let mut seen = HashSet::new();
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
     for seed in candidates {
-        let (sites, checked, skipped) = match inspect_seed(&seed, &mut seen) {
+        let (sites, checked, mut skipped) = match inspect_seed(&seed, &mut seen) {
             Ok(n) => (n.get(), Some(checkers.check(&seed.bytes, &work)?), None),
             Err(reason) => (0, None, Some(reason)),
         };
-        let admitted = checked.as_ref().is_some_and(Checked::accepted);
+        let eligible = if checked.as_ref().is_some_and(Checked::accepted) {
+            let n = parents.prepare(&seed.bytes)?;
+            if n == 0 {
+                skipped = Some(Skipped::NoFaithfulSites);
+            }
+            Some(n)
+        } else {
+            None
+        };
+        let admitted = eligible.is_some_and(|n| n > 0);
         log.push(json!({
             "name": seed.name,
             "sha256": seed.sha256,
             "sites": sites,
+            "eligible_sites": eligible,
             "skipped": skipped,
             "checked": checked,
             "admitted": admitted,
@@ -531,9 +576,10 @@ impl<I, S> Observer<I, S> for Verdicts {
 }
 
 /// Judges an execution by its verdicts, for corpus admission or objectives.
+type Decision = dyn FnMut(&Checked, &BytesInput) -> Result<bool>;
 struct Judge {
     name: Cow<'static, str>,
-    test: Box<dyn FnMut(&Checked) -> bool>,
+    test: Box<Decision>,
 }
 
 impl<S> StateInitializer<S> for Judge {}
@@ -544,15 +590,18 @@ impl Named for Judge {
     }
 }
 
-impl<EM, I, S> Feedback<EM, I, (Verdicts, ()), S> for Judge {
+impl<EM, S> Feedback<EM, BytesInput, (Verdicts, ()), S> for Judge {
     fn is_interesting(
         &mut self,
         _state: &mut S,
         _manager: &mut EM,
-        _input: &I,
+        input: &BytesInput,
         observers: &(Verdicts, ()),
         _exit_kind: &ExitKind,
     ) -> std::result::Result<bool, Error> {
-        Ok(observers.0.0.as_ref().is_some_and(&mut self.test))
+        match &observers.0.0 {
+            Some(checked) => (self.test)(checked, input).map_err(failure),
+            None => Ok(false),
+        }
     }
 }

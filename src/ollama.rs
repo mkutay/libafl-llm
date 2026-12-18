@@ -1,5 +1,5 @@
 //! A client for a local Ollama server: one non-streaming generation per
-//! request, constrained to a JSON schema, and the installed model's digest.
+//! request for a Lean term, and the installed model's digest.
 
 use std::{num::NonZeroU32, time::Duration};
 
@@ -87,16 +87,17 @@ impl Ollama {
         model_digest(response, &self.model)
     }
 
-    /// Request one JSON replacement and read the response, even if incomplete.
+    /// The response body contains the model's plain Lean text.
     pub fn generate(&self, prompt: &str, seed: u32) -> Result<Reply> {
-        let request = json!({
+        let request = self.request(prompt, seed);
+        let url = format!("{}/api/generate", self.base);
+        read(self.agent.post(url).send_json(request)?)
+    }
+
+    fn request(&self, prompt: &str, seed: u32) -> serde_json::Value {
+        json!({
             "model": self.model,
             "prompt": prompt,
-            "format": {
-                "type": "object",
-                "properties": {"replacement": {"type": "string"}},
-                "required": ["replacement"],
-            },
             "stream": false,
             "think": false,
             "options": {
@@ -106,9 +107,7 @@ impl Ollama {
                 "num_ctx": self.sampling.num_ctx,
                 "num_predict": self.sampling.num_predict,
             },
-        });
-        let url = format!("{}/api/generate", self.base);
-        read(self.agent.post(url).send_json(request)?)
+        })
     }
 }
 
@@ -146,6 +145,27 @@ mod tests {
 
     fn response(body: &str) -> Response<Body> {
         Response::new(Body::builder().data(body))
+    }
+
+    #[test]
+    fn generation_requests_plain_text() {
+        let client = Ollama::new(
+            "localhost",
+            "test",
+            Duration::from_secs(1),
+            Sampling {
+                temperature: 0.0,
+                top_p: 1.0,
+                num_ctx: NonZeroU32::MIN,
+                num_predict: NonZeroU32::MIN,
+            },
+        );
+        let request = client.request("example := Prop", 23);
+        assert_eq!(request["prompt"], "example := Prop");
+        assert_eq!(request["options"]["seed"], 23);
+        assert!(request.get("format").is_none());
+        assert_eq!(request["think"], false);
+        assert_eq!(request["stream"], false);
     }
 
     #[test]
