@@ -13,7 +13,7 @@
 
 use std::{
     cell::OnceCell,
-    collections::{BTreeSet, HashMap},
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -70,13 +70,7 @@ pub struct Profiler {
     profdata: PathBuf,
     cov: PathBuf,
     library: PathBuf,
-    catalog: OnceCell<Catalog>,
-}
-
-/// Every code region in the kernel's coverage map, in a fixed order.
-struct Catalog {
-    regions: Vec<Region>,
-    index: HashMap<Region, u32>,
+    catalog: OnceCell<Vec<Region>>,
 }
 
 impl Profiler {
@@ -103,7 +97,7 @@ impl Profiler {
 
     /// The region catalog, which the first profile read determines.
     pub fn regions(&self) -> &[Region] {
-        self.catalog.get().map_or(&[], |catalog| &catalog.regions)
+        self.catalog.get().map_or(&[], Vec::as_slice)
     }
 
     /// Removes any profile left in `dir`, before a checker run.
@@ -136,31 +130,27 @@ impl Profiler {
         fs::remove_file(dir.join(PROFILE))?;
         fs::remove_file(dir.join(INDEXED))?;
 
-        let (all, reached, executions) = decode(&export)?;
-        let changed = "the kernel's coverage map changed during the run";
-        let catalog = match self.catalog.get() {
-            Some(catalog) if catalog.regions.len() != all.len() => return Err(changed.into()),
-            Some(catalog) => catalog,
-            None => self.catalog.get_or_init(|| Catalog::new(all)),
-        };
-        // Both are sorted, so the indices come out ascending.
-        let regions = reached
-            .iter()
-            .map(|region| catalog.index.get(region).copied().ok_or(changed))
-            .collect::<std::result::Result<_, _>>()?;
+        let counts = decode(&export)?;
+        // A region's position in the full sorted map is its ID, even at count zero.
+        if let Some(catalog) = self.catalog.get()
+            && counts.keys().ne(catalog)
+        {
+            return Err("the kernel's coverage map changed during the run".into());
+        }
+        let mut regions = Vec::new();
+        let mut executions = 0u64;
+        for (id, &count) in counts.values().enumerate() {
+            if count > 0 {
+                regions.push(u32::try_from(id)?);
+                executions = executions.saturating_add(count);
+            }
+        }
+        self.catalog.get_or_init(|| counts.into_keys().collect());
         Ok(Some(Coverage {
             regions,
             executions,
             complete,
         }))
-    }
-}
-
-impl Catalog {
-    fn new(regions: BTreeSet<Region>) -> Self {
-        let regions: Vec<Region> = regions.into_iter().collect();
-        let index = (0..).zip(&regions).map(|(i, r)| (r.clone(), i)).collect();
-        Self { regions, index }
     }
 }
 
@@ -192,11 +182,10 @@ struct Function {
     regions: Vec<Vec<u64>>,
 }
 
-/// Every code region in an `llvm-cov export`, those with a positive count,
-/// and the sum of their counts.
-fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>, u64)> {
+/// Execution counts for all kernel code regions, in catalog order.
+fn decode(export: &str) -> Result<BTreeMap<Region, u64>> {
     let export: Export = serde_json::from_str(export)?;
-    let (mut all, mut reached, mut executions) = (BTreeSet::new(), BTreeSet::new(), 0u64);
+    let mut counts = BTreeMap::new();
     for function in export.data.iter().flat_map(|data| &data.functions) {
         for region in &function.regions {
             let &[line, column, end_line, end_column, count, file, _, kind] = region.as_slice()
@@ -216,14 +205,11 @@ fn decode(export: &str) -> Result<(BTreeSet<Region>, BTreeSet<Region>, u64)> {
             })?;
             let span = [line, column, end_line, end_column];
             let region = (path.to_owned(), function.name.clone(), span);
-            if count > 0 {
-                reached.insert(region.clone());
-            }
-            executions = executions.saturating_add(count);
-            all.insert(region);
+            let total = counts.entry(region).or_insert(0u64);
+            *total = total.saturating_add(count);
         }
     }
-    Ok((all, reached, executions))
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -265,24 +251,28 @@ mod tests {
     }
 
     #[test]
-    fn only_code_regions_with_a_count_are_reached() {
-        let (all, reached, executions) = decode(&export([1, 0, 4])).unwrap();
-        assert_eq!(executions, 5, "the skipped region's count is not work");
+    fn only_kernel_code_regions_are_counted() {
+        let counts = decode(&export([1, 0, 4])).unwrap();
         let region = |file: &str, function: &str, line| {
             (file.to_owned(), function.to_owned(), [line, 1, line, 9])
         };
-        let all_expected = [
-            region("expr.h", "f", 2),
-            region("type_checker.cpp", "f", 1),
-            region("type_checker.cpp", "g", 1),
-        ];
-        assert_eq!(all, BTreeSet::from(all_expected.clone()));
         assert_eq!(
-            reached,
-            BTreeSet::from([all_expected[1].clone(), all_expected[2].clone()])
+            counts,
+            BTreeMap::from([
+                (region("expr.h", "f", 2), 0),
+                (region("type_checker.cpp", "f", 1), 1),
+                (region("type_checker.cpp", "g", 1), 4),
+            ])
         );
         let outside = export([1, 0, 4]).replace("/src/kernel/expr.h", "/src/runtime/object.h");
         assert!(decode(&outside).is_err(), "only kernel files are counted");
+    }
+
+    #[test]
+    fn repeated_regions_share_one_id_and_contribute_all_executions() {
+        let repeated = export([2, 0, 4]).replace(r#""g""#, r#""f""#);
+        let counts = decode(&repeated).unwrap();
+        assert_eq!(counts.into_values().collect::<Vec<_>>(), [0, 6]);
     }
 
     /// Stub tools: `llvm-profdata` copies the raw profile and `llvm-cov`
@@ -300,6 +290,21 @@ mod tests {
         }
         fs::write(root.join("library"), "").unwrap();
         Profiler::new(&llvm, &root.join("library")).unwrap()
+    }
+
+    #[test]
+    fn changes_to_unreached_regions_invalidate_the_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let profiler = profiler(dir);
+        let original = export([1, 0, 4]);
+        fs::write(dir.join(PROFILE), &original).unwrap();
+        profiler.read(dir, true).unwrap();
+
+        let changed = original.replace("expr.h", "level.h");
+        fs::write(dir.join(PROFILE), changed).unwrap();
+        let error = profiler.read(dir, true).unwrap_err();
+        assert!(error.to_string().contains("coverage map changed"));
     }
 
     #[test]
