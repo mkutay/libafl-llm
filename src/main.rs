@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{ArgAction, Args, CommandFactory, Parser};
+use clap::{ArgAction, Args, CommandFactory, Parser, builder::ArgPredicate};
 use libafl_llm::{
     Result,
     arms::{Arm, Intent},
@@ -41,12 +41,25 @@ struct FuzzArgs {
     /// New directory for the run.
     #[arg(long, value_name = "NEW_DIR")]
     output: PathBuf,
-    /// Arena corpus directory.
-    #[arg(long, value_name = "DIR", default_value = "arena/corpus")]
-    corpus: PathBuf,
-    /// Select seeds by name prefix.
-    #[arg(long, value_name = "PREFIX", default_value = "tutorial/")]
+    /// Directory of .ndjson exports or a JSON manifest. Defaults to the bundled seeds.
+    #[arg(long, value_name = "PATH")]
+    seeds: Option<PathBuf>,
+    /// Seed name prefix. Defaults to tutorial/ for bundled seeds and all names with --seeds.
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        hide_default_value = true,
+        default_value = "tutorial/",
+        default_value_if("seeds", ArgPredicate::IsPresent, "")
+    )]
     group: String,
+    /// Separate directory or manifest of exports the checkers must reject.
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "arena/corpus/inputs/controls.json"
+    )]
+    controls: PathBuf,
     /// Comma-separated intents. Repeat an intent to give it more weight.
     #[arg(
         long,
@@ -112,8 +125,11 @@ fn run() -> Result<()> {
         con_leche: args.con_leche,
         llvm: args.llvm,
         output: args.output,
-        corpus: args.corpus,
+        seeds: args
+            .seeds
+            .unwrap_or_else(|| "arena/corpus/inputs/seeds.json".into()),
         group: args.group,
+        controls: args.controls,
         intents: args.intents,
         requests: args.requests,
         seed: args.seed,
@@ -147,9 +163,8 @@ fn run() -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fixed_campaign_preserves_intent_order_and_weights() {
-        let Cli::Fuzz(args) = Cli::try_parse_from([
+    fn args(options: &[&str]) -> FuzzArgs {
+        let required = [
             "libafl-llm",
             "fuzz",
             "--arm",
@@ -164,12 +179,22 @@ mod tests {
             "llvm",
             "--output",
             "out",
-            "--grow",
-            "false",
-            "--intents",
-            "same,near,near,cost",
-        ])
-        .unwrap();
+        ];
+        let Cli::Fuzz(args) = Cli::try_parse_from(required.iter().chain(options)).unwrap();
+        args
+    }
+
+    #[test]
+    fn custom_seeds_do_not_inherit_the_tutorial_filter() {
+        assert_eq!(args(&[]).group, "tutorial/");
+        assert_eq!(args(&["--group", ""]).group, "");
+        assert_eq!(args(&["--seeds", "mine"]).group, "");
+        assert_eq!(args(&["--seeds", "mine", "--group", "test"]).group, "test");
+    }
+
+    #[test]
+    fn fixed_campaign_preserves_intent_order_and_weights() {
+        let args = args(&["--grow", "false", "--intents", "same,near,near,cost"]);
         assert!(!args.grow);
         assert_eq!(
             args.intents,

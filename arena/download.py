@@ -23,6 +23,14 @@ FILE_LIMIT = 16 * 1024 * 1024
 BUNDLE_TEST_LIMIT = 10 * 1024 * 1024
 ROLES = {"accept": "seed", "reject": "negative_control", "either": "exploratory"}
 BUCKETS = {"accept": "good", "reject": "bad", "either": "neither"}
+CONTROLS = {
+    "tutorial/002_badDef",
+    "tutorial/009_forallSortBad",
+    "tutorial/010_nonTypeType",
+    "tutorial/012_nonPropThm",
+    "tutorial/014_selfProof",
+    "tutorial/019_tut06_bad01",
+}
 
 
 def info(data: bytes) -> dict[str, int | str]:
@@ -161,6 +169,26 @@ def export_info(data: bytes) -> dict[str, Any]:
     return {"metadata": header, "axioms": axioms, "parse_error": error}
 
 
+def write_manifests(
+    directory: Path, revision: str, cases: list[dict[str, Any]]
+) -> None:
+    seeds, controls = {}, {}
+    for case in cases:
+        name = case["name"]
+        if case["seed_candidate"]:
+            seeds[f"{name}.ndjson"] = case["upstream"]["sha256"]
+        if name in CONTROLS and case["input"] and case["expected_original"] == "reject":
+            controls[f"{name}.ndjson"] = case["upstream"]["sha256"]
+    if not seeds or len(controls) != len(CONTROLS):
+        raise ValueError("missing seeds or negative controls")
+    for filename, files in (("seeds.json", seeds), ("controls.json", controls)):
+        (directory / filename).write_text(
+            json.dumps({"revision": revision, "files": files}, indent=2, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+
+
 def create_corpus(
     results: bytes,
     tests_archive: bytes,
@@ -291,6 +319,7 @@ def create_corpus(
                 path = output / tree / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
+        write_manifests(output / "inputs", actual_revision, cases)
         for name, value in (
             ("corpus.json", corpus),
             ("provenance.json", provenance),

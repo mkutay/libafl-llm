@@ -11,6 +11,8 @@ fn help_describes_the_fuzz_command() {
         "libafl-llm fuzz",
         "--arm <ARM>",
         "minimal or typed",
+        "--seeds <PATH>",
+        "--controls <PATH>",
         "--intents <LIST>",
         "same,near,boundary,cost",
         "--grow <GROW>",

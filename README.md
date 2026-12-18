@@ -2,7 +2,7 @@
 
 `libafl-llm` fuzzes the official [Lean 4](https://lean-lang.org/) kernel with a local language model ([Gemma 4](https://ollama.com/library/gemma4) for now) using Rust on [LibAFL](https://github.com/AFLplusplus/LibAFL). It takes a declaration the kernel accepts, picks one small subterm and asks the model to rewrite it. The model can be shown the subterm's local context which includes its expected type, the binders in scope, and the types of the constants it uses. Every new mutant is checked by the official kernel and by two independent checkers, [Nanoda](https://github.com/ammkrn/nanoda_lib) and [con-leche](https://github.com/leanprover/con-leche), while the official kernel's code coverage is measured.
 
-The starting declarations come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena), see: [`arena/`](arena/README.md).
+The [bundled exports](arena/README.md) come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena). You can also supply your own Lean exports.
 
 ## Why
 
@@ -21,7 +21,7 @@ Each request carries an _intent_ that sets the goal and the measure of success.
 
 ## How it works
 
-1. **Calibrate.** Every Arena seed in the chosen group is checked by all three checkers.
+1. **Calibrate.** The walker looks for editable sites in each candidate. All three checkers must accept a candidate with a site before it joins the initial corpus. Separate negative controls test the checker setup.
 2. **Pick a site.** For the next corpus entry, the walker lists its _sites_: subterms of the value whose type is known from an annotation, a visible function domain or inference. A site is a path from the value, the binders in scope and the expected type.
 3. **Request.** The request takes one site uniformly, an intent and a request seed.
 4. **Replace.** Prompts print terms in a Lean-like notation, and the model replies with JSON `{"replacement": "<term>"}` in the same notation.
@@ -73,9 +73,13 @@ cargo run --release --locked -- fuzz --arm typed \
   --output runs/typed
 ```
 
-`cargo run -- fuzz --help` lists the options and defaults. `--group` selects Arena seeds by name prefix (default `tutorial/`). `--intents` is the list requests draw from uniformly, so repeating an intent weights it (`same,near,near,boundary,cost`).
+`cargo run -- fuzz --help` lists the options and defaults. The example selects the 90 tutorial candidates in [seeds.json](arena/corpus/inputs/seeds.json). Use `--group tutorial/0` to select a name prefix or `--group ''` for all 122 candidates.
 
-To compare `--arm minimal` and `--arm typed`, give them the same `--group`, `--seed`, `--intents` and `--requests`, and `--grow false`. The corpus then stays fixed and both arms get the same parents, sites, intents and request seeds.
+Pass `--seeds path/to/exports` to use the regular `.ndjson` files directly in a directory. For a pinned selection, pass a JSON manifest with a `revision` string and a `files` object mapping relative `.ndjson` paths to their lowercase SHA-256 hashes. With either explicit source, all names are selected unless you pass `--group`. Names omit the extension and are sorted lexicographically.
+
+The six [negative controls](arena/corpus/inputs/controls.json) stay fixed when you change seeds. To use your own rejection fixtures, pass a separate directory or manifest with `--controls`. Each selection must be nonempty.
+
+`--intents` is the list requests draw from uniformly, so repeating an intent weights it (`same,near,near,boundary,cost`). To compare `--arm minimal` and `--arm typed`, keep the same input files, `--group`, `--seed`, `--intents` and `--requests`, and set `--grow false`. Both arms then get the same parents, sites, intents and request seeds.
 
 Each model request uses its request seed and a JSON schema for the reply. The defaults are `--temperature 0.7`, `--top-p 0.9`, `--num-ctx 8192` context tokens and `--num-predict 512` output tokens. Set `--model-timeout-ms` for Ollama requests (default 300,000 ms) and `--timeout-ms` for checker processes (default 10,000 ms).
 
@@ -83,8 +87,8 @@ Each model request uses its request seed and a JSON schema for the reply. The de
 
 `--output` must be a new directory. It receives:
 
-- `run.json` records run settings, the model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
-- `calibration.json`: verdicts and coverage for every seed and control.
+- `run.json` records the seed and control paths and manifest revisions, run settings, the model digest, checker options, reported versions and source pins (`expected_revision`), and SHA-256 hashes of the checkers, kernel library and LLVM tools.
+- `calibration.json` records the names and SHA-256 hashes of selected seeds and controls in order, with verdicts and coverage for those checked.
 - `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.
@@ -110,7 +114,7 @@ In `src/`:
 - `typing.rs` finds the typed edit sites.
 - `arms/` defines the two context settings and four intents, builds prompts and parses model replies.
 - `mutator.rs` turns a request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop; `summary.rs` totals a run.
-- `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile; `ollama.rs` talks to Ollama; `arena.rs` reads the vendored corpus.
+- `seed.rs` loads seed candidates and negative controls. `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile. `ollama.rs` talks to Ollama.
 
 Before committing:
 

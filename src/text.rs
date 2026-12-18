@@ -617,12 +617,10 @@ fn successors(mut level: Level, count: u64) -> Result<Level> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use serde_json::json;
 
     use super::*;
-    use crate::{arena::Arena, export::tests::pair, export::tests::rows, typing};
+    use crate::{export::tests::pair, export::tests::rows, seed::tests::bundled, typing};
 
     fn constant(text: &str) -> Term {
         Term::Const(Name::new(&[text]), Vec::new())
@@ -748,9 +746,8 @@ mod tests {
     /// parses and inserts back to the same term.
     #[test]
     fn text_round_trips_through_every_seed() {
-        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus");
         let mut checked = 0;
-        for seed in Arena::open(&corpus).unwrap().seeds("").unwrap() {
+        for seed in bundled("") {
             // As in the fuzz loop, seeds whose last row cannot be edited are skipped.
             let Ok(graph) = Graph::parse(&seed.bytes) else {
                 continue;

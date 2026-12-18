@@ -16,15 +16,6 @@ use libafl_llm::{
 };
 use serde_json::{Value, json};
 
-const CONTROLS: [&str; 6] = [
-    "tutorial/002_badDef",
-    "tutorial/009_forallSortBad",
-    "tutorial/010_nonTypeType",
-    "tutorial/012_nonPropThm",
-    "tutorial/014_selfProof",
-    "tutorial/019_tut06_bad01",
-];
-
 /// The stub kernel's profile: three regions, one that every run reaches, one
 /// for exports with an `app` and one for exports with a `letE`. The raw
 /// profile is an `llvm-cov export`, which the stub `llvm-profdata` copies and
@@ -121,30 +112,6 @@ fn identity() -> String {
     ])
 }
 
-/// A corpus of the given seeds and the six oracle controls.
-fn corpus(root: &Path, seeds: &[String]) -> PathBuf {
-    let directory = root.join("corpus");
-    fs::create_dir(&directory).unwrap();
-    let control = ndjson(&[
-        json!({"meta": {"format": {"version": "3.1.0"}}}),
-        json!({"REJECT": true}),
-    ]);
-    let seeds = seeds
-        .iter()
-        .enumerate()
-        .map(|(i, bytes)| (format!("tutorial/seed-{i}"), bytes, true));
-    let controls = CONTROLS.map(|name| (name.to_owned(), &control, false));
-    let mut tests = Vec::new();
-    for (index, (name, bytes, seed)) in seeds.chain(controls).enumerate() {
-        let input = format!("{index}.ndjson");
-        fs::write(directory.join(&input), bytes).unwrap();
-        tests.push(json!({"name": name, "input": input, "seed_candidate": seed, "upstream": {"sha256": sha256(bytes.as_bytes())}}));
-    }
-    let catalog = json!({"arena_revision": "fixture", "tests": tests});
-    fs::write(directory.join("corpus.json"), catalog.to_string()).unwrap();
-    directory
-}
-
 fn reply(text: &str) -> Reply {
     Reply {
         text: text.into(),
@@ -157,9 +124,22 @@ fn reply(text: &str) -> Reply {
 
 fn config(root: &Path, seeds: &[String], arm: Arm, requests: u64, grow: bool) -> Config {
     let (lean, nanoda, con_leche, llvm) = checkers(root);
+    let candidates = root.join("seeds");
+    fs::create_dir(&candidates).unwrap();
+    for (i, bytes) in seeds.iter().enumerate() {
+        fs::write(candidates.join(format!("seed-{i:04}.ndjson")), bytes).unwrap();
+    }
+    let controls = root.join("controls");
+    fs::create_dir(&controls).unwrap();
+    let reject = ndjson(&[
+        json!({"meta": {"format": {"version": "3.1.0"}}}),
+        json!({"REJECT": true}),
+    ]);
+    fs::write(controls.join("bad.ndjson"), reject).unwrap();
     Config {
-        corpus: corpus(root, seeds),
-        group: "tutorial/".into(),
+        seeds: candidates,
+        group: "seed-".into(),
+        controls,
         lean,
         nanoda,
         con_leche,
@@ -258,6 +238,9 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(attempts.len(), 8);
     let run: Value =
         serde_json::from_slice(&fs::read(config.output.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run["seeds"], json!(config.seeds));
+    assert_eq!(run["group"], config.group);
+    assert_eq!(run["controls"], json!(config.controls));
     assert_eq!(run["model_digest"], "stub");
     assert_eq!(run["ollama"], config.ollama);
     assert_eq!(run["model_timeout_ms"], 15_000);
@@ -329,7 +312,14 @@ fn every_model_request_is_accounted_for() {
     let calibration: Value =
         serde_json::from_slice(&fs::read(config.output.join("calibration.json")).unwrap()).unwrap();
     assert_eq!(calibration["seeds"][0]["admitted"], true);
-    assert_eq!(calibration["controls"].as_array().unwrap().len(), 7);
+    assert_eq!(calibration["seeds"][0]["name"], "seed-0000");
+    assert_eq!(
+        calibration["seeds"][0]["sha256"],
+        sha256(one_site().as_bytes())
+    );
+    assert_eq!(calibration["controls"].as_array().unwrap().len(), 2);
+    assert_eq!(calibration["controls"][0]["name"], "bad");
+    assert_eq!(calibration["controls"][1]["name"], "malformed");
     let regions: Value =
         serde_json::from_slice(&fs::read(config.output.join("regions.json")).unwrap()).unwrap();
     assert_eq!(

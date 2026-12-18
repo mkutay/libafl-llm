@@ -858,12 +858,10 @@ impl Graph {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::Path;
-
     use serde_json::json;
 
     use super::*;
-    use crate::{arena::Arena, text, typing};
+    use crate::{seed::tests::bundled, text, typing};
 
     pub(crate) fn rows(rows: &[Value]) -> Graph {
         let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
@@ -1039,9 +1037,8 @@ pub(crate) mod tests {
     /// same rows, plus the new ones.
     #[test]
     fn edited_exports_parse_back_for_every_seed() {
-        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("arena/corpus");
         let mut edited = 0;
-        for seed in Arena::open(&corpus).unwrap().seeds("tutorial/").unwrap() {
+        for seed in bundled("tutorial/") {
             let Ok(graph) = Graph::parse(&seed.bytes) else {
                 continue;
             };

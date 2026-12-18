@@ -13,7 +13,6 @@
 
 #![cfg(unix)]
 
-pub mod arena;
 pub mod arms;
 pub mod checkers;
 pub mod coverage;
@@ -22,6 +21,7 @@ pub mod fuzz;
 pub mod mutator;
 pub mod ollama;
 mod process;
+pub mod seed;
 pub mod summary;
 pub mod term;
 pub mod text;

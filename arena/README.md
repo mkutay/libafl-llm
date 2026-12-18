@@ -9,7 +9,7 @@
 
 A *seed candidate* is a test that Arena expects to be accepted and whose export has format 3.1.0 and no axioms. That gives 122 candidates, 90 of them tutorials. This syntactic selection is not a full analysis of assumptions. An Arena label applies only to the original export.
 
-`libafl-llm` checks each export it reads against its SHA-256 in `corpus.json`.
+The downloader writes [seeds.json](corpus/inputs/seeds.json) and [controls.json](corpus/inputs/controls.json) beside the exports. Each manifest pins the upstream revision and the SHA-256 of each listed file. The fuzzer reads these two lists independently and checks the selected files against their hashes. The full catalog is only needed to inspect the source data.
 
 ## Refreshing the corpus
 

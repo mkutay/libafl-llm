@@ -11,7 +11,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
@@ -42,32 +42,25 @@ use serde_json::json;
 
 use crate::{
     Result,
-    arena::Arena,
     arms::{Arm, Intent},
     checkers::{Checked, CheckerSetup, Checkers, Verdict},
     coverage::Tools,
     export::Graph,
     mutator::{Attempt, Journal, Local},
     ollama::{Ollama, Reply, Sampling},
+    seed::{self, Seed},
     sha256,
     summary::{Summary, totals},
     typing::sites,
 };
 
-/// Arena tutorial exports that every checker must refuse; they test the oracle.
-const CONTROLS: [&str; 6] = [
-    "tutorial/002_badDef",
-    "tutorial/009_forallSortBad",
-    "tutorial/010_nonTypeType",
-    "tutorial/012_nonPropThm",
-    "tutorial/014_selfProof",
-    "tutorial/019_tut06_bad01",
-];
-
 pub struct Config {
-    pub corpus: PathBuf,
-    /// Seeds are the Arena seed candidates whose names start with this.
+    /// Directory or manifest of candidate exports.
+    pub seeds: PathBuf,
+    /// Select candidate names starting with this prefix.
     pub group: String,
+    /// Independent exports that every checker must refuse.
+    pub controls: PathBuf,
     /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
     pub lean: PathBuf,
     /// Nanoda's `nanoda_bin` at revision `7aa17cf`.
@@ -108,9 +101,11 @@ struct RunRecord<'a> {
     requests: NonZeroU64,
     seed: u64,
     grow: bool,
-    corpus: &'a Path,
+    seeds: &'a Path,
+    seed_revision: Option<&'a str>,
     group: &'a str,
-    arena_revision: &'a str,
+    controls: &'a Path,
+    control_revision: Option<&'a str>,
     model: &'a str,
     model_digest: &'a str,
     ollama: &'a str,
@@ -159,7 +154,8 @@ pub fn run_with_model(
     }
     config.sampling.validate()?;
     let started = Instant::now();
-    let arena = Arena::open(&config.corpus)?;
+    let candidates = seed::load(&config.seeds, &config.group)?;
+    let controls = seed::load(&config.controls, "")?;
     let checkers = Checkers::new(
         &config.lean,
         &config.nanoda,
@@ -176,9 +172,11 @@ pub fn run_with_model(
         requests: config.requests,
         seed: config.seed,
         grow: config.grow,
-        corpus: &config.corpus,
+        seeds: &config.seeds,
+        seed_revision: candidates.revision.as_deref(),
         group: &config.group,
-        arena_revision: &arena.revision,
+        controls: &config.controls,
+        control_revision: controls.revision.as_deref(),
         model: &config.model,
         model_digest: &initial_digest,
         ollama: &config.ollama,
@@ -191,7 +189,7 @@ pub fn run_with_model(
     };
     create(output)?;
     write(&output.join("run.json"), &record)?;
-    let (seeds, baseline) = calibrate(&arena, &config.group, &checkers, output)?;
+    let (seeds, baseline) = calibrate(candidates.entries, &controls.entries, &checkers, output)?;
 
     // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
     let (grow, mut covered) = (config.grow, baseline.clone());
@@ -218,11 +216,12 @@ pub fn run_with_model(
         &mut objective,
     )?;
     let mut scheduler = QueueScheduler::new();
-    let seen = seeds.iter().map(|bytes| sha256(bytes)).collect();
-    for bytes in seeds {
+    let mut seen = HashSet::new();
+    for seed in seeds {
+        seen.insert(seed.sha256);
         let id = state
             .corpus_mut()
-            .add(Testcase::new(BytesInput::new(bytes)))?;
+            .add(Testcase::new(BytesInput::new(seed.bytes)))?;
         Scheduler::<BytesInput, _>::on_add(&mut scheduler, &mut state, id)?;
     }
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
@@ -331,63 +330,68 @@ fn recheck<'a>(bytes: &[u8], attempts: &'a [Attempt], executor: &Kernels) -> Res
 /// Checks the seeds and the oracle controls. Returns the seeds that have a
 /// site and that every checker accepts, and the kernel regions they reach.
 fn calibrate(
-    arena: &Arena,
-    group: &str,
+    candidates: Vec<Seed>,
+    fixtures: &[Seed],
     checkers: &Checkers,
     output: &Path,
-) -> Result<(Vec<Vec<u8>>, BTreeSet<u32>)> {
+) -> Result<(Vec<Seed>, BTreeSet<u32>)> {
     let work = output.join("work");
     let (mut seeds, mut corpus, mut baseline) = (Vec::new(), Vec::new(), BTreeSet::new());
-    for seed in arena.seeds(group)? {
+    for seed in candidates {
         let sites = Graph::parse(&seed.bytes).and_then(|graph| sites(&graph));
         let sites = sites.map_or(0, |sites| sites.len());
         let checked = (sites > 0)
             .then(|| checkers.check(&seed.bytes, &work))
             .transpose()?;
         let admitted = checked.as_ref().is_some_and(Checked::accepted);
-        let hash = sha256(&seed.bytes);
-        if admitted {
-            let coverage = checked.as_ref().and_then(|c| c.coverage.as_ref());
-            baseline.extend(coverage.into_iter().flat_map(|c| &c.regions));
-            let input = output.join("inputs").join(format!("{hash}.ndjson"));
-            fs::write(input, &seed.bytes)?;
-            corpus.push(seed.bytes);
-        }
         seeds.push(json!({
             "name": seed.name,
-            "sha256": hash,
+            "sha256": seed.sha256,
             "sites": sites,
             "checked": checked,
             "admitted": admitted,
         }));
+        if admitted {
+            let coverage = checked.as_ref().and_then(|c| c.coverage.as_ref());
+            baseline.extend(coverage.into_iter().flat_map(|c| &c.regions));
+            fs::write(
+                output.join(format!("inputs/{}.ndjson", seed.sha256)),
+                &seed.bytes,
+            )?;
+            corpus.push(seed);
+        }
     }
 
     let (mut controls, mut sound) = (Vec::new(), true);
-    for name in CONTROLS {
-        let checked = checkers.check(&arena.export(name)?.bytes, &work)?;
+    for fixture in fixtures {
+        let checked = checkers.check(&fixture.bytes, &work)?;
         sound &= checked
             .verdicts
             .iter()
             .all(|v| matches!(v, Verdict::Rejected | Verdict::Panic));
-        controls.push(json!({"name": name, "checked": checked}));
+        controls.push(json!({"name": fixture.name, "sha256": fixture.sha256, "checked": checked}));
     }
     // A valid header followed by a broken row must be a parse error everywhere.
-    let bytes = arena.export(CONTROLS[0])?.bytes;
-    let header = bytes
+    let header = fixtures
+        .first()
+        .ok_or("missing rejection controls")?
+        .bytes
         .split(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
-    let checked = checkers.check(&[header, b"\n{\n".as_slice()].concat(), &work)?;
+    let malformed = [header, b"\n{\n".as_slice()].concat();
+    let checked = checkers.check(&malformed, &work)?;
     sound &= checked.verdicts.iter().all(|v| *v == Verdict::ParseError);
-    controls.push(json!({"name": "malformed", "checked": checked}));
+    controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
 
     write(
         &output.join("calibration.json"),
         &BTreeMap::from([("seeds", seeds), ("controls", controls)]),
     )?;
     if corpus.is_empty() {
-        let error = format!("no seed in {group:?} has a site and is accepted by every checker");
-        return Err(error.into());
+        return Err(
+            "no seed has a site and is accepted by every checker, see calibration.json".into(),
+        );
     }
     if !sound {
         return Err("an oracle control was not refused as expected; see calibration.json".into());
