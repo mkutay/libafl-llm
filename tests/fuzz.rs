@@ -179,6 +179,37 @@ fn read_json(path: PathBuf) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+/// Inject a failure on a particular export check, preserving the stub's usual responses.
+fn fail_on_check(path: &Path, check: usize, failure: &str) {
+    let stub = fs::read_to_string(path).unwrap();
+    let body = stub.strip_prefix("#!/bin/sh\n").unwrap();
+    script(
+        path,
+        &format!(
+            r#"if [ "$1" != --help ]; then
+    count=0
+    [ ! -f checker-calls ] || read -r count < checker-calls
+    count=$((count + 1))
+    printf '%s\n' "$count" > checker-calls
+    if [ "$count" -eq {check} ]; then
+        {failure}
+    fi
+fi
+{body}"#
+        ),
+    );
+}
+
+fn checker_calls(config: &Config) -> usize {
+    fs::read_to_string(config.output.join("work/checker-calls"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+const CON_LECHE_SETUP_ERROR: &str = "echo 'con-leche: unknown option' >&2; exit 3";
+
 #[test]
 fn every_model_request_is_accounted_for() {
     let root = tempfile::tempdir().unwrap();
@@ -423,6 +454,137 @@ fn a_final_digest_error_keeps_the_summary() {
         summary.as_object().unwrap().get("model_unchanged"),
         Some(&Value::Null)
     );
+}
+
+#[test]
+fn setup_errors_stop_calibration_and_keep_the_failed_input() {
+    for (check, entries, input) in [
+        (1, "controls", "bad"),
+        (2, "controls", "malformed"),
+        (3, "seeds", "seed-0000"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(
+            root.path(),
+            &[one_site(), identity()],
+            Arm::Minimal,
+            1,
+            false,
+        );
+        fail_on_check(
+            &config.comparisons[&Comparison::ConLeche],
+            check,
+            CON_LECHE_SETUP_ERROR,
+        );
+        let error = fuzz::run_with_model(
+            &config,
+            || Ok("stub".into()),
+            |_, _| unreachable!("failed calibration must stop generation"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("con-leche setup error"), "{error}");
+        assert_eq!(checker_calls(&config), check);
+        let log = read_json(config.output.join("calibration.json"));
+        let record = log[entries].as_array().unwrap().last().unwrap();
+        assert_eq!(record["name"], input);
+        assert_eq!(
+            record["checked"]["comparisons"]["con-leche"]["verdict"],
+            "setup_error"
+        );
+        if entries == "seeds" {
+            assert_eq!(record["admitted"], false);
+        }
+        assert!(config.output.join("regions.json").exists());
+    }
+}
+
+#[test]
+fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
+    for (name, binary, failure, comparisons) in [
+        (
+            "official",
+            "leanchecker",
+            "echo 'uncaught exception: permission denied' >&2; exit 1",
+            0,
+        ),
+        (
+            "nanoda",
+            "nanoda",
+            "echo 'Error: failed to open configuration file: fixture' >&2; exit 1",
+            1,
+        ),
+        ("con-leche", "con-leche", CON_LECHE_SETUP_ERROR, 2),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path(), &[one_site()], Arm::Minimal, 2, true);
+        fail_on_check(&root.path().join("bin").join(binary), 4, failure);
+        let mut calls = 0;
+        let error = fuzz::run_with_model(
+            &config,
+            || Ok("stub".into()),
+            |_, _| {
+                calls += 1;
+                Ok(reply(r#"{"replacement": "(fun (x : Type) => x) Prop"}"#))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&format!("{name} setup error")), "{error}");
+        assert_eq!(calls, 1);
+        let mut attempts = lines(&config.output.join("attempts.jsonl"));
+        assert_eq!(attempts.len(), 1);
+        let attempt = &mut attempts[0];
+        assert_eq!(attempt["disposition"], "failed");
+        assert_eq!(attempt["tokens"], json!([10, 3]));
+        assert_eq!(attempt["error"], error);
+        assert_eq!(attempt["admitted"], false);
+        let checked: Checked = serde_json::from_value(attempt["checked"].take()).unwrap();
+        assert_eq!(checked.verdicts().last(), Some((name, Verdict::SetupError)));
+        assert_eq!(checked.comparisons.len(), comparisons);
+        assert!(!config.output.join("leads.json").exists());
+        assert!(!config.output.join("summary.json").exists());
+    }
+}
+
+#[test]
+fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
+    for repeat in 1..=2 {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path(), &[one_site()], Arm::Minimal, 1, false);
+        let check = 4 + repeat;
+        fail_on_check(
+            &config.comparisons[&Comparison::ConLeche],
+            check,
+            CON_LECHE_SETUP_ERROR,
+        );
+        let error = fuzz::run_with_model(
+            &config,
+            || Ok("stub".into()),
+            |_, _| Ok(reply(r#"{"replacement": "let x : Type := Prop; x"}"#)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            format!("con-leche setup error on repeat {repeat} of request 0")
+        );
+        assert_eq!(checker_calls(&config), check);
+        let attempts = lines(&config.output.join("attempts.jsonl"));
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["disposition"], "checked");
+        let leads = read_json(config.output.join("leads.json"));
+        let lead = &leads[0];
+        assert_eq!(lead["checked"], attempts[0]["checked"]);
+        assert_eq!(lead["reproduced"], false);
+        let repeats = lead["repeats"].as_array().unwrap();
+        assert_eq!(repeats.len(), repeat);
+        assert_eq!(
+            repeats[repeat - 1]["comparisons"]["con-leche"]["verdict"],
+            "setup_error"
+        );
+        assert!(!config.output.join("summary.json").exists());
+    }
 }
 
 #[test]

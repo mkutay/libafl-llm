@@ -224,7 +224,8 @@ impl Checkers {
         })
     }
 
-    /// Read the official profile before running any comparison.
+    /// Read the official profile before running comparisons, stopping at the first
+    /// setup error and returning the results collected so far.
     pub fn check(&self, export: &[u8], dir: &Path) -> Result<Checked> {
         self.profiler.clear(dir)?;
         let run = self.official.run(export, dir, self.timeout)?;
@@ -242,9 +243,14 @@ impl Checkers {
                 .to_owned()
         });
         let mut comparisons = BTreeMap::new();
-        for (&kind, program) in &self.comparisons {
-            let result = kind.check(program, export, dir, self.timeout)?;
-            comparisons.insert(kind, result);
+        if official.verdict != Verdict::SetupError {
+            for (&kind, program) in &self.comparisons {
+                let result = kind.check(program, export, dir, self.timeout)?;
+                comparisons.insert(kind, result);
+                if result.verdict == Verdict::SetupError {
+                    break;
+                }
+            }
         }
         Ok(Checked {
             official,

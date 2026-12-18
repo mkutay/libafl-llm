@@ -94,12 +94,12 @@ Each model request uses its request seed and a JSON schema for the reply. The de
 - `attempts.jsonl`: one line per request: parent, site, intent, prompt, reply, tokens, replacement, disposition (`failed`, `invalid`, `out_of_scope`, `unchanged`, `duplicate` or `checked`), verdicts and coverage.
 - `regions.json`: the kernel's code regions (file, function, span), which coverage indexes.
 - `inputs/` and `prompts/`: every checked export and every prompt, named by SHA-256.
-- `leads.json`: the leads with their two repeat checks.
+- `leads.json` records leads and the repeat checks completed for each.
 - `summary.json` totals dispositions, verdicts, new regions, partial profiles, official timeouts, tokens and time for the whole run and for each observed intent. It records the region catalog and baseline counts, lead counts and final corpus size once for the run.
 
 Each attempt records `tokens` as `[prompt_tokens, output_tokens]` or `null` when either count is missing. The summary totals complete pairs and counts model requests without a pair in `requests_missing_tokens`.
 
-If a checker or coverage error stops the run, the attempt log keeps the request, its token counts when available and the error. The region catalog is written after calibration so it is available when reading an interrupted run. A failed final digest lookup reports an error after writing `summary.json` with `model_unchanged: null`.
+An explicit checker setup error stops the run and names the checker. Its result and any earlier results for the input are kept in `calibration.json`, `attempts.jsonl` or `leads.json`, depending on when it occurred. If a checker or coverage error stops the campaign, the attempt log keeps the request, its token counts when available and the error. The region catalog is written alongside the calibration log. A failed final digest lookup reports an error after writing `summary.json` with `model_unchanged: null`.
 
 Each `checked` record pairs the verdict and elapsed seconds under `official` and under each name in `comparisons`. The summary counts combinations such as `official=Rejected/nanoda=Panic/con-leche=Rejected`. A lead reproduces when each named verdict matches on both repeats. Timing can vary.
 

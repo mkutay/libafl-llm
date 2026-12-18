@@ -59,13 +59,13 @@ pub struct CoverageTotals {
     pub partial_runs: usize,
 }
 
-/// A lead in `leads.json`, with two more checks of the same export.
+/// A lead in `leads.json`, with up to two repeat checks of the same export.
 #[derive(Serialize)]
 pub(crate) struct Lead<'a> {
     pub(crate) request: usize,
     pub(crate) mutant: String,
     pub(crate) checked: &'a Checked,
-    pub(crate) repeats: [Checked; 2],
+    pub(crate) repeats: Vec<Checked>,
     pub(crate) reproduced: bool,
 }
 

@@ -12,6 +12,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashSet},
+    fmt::Display,
     fs,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
@@ -188,8 +189,8 @@ pub fn run_with_model(
         &output.join("calibration.json"),
         &BTreeMap::from([("seeds", seed_log), ("controls", control_log)]),
     )?;
-    let (seeds, baseline) = calibration?;
     write_json(&output.join("regions.json"), checkers.profiler.regions())?;
+    let (seeds, baseline) = calibration?;
 
     // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
     let (grow, mut covered) = (config.grow, baseline.clone());
@@ -262,14 +263,13 @@ pub fn run_with_model(
 
     let journal = journal.borrow();
     let solutions = state.solutions();
-    let leads = solutions
-        .ids()
-        .map(|id| {
-            let bytes = solutions.cloned_input_for_id(id)?;
-            recheck(bytes.as_ref(), journal.attempts(), &executor)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut leads = Vec::new();
+    let rechecks = solutions.ids().try_for_each(|id| {
+        let bytes = solutions.cloned_input_for_id(id)?;
+        recheck(bytes.as_ref(), journal.attempts(), &executor, &mut leads)
+    });
     write_json(&output.join("leads.json"), &leads)?;
+    rechecks?;
     fs::remove_dir_all(&executor.work)?;
 
     let model_unchanged = digest().map(|final_digest| final_digest == initial_digest);
@@ -300,7 +300,12 @@ fn create_run_dir(output: &Path) -> Result<()> {
 }
 
 /// Checks a lead twice more, to see whether its verdicts repeat.
-fn recheck<'a>(bytes: &[u8], attempts: &'a [Attempt], executor: &Kernels) -> Result<Lead<'a>> {
+fn recheck<'a>(
+    bytes: &[u8],
+    attempts: &'a [Attempt],
+    executor: &Kernels,
+    leads: &mut Vec<Lead<'a>>,
+) -> Result<()> {
     let mutant = sha256(bytes);
     let attempt = attempts
         .iter()
@@ -310,17 +315,29 @@ fn recheck<'a>(bytes: &[u8], attempts: &'a [Attempt], executor: &Kernels) -> Res
         .checked
         .as_ref()
         .ok_or("a lead has no checker results")?;
-    let repeats = [
-        executor.checkers.check(bytes, &executor.work)?,
-        executor.checkers.check(bytes, &executor.work)?,
-    ];
-    Ok(Lead {
+    let index = leads.len();
+    leads.push(Lead {
         request: attempt.request,
         mutant,
         checked,
-        reproduced: repeats.iter().all(|r| r.verdicts().eq(checked.verdicts())),
-        repeats,
-    })
+        repeats: Vec::new(),
+        reproduced: false,
+    });
+    let lead = &mut leads[index];
+    for number in 1..=2 {
+        let repeat = executor.checkers.check(bytes, &executor.work)?;
+        let setup = require_checker_setup(
+            &repeat,
+            format_args!("on repeat {number} of request {}", attempt.request),
+        );
+        lead.repeats.push(repeat);
+        setup?;
+    }
+    lead.reproduced = lead
+        .repeats
+        .iter()
+        .all(|r| r.verdicts().eq(checked.verdicts()));
+    Ok(())
 }
 
 /// Require rejection of the negative controls and a parse error on a broken row.
@@ -337,6 +354,7 @@ fn validate_checkers(
             .verdicts()
             .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
         controls.push(json!({"name": fixture.name, "sha256": fixture.sha256, "checked": checked}));
+        require_checker_setup(&checked, format_args!("on control {}", fixture.name))?;
     }
     // A valid header followed by a broken row must be a parse error everywhere.
     let header = fixtures
@@ -350,6 +368,7 @@ fn validate_checkers(
     let checked = checkers.check(&malformed, work)?;
     sound &= checked.verdicts().all(|(_, v)| v == Verdict::ParseError);
     controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
+    require_checker_setup(&checked, "on the malformed control")?;
     if !sound {
         return Err("an oracle control was not refused as expected; see calibration.json".into());
     }
@@ -405,8 +424,10 @@ fn calibrate_seeds(
             "checked": checked,
             "admitted": admitted,
         }));
+        let Some(checked) = checked else { continue };
+        require_checker_setup(&checked, format_args!("on seed {}", seed.name))?;
         if admitted {
-            if let Some(coverage) = checked.and_then(|c| c.coverage) {
+            if let Some(coverage) = checked.coverage {
                 baseline.extend(coverage.regions);
             }
             fs::write(
@@ -427,6 +448,13 @@ fn calibrate_seeds(
         );
     }
     Ok((corpus, baseline))
+}
+
+fn require_checker_setup(checked: &Checked, context: impl Display) -> Result<()> {
+    if let Some((name, _)) = checked.verdicts().find(|(_, v)| *v == Verdict::SetupError) {
+        return Err(format!("{name} setup error {context}").into());
+    }
+    Ok(())
 }
 
 fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
@@ -470,6 +498,8 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for Kernels {
             .checkers
             .check(input.as_ref(), &self.work)
             .map_err(failure)?;
+        self.journal.borrow_mut().checked(&checked);
+        require_checker_setup(&checked, "while checking a mutant").map_err(failure)?;
         let exit = if checked.verdicts().any(|(_, v)| v == Verdict::Timeout) {
             ExitKind::Timeout
         } else if checked.verdicts().any(|(_, v)| v == Verdict::Signal) {
@@ -477,7 +507,6 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for Kernels {
         } else {
             ExitKind::Ok
         };
-        self.journal.borrow_mut().checked(&checked);
         self.observers.0.0 = Some(checked);
         Ok(exit)
     }
