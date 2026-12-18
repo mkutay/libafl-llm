@@ -112,7 +112,7 @@ In `src/`:
 
 - `export.rs` reads an export into typed rows and edits the last value copy-on-write; `term.rs` is the tree form of a replacement and `text.rs` its notation.
 - `typing.rs` finds the typed edit sites.
-- `arms/` defines the two context settings and four intents, builds prompts and parses model replies.
+- `arms.rs` defines the two context settings and four intents. `model.rs` builds prompts and parses replies.
 - `mutator.rs` turns a request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop; `summary.rs` totals a run.
 - `seed.rs` loads seed candidates and negative controls. `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile. `ollama.rs` talks to Ollama.
 

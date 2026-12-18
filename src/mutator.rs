@@ -28,10 +28,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Result,
-    arms::{Arm, Intent, model},
+    arms::{Arm, Intent},
     checkers::Checked,
     export::{Graph, OutOfScope},
     fuzz::failure,
+    model,
     ollama::Reply,
     sha256,
     term::Term,

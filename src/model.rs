@@ -7,9 +7,9 @@
 
 use serde::Deserialize;
 
-use super::{Arm, Intent};
 use crate::{
     Result,
+    arms::{Arm, Intent},
     export::Graph,
     term::Term,
     text::{parse, render},

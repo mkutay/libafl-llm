@@ -7,7 +7,7 @@
 //!
 //! - [`export`] reads exports into typed rows and edits them; [`term`] is the
 //!   tree form of a replacement and [`text`] its notation.
-//! - [`typing`] finds the typed edit sites and [`arms`] builds model prompts.
+//! - [`typing`] finds the typed edit sites and [`model`] builds prompts for each arm.
 //! - [`mutator`] and [`fuzz`] run the loop with [`checkers`] and [`coverage`];
 //!   [`summary`] totals a run.
 
@@ -18,6 +18,7 @@ pub mod checkers;
 pub mod coverage;
 pub mod export;
 pub mod fuzz;
+pub mod model;
 pub mod mutator;
 pub mod ollama;
 mod process;
