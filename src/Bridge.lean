@@ -1,0 +1,210 @@
+/- Read an Arena export and work in its environment. Only the parser and the
+   formatter use Init.Notation. Never splice model output into this module. -/
+module
+import Lean
+import all LeanExport.Parse
+
+open Lean Elab Term
+
+namespace Bridge
+
+structure Request where
+  binders : Array Nat
+  original : Nat
+  expected : Nat
+  dependencies : Array Nat
+  reply : Option String
+  deriving FromJson
+
+structure Seed where
+  grammar : Environment
+  env : Environment
+  rows : LeanExport.Parse.State
+  params : List Name
+
+def tag (k : String) (v : Json) := Json.mkObj [(k,v)]
+
+def parts : Name → Array Json
+  | .anonymous => #[]
+  | .str p s => (parts p).push (tag "Str" (toJson s))
+  | .num p n => (parts p).push (tag "Num" (toJson n))
+
+-- Emit postorder nodes so that a long application spine does not require
+-- deeply nested JSON. Binder names are immaterial to the export writer.
+abbrev Encode := StateT (Array Json) (Except String)
+
+def emit (node : Json) : Encode Unit := do
+  if (← get).size >= 16384 then throw "expression too large"
+  modify (·.push node)
+
+partial def level (u : Level) (depth : Nat := 0) : Encode Unit := do
+  if depth >= 64 then throw "universe too deep"
+  match u with
+  | .zero => emit (toJson "zero")
+  | .param n => emit (tag "param" (toJson (parts n)))
+  | .succ v => level v (depth+1); emit (toJson "succ")
+  | .max a b | .imax a b =>
+    level a (depth+1)
+    level b (depth+1)
+    emit (toJson (if u.isMax then "max" else "imax"))
+  | .mvar _ => throw "unresolved universe"
+
+partial def encode (e : Expr) (depth : Nat := 0) : Encode Unit := do
+  if depth >= 256 then throw "expression too deep"
+  let child := fun x => encode x (depth+1)
+  match e with
+  | .bvar i => emit (tag "bvar" (toJson i))
+  | .sort u => level u; emit (toJson "sort")
+  | .const n us =>
+    for u in us do level u
+    emit (tag "const" (toJson (parts n, us.length)))
+  | .app f a => child f; child a; emit (toJson "app")
+  | .lam _ t b bi | .forallE _ t b bi =>
+    child t
+    child b
+    let info := match bi with
+      | .default => "default"
+      | .implicit => "implicit"
+      | .strictImplicit => "strictImplicit"
+      | .instImplicit => "instImplicit"
+    emit (tag (if e.isLambda then "lam" else "pi") (toJson info))
+  | .letE _ t v b nd =>
+    child t
+    child v
+    child b
+    emit (tag "let" (toJson nd))
+  | .lit (.natVal v) => emit (tag "nat" (toJson (toString v)))
+  | .lit (.strVal v) => emit (tag "str" (toJson v))
+  | .proj n i v => child v; emit (tag "proj" (toJson (parts n,i)))
+  | .mdata _ v => child v
+  | _ => throw "open expression"
+
+-- Permit data terms only. In particular no tactics, quotations, commands,
+-- arbitrary elaborators or holes. Inspect the parsed tree before elaboration.
+partial def permitted : Syntax → Bool
+  | .missing => false
+  | .ident .. | .atom .. => true
+  | .node _ k args =>
+    let allowed := [`null, `hygieneInfo, `num, `str, `rawNatLit, `fieldIdx,
+      `Lean.Parser.Level.addLit, `Lean.Parser.Level.imax, `Lean.Parser.Level.max,
+      `Lean.Parser.Level.paren, `Lean.Parser.Term.app, `Lean.Parser.Term.arrow,
+      `Lean.Parser.Term.basicFun, `Lean.Parser.Term.depArrow, `Lean.Parser.Term.explicit,
+      `Lean.Parser.Term.explicitBinder, `Lean.Parser.Term.explicitUniv, `Lean.Parser.Term.forall,
+      `Lean.Parser.Term.fun, `Lean.Parser.Term.hygienicLParen, `Lean.Parser.Term.implicitBinder,
+      `Lean.Parser.Term.instBinder, `Lean.Parser.Term.strictImplicitBinder,
+      `Lean.Parser.Term.let, `Lean.Parser.Term.have, `Lean.Parser.Term.letConfig,
+      `Lean.Parser.Term.letDecl, `Lean.Parser.Term.letId, `Lean.Parser.Term.letIdDecl,
+      `Lean.Parser.Term.paren, `Lean.Parser.Term.proj, `Lean.Parser.Term.prop,
+      `Lean.Parser.Term.sort, `Lean.Parser.Term.type, `Lean.Parser.Term.typeAscription,
+      `Lean.Parser.Term.typeSpec]
+    allowed.contains k && args.all permitted
+
+def readTerm (seed : Seed) (xs : Array Expr) (src : String) : TermElabM Json := do
+  let .ok stx := Parser.runParserCategory seed.grammar `term src | throwError "expected one Lean term"
+  unless permitted stx do throwError "unsupported Lean syntax"
+  -- Supply no expected type. The checker judges the edited declaration.
+  let e ← instantiateMVars (← elabTermAndSynthesize stx none)
+  if e.hasSorry || e.hasMVar || e.hasLooseBVars then throwError "incomplete term"
+  let closed := e.abstract xs
+  if closed.hasFVar || (collectLevelParams {} e).params.any (!seed.params.contains ·) then
+    throwError "out of scope"
+  match (encode closed).run #[] with
+  | .ok (_, nodes) => return .arr nodes
+  | .error msg => throwError msg
+
+-- Delaborate with a fresh name supply distinct from the local variables.
+def printExpr (seed : Seed) (ctx : LocalContext) (e : Expr) (limit : Nat) : IO String := do
+  let opts := ({} : Options).setBool `pp.all true
+  let delab : MetaM Term := do
+    let clean := ctx.sanitizeNames.run' {options := opts}
+    Meta.withLCtx' clean do Meta.withReducible <| PrettyPrinter.delab e
+  let (t, _) ← ((withOptions (fun _ => opts) delab).run' {lctx := ctx} {}).toIO
+    {fileName := "term", fileMap := default} {env := seed.env, ngen := {namePrefix := `_pp_uniq}}
+  let (fmt, _) ← (withOptions (fun _ => opts) (PrettyPrinter.ppTerm t)).toIO
+    {fileName := "format", fileMap := default} {env := seed.grammar}
+  let s := fmt.pretty 1000000
+  if s.utf8ByteSize > limit then throw (IO.userError "field too long")
+  return s
+
+def universes (ps : List Name) (indent := "") : String :=
+  if ps.isEmpty then "" else indent ++ "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
+
+def signature (seed : Seed) (index : Nat) : IO String := do
+  let some name := seed.rows.nameMap[index]? | throw (IO.userError "missing name")
+  let some info := seed.rows.constMap[name]? | throw (IO.userError "missing dependency")
+  unless seed.env.contains name do throw (IO.userError "dependency unavailable")
+  let ty ← printExpr seed {} info.type 400
+  let ps := info.levelParams
+  let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
+  return "section\n" ++ universes ps "  " ++ s!"  #check (@{name}{levels} : {ty})\nend\n\n"
+
+def binderText (n : Name) (bi : BinderInfo) (t : String) : String :=
+  let (l,r) := match bi with
+    | .default => ("(", ")")
+    | .implicit => ("{", "}")
+    | .strictImplicit => ("⦃", "⦄")
+    | .instImplicit => ("[", "]")
+  " " ++ l ++ n.toString ++ " : " ++ t ++ r
+
+def atSite (seed : Seed) (req : Request) : TermElabM Json := do
+  let row := fun (i : Nat) => do
+    let some e := seed.rows.exprMap[i]? | throwError "missing expression"
+    pure e
+  let rec loop (i : Nat) (xs : Array Expr) (locals : String) : TermElabM Json := do
+    if h : i < req.binders.size then
+      let n := Name.mkSimple s!"x{i+1}"
+      if seed.env.contains n || seed.params.contains n then throwError "ambiguous local"
+      let (ty,bi,value) ← match ← row req.binders[i] with
+        | .lam _ t _ bi | .forallE _ t _ bi => pure (t,bi,none)
+        | .letE _ t v _ nd => pure (t,.default,some (v,nd))
+        | _ => throwError "not a binder"
+      let t := ty.instantiateRev xs
+      let decl ← if req.reply.isSome then pure "" else
+        binderText n bi <$> printExpr seed (← getLCtx) t 400
+      let k := fun x => loop (i+1) (xs.push x) (locals ++ decl)
+      if let some (v,nd) := value then
+        return ← Meta.withLetDecl n t (v.instantiateRev xs) k (nondep := nd)
+      return ← Meta.withLocalDecl n bi t k
+    if let some src := req.reply then return tag "term" (← readTerm seed xs src)
+    let ctx ← getLCtx
+    let raw ← printExpr seed ctx ((← row req.original).instantiateRev xs) 1200
+    let expected ← printExpr seed ctx ((← row req.expected).instantiateRev xs) 600
+    let rhs := if raw.startsWith "fun " then "@(" ++ raw ++ ")" else raw
+    let term ← readTerm seed xs rhs
+    let mut context := ""
+    for index in req.dependencies do
+      context := context ++ (← signature seed index)
+    let decls := universes seed.params ++ (if locals.isEmpty then "" else "variable" ++ locals ++ "\n")
+    if !decls.isEmpty then context := context ++ decls ++ "\n"
+    context := context ++ "-- Expected type of the replacement\n#check (" ++ expected ++ ")\n\n"
+    return Json.mkObj [("original", toJson rhs), ("context", toJson context), ("term", term)]
+  loop 0 #[] ""
+
+def handle (seed : Seed) (req : Request) : IO Json := do
+  let opts := (({} : Options).setBool `autoImplicit false).setBool `Elab.async false
+    |>.setBool `checkBinderAnnotations false
+  let task := withoutErrToSorry <| withoutAutoBoundImplicit <| withLevelNames seed.params <| atSite seed req
+  try
+    let (r,s,_,_) ← task.toIO {fileName := "term", fileMap := default, options := opts}
+      {env := seed.env} {} {} {} {}
+    if s.messages.hasErrors then return tag "error" (toJson "elaboration failed")
+    return r
+  catch e => return tag "error" (toJson (e.toString.take 300).toString)
+
+public def run : IO Unit := do
+  initSearchPath (← findSysroot)
+  unsafe enableInitializersExecution
+  let grammar ← importModules #[{module := `Init.Notation}] {} (loadExts := true)
+  let (_,rows) ← IO.FS.withFile "parent.ndjson" .read fun h =>
+    LeanExport.Parse.M.run LeanExport.Parse.parseFile (.ofHandle h)
+  let name := rows.constOrder.back!
+  let decls := [name, `Quot.mk, `Quot.lift, `Quot.ind].foldl (·.erase ·) rows.constMap
+  let env := Environment.ofKernelEnv (← (← mkEmptyEnvironment).toKernelEnv.replay decls)
+  if env.contains name then throw (IO.userError "target visible")
+  let seed : Seed := {grammar, env, rows, params := rows.constMap[name]!.levelParams}
+  let data ← IO.FS.readFile "request.json"
+  let requests : Array Request ← IO.ofExcept (Json.parse data >>= fromJson?)
+  let results ← requests.mapM (handle seed)
+  IO.FS.writeFile "result.json" (toJson results).compress
+
+end Bridge

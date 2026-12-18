@@ -816,10 +816,15 @@ impl Graph {
             return Ok(None);
         }
         self.last.value = self.rebuild(self.value(), path, new)?;
+        self.into_bytes().map(Some)
+    }
+
+    /// Flush interned rows, including inferred types in a private prompt copy.
+    pub(crate) fn into_bytes(self) -> Result<Vec<u8>> {
         let mut bytes = self.prefix;
         bytes.extend_from_slice(&self.added);
         write_line(&mut bytes, &BTreeMap::from([(self.kind, &self.last)]))?;
-        Ok(Some(bytes))
+        Ok(bytes)
     }
 
     /// Copies the expressions from `id` along `path`, so that shared rows stay
@@ -838,7 +843,7 @@ impl Graph {
     }
 
     /// Whether two expressions are equal up to binder names.
-    fn alpha_equal(&self, a: u64, b: u64) -> Result<bool> {
+    pub(crate) fn alpha_equal(&self, a: u64, b: u64) -> Result<bool> {
         let (mut pending, mut seen) = (vec![(a, b)], HashSet::new());
         while let Some((a, b)) = pending.pop() {
             if a == b || !seen.insert((a, b)) {

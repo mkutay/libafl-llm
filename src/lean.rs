@@ -1,0 +1,416 @@
+//! Lean's parser, pretty printer and elaborator in a replayed export environment.
+//! Model text is data. Only the fixed helper is compiled or run as a Lean file.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+use crate::{
+    Result, canonical,
+    export::{Graph, OutOfScope},
+    process,
+    term::{Binder, BinderInfo, Let, Level, Name, Term},
+    typing::{Site, sites},
+};
+
+const SOURCE: &str = include_str!("Bridge.lean");
+const MAIN: &str = "import Bridge\ndef main : IO Unit := Bridge.run\n";
+
+/// Both arms sample from the same list. Only typed receives `context`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Prepared {
+    pub site: Site,
+    pub original: String,
+    pub context: String,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    binders: Vec<u64>,
+    original: u64,
+    expected: u64,
+    dependencies: Vec<u64>,
+    reply: Option<&'a str>,
+}
+
+fn location(graph: &Graph, site: &Site) -> Result<(Vec<u64>, u64)> {
+    let mut binders = Vec::new();
+    let mut row = graph.value();
+    for step in &site.path {
+        if step.binds() {
+            binders.push(row);
+        }
+        row = graph.expr(row)?.child(*step).ok_or("invalid site path")?;
+    }
+    if binders.len() != site.depth as usize {
+        return Err("invalid site depth".into());
+    }
+    Ok((binders, row))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Response {
+    Error {
+        error: String,
+    },
+    Parsed {
+        term: Vec<Node>,
+        original: Option<String>,
+        context: Option<String>,
+    },
+}
+
+/// A helper compiled once per run with the same toolchain as leanchecker.
+/// Per-invocation files are private to this instance.
+pub struct Frontend {
+    lean: PathBuf,
+    dir: TempDir,
+    timeout: Duration,
+}
+
+impl Frontend {
+    pub fn new(lean: &Path, timeout: Duration) -> Result<Self> {
+        let this = Self {
+            lean: canonical(lean)?,
+            dir: tempfile::tempdir()?,
+            timeout,
+        };
+        fs::write(this.dir.path().join("Bridge.lean"), SOURCE)?;
+        fs::write(this.dir.path().join("Main.lean"), MAIN)?;
+        this.run(&["-o", "Bridge.olean", "Bridge.lean"])?;
+        Ok(this)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<()> {
+        let root = self
+            .lean
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::to_str)
+            .ok_or("expected a UTF-8 path to bin/lean")?;
+        let run = process::run(
+            &self.lean,
+            args,
+            &[
+                ("LEAN_SYSROOT", root),
+                ("LEAN_PATH", "."),
+                ("LLVM_PROFILE_FILE", "/dev/null"),
+            ],
+            self.dir.path(),
+            self.timeout,
+        )?;
+        if run.exit_code != Some(0) {
+            return Err(format!(
+                "Lean frontend {:?} ({:?}): {}{}",
+                run.outcome, run.exit_code, run.stdout, run.stderr
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, parent: &[u8], requests: &[Request<'_>]) -> Result<Vec<Response>> {
+        let path = self.dir.path();
+        fs::write(path.join("parent.ndjson"), parent)?;
+        fs::write(path.join("request.json"), serde_json::to_vec(requests)?)?;
+        let result = path.join("result.json");
+        fs::write(&result, [])?;
+        self.run(&["--run", "Main.lean"])?;
+        let responses: Vec<Response> = serde_json::from_slice(&fs::read(result)?)?;
+        if requests.len() != responses.len() {
+            return Err("Lean frontend returned the wrong number of results".into());
+        }
+        Ok(responses)
+    }
+
+    /// Print every site once. Exclude sites whose printed term would itself
+    /// change the graph, e.g. a universe simplified during elaboration.
+    pub fn prepare(&mut self, graph: &Graph) -> Result<Vec<Prepared>> {
+        let sites = sites(graph)?;
+        let mut scratch = graph.clone();
+        let mut requests = Vec::new();
+        for site in &sites {
+            let (binders, original) = location(graph, site)?;
+            let expected = scratch.insert(&site.ty, site.depth.into())?;
+            let dependencies = scratch
+                .used_constants(&[original, expected], 160)?
+                .into_iter()
+                .filter(|id| graph.constant_named(*id).is_some())
+                .take(12)
+                .collect();
+            requests.push(Request {
+                binders,
+                original,
+                expected,
+                dependencies,
+                reply: None,
+            });
+        }
+        let responses = self.call(&scratch.into_bytes()?, &requests)?;
+        let mut check = graph.clone();
+        let mut prepared = Vec::new();
+        for ((site, req), response) in sites.into_iter().zip(requests).zip(responses) {
+            let Response::Parsed {
+                term,
+                original,
+                context,
+            } = response
+            else {
+                continue;
+            };
+            let recovered = check.insert(&decode(term)?, site.depth.into())?;
+            if check.alpha_equal(req.original, recovered)? {
+                prepared.push(Prepared {
+                    site,
+                    original: original.ok_or("missing original term")?,
+                    context: context.ok_or("missing typed context")?,
+                });
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Read one term in the original scope. No expected type or equality
+    /// check here: acceptance is measured on the mutated export.
+    pub fn read(&mut self, parent: &[u8], site: &Site, text: &str) -> Result<Term> {
+        let (binders, original) = location(&Graph::parse(parent)?, site)?;
+        let request = Request {
+            binders,
+            original,
+            expected: original,
+            dependencies: vec![],
+            reply: Some(text),
+        };
+        match self.call(parent, &[request])?.remove(0) {
+            Response::Parsed { term, .. } => decode(term),
+            Response::Error { error } if scope_error(&error) => Err(OutOfScope(error).into()),
+            Response::Error { error } => Err(Invalid(error).into()),
+        }
+    }
+}
+
+fn scope_error(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    [
+        "unknown identifier",
+        "unknown constant",
+        "unknown universe",
+        "out of scope",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
+/// A reply that did not elaborate to a supported expression.
+#[derive(Debug)]
+pub struct Invalid(pub String);
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Invalid {}
+
+// Both stacks are local to one reply. There is no instruction for referring
+// to an export row or for sharing subtrees across scope boundaries.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Node {
+    Zero,
+    Succ,
+    Max,
+    IMax,
+    Param(Name),
+    Bvar(u64),
+    Sort,
+    Const(Name, usize),
+    App,
+    Lam(BinderInfo),
+    Pi(BinderInfo),
+    Let(bool),
+    Nat(String),
+    Str(String),
+    Proj(Name, u64),
+}
+
+fn pop<T>(stack: &mut Vec<T>) -> Result<T> {
+    stack
+        .pop()
+        .ok_or_else(|| "incomplete Lean expression".into())
+}
+
+fn decode(nodes: Vec<Node>) -> Result<Term> {
+    let mut terms = Vec::new();
+    let mut levels = Vec::new();
+    for node in nodes {
+        let term = match node {
+            Node::Zero => {
+                levels.push(Level::Zero);
+                continue;
+            }
+            Node::Param(n) => {
+                levels.push(Level::Param(n));
+                continue;
+            }
+            Node::Succ => {
+                let u = pop(&mut levels)?;
+                levels.push(u.succ());
+                continue;
+            }
+            Node::Max | Node::IMax => {
+                let b = Box::new(pop(&mut levels)?);
+                let a = Box::new(pop(&mut levels)?);
+                levels.push(if matches!(node, Node::Max) {
+                    Level::Max(a, b)
+                } else {
+                    Level::IMax(a, b)
+                });
+                continue;
+            }
+            Node::Bvar(i) => Term::Bvar(i),
+            Node::Sort => Term::Sort(pop(&mut levels)?),
+            Node::Const(n, k) => {
+                let at = levels
+                    .len()
+                    .checked_sub(k)
+                    .ok_or("missing universe levels")?;
+                Term::Const(n, levels.split_off(at))
+            }
+            Node::App => {
+                let a = pop(&mut terms)?;
+                Term::app(pop(&mut terms)?, a)
+            }
+            Node::Lam(info) | Node::Pi(info) => {
+                let binder = Binder {
+                    name: Name::default(),
+                    info,
+                    body: Box::new(pop(&mut terms)?),
+                    ty: Box::new(pop(&mut terms)?),
+                };
+                if matches!(node, Node::Lam(_)) {
+                    Term::Lam(binder)
+                } else {
+                    Term::Pi(binder)
+                }
+            }
+            Node::Let(nondep) => Term::Let(Let {
+                name: Name::default(),
+                nondep,
+                body: Box::new(pop(&mut terms)?),
+                value: Box::new(pop(&mut terms)?),
+                ty: Box::new(pop(&mut terms)?),
+            }),
+            Node::Nat(n) => Term::Nat(n),
+            Node::Str(s) => Term::Str(s),
+            Node::Proj(n, i) => Term::Proj(n, i, Box::new(pop(&mut terms)?)),
+        };
+        terms.push(term);
+    }
+    if !levels.is_empty() || terms.len() != 1 {
+        return Err("invalid Lean expression".into());
+    }
+    pop(&mut terms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::{Step, tests::identity};
+
+    #[test]
+    fn a_path_supplies_only_binders_around_the_selected_child() {
+        let graph = identity();
+        let site = Site {
+            path: vec![Step::LamBody, Step::LamType],
+            depth: 1,
+            ty: Term::Row(0),
+        };
+        assert_eq!(location(&graph, &site).unwrap(), (vec![6], 1));
+        assert!(location(&graph, &Site { depth: 2, ..site }).is_err());
+    }
+
+    #[test]
+    fn decode_eta_expansion_orders_universes_and_binders() {
+        let input = r#"[{"param":[{"Str":"u"}]},{"param":[{"Str":"v"}]},
+        {"const":[[{"Str":"PSigma"}],2]},{"bvar":1},"app",
+        {"bvar":1},{"bvar":1},{"bvar":0},"app",{"lam":"default"},"app"]"#;
+        let levels = ["u", "v"].map(|n| Level::Param(Name::new(&[n])));
+        let head = Term::Const(Name::new(&["PSigma"]), levels.into());
+        let lambda = Term::Lam(Binder {
+            name: Name::default(),
+            info: BinderInfo::Default,
+            ty: Box::new(Term::Bvar(1)),
+            body: Box::new(Term::app(Term::Bvar(1), Term::Bvar(0))),
+        });
+        assert_eq!(
+            decode(serde_json::from_str(input).unwrap()).unwrap(),
+            Term::app(Term::app(head, Term::Bvar(1)), lambda)
+        );
+    }
+
+    #[test]
+    fn decode_keeps_let_order_flags_and_unreduced_levels() {
+        use Node::*;
+        let t = decode(vec![
+            Zero,
+            Succ,
+            Zero,
+            IMax,
+            Sort,
+            Nat("42".into()),
+            Bvar(0),
+            Let(true),
+        ])
+        .unwrap();
+        let Term::Let(l) = t else {
+            panic!("expected let")
+        };
+        assert!(l.nondep);
+        assert_eq!(
+            *l.ty,
+            Term::Sort(Level::IMax(Box::new(Level::one()), Box::new(Level::Zero)))
+        );
+        assert_eq!(*l.value, Term::Nat("42".into()));
+        assert_eq!(*l.body, Term::Bvar(0));
+    }
+
+    #[test]
+    fn decode_rejects_missing_or_extra_children_and_row_references() {
+        use Node::*;
+        for nodes in [
+            vec![],
+            vec![Zero, Bvar(0)],
+            vec![App],
+            vec![Bvar(1), Bvar(2)],
+            vec![Zero, Const(Name::new(&["PSigma"]), 2)],
+        ] {
+            assert!(decode(nodes).is_err());
+        }
+        assert!(serde_json::from_str::<Node>("1").is_err());
+    }
+
+    #[test]
+    fn long_application_spines_do_not_nest_the_wire_format() {
+        let mut nodes = vec![Node::Bvar(0)];
+        for _ in 0..200 {
+            nodes.extend([Node::Bvar(1), Node::App]);
+        }
+        let t = decode(nodes).unwrap();
+        let mut f = &t;
+        for _ in 0..200 {
+            let Term::App(fun, arg) = f else {
+                panic!("missing application")
+            };
+            assert_eq!(**arg, Term::Bvar(1));
+            f = fun;
+        }
+        assert_eq!(*f, Term::Bvar(0));
+    }
+}

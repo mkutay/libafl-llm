@@ -18,6 +18,7 @@ pub mod checkers;
 pub mod coverage;
 pub mod export;
 pub mod fuzz;
+pub mod lean;
 pub mod model;
 pub mod mutator;
 pub mod ollama;
