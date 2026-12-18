@@ -1,0 +1,12 @@
+[project]
+name = "libafl-llm-scripts"
+version = "0.1.0"
+description = "Refresh Lean Kernel Arena exports and analyze fuzzing runs"
+requires-python = ">=3.9"
+dependencies = []
+
+[dependency-groups]
+dev = ["ruff>=0.17.6", "ty>=1.0.0"]
+
+[tool.ruff.lint]
+extend-select = ["I"]

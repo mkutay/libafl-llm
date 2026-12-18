@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ANALYZER = Path(__file__).resolve().parents[1] / "analyze.py"
+ANALYZER = Path(__file__).with_name("analyze.py")
 
 
 def analyze(run, attempts):

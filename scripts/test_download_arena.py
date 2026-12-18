@@ -8,7 +8,7 @@ import unittest
 from hashlib import sha256
 from pathlib import Path
 
-from download import CONTROLS, candidate, create_corpus, exports
+from download_arena import CONTROLS, candidate, create_corpus, exports
 
 HEADER = b'{"meta":{"format":{"version":"3.1.0"}}}\n'
 DATA = HEADER + b'{"ie":0,"sort":0}\n'

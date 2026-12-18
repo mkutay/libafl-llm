@@ -103,7 +103,7 @@ An explicit checker setup error stops the run and names the checker. Its result 
 
 Each `checked` record pairs the verdict and elapsed seconds under `official` and under each name in `comparisons`. The summary counts combinations such as `official=Rejected/nanoda=Panic/con-leche=Rejected`. A lead reproduces when each named verdict matches on both repeats. Timing can vary.
 
-Run `python3 analyze.py runs/typed` to count kernel errors and report the upper median and maximum of official checker time and kernel work, overall and by intent. Only complete profiles with recorded execution counts contribute to kernel work. Missing measurements appear as `null`. Runs that predate intents have an empty `intents` object.
+Run `python3 scripts/analyze.py runs/typed` to count kernel errors and report the upper median and maximum of official checker time and kernel work, overall and by intent. Only complete profiles with recorded execution counts contribute to kernel work. Missing measurements appear as `null`. Runs that predate intents have an empty `intents` object.
 
 ## Limits
 
@@ -124,13 +124,17 @@ In `src/`:
 - `mutator.rs` turns a request into a mutant and records it; `fuzz.rs` runs calibration and the LibAFL loop; `summary.rs` totals a run.
 - `seed.rs` loads seed candidates and negative controls. `checkers.rs`, `coverage.rs` and `process.rs` run the checkers and read the kernel's profile. `ollama.rs` talks to Ollama.
 
+The Python scripts in [scripts/](scripts/) use the Python 3.9+ standard library. [download_arena.py](scripts/download_arena.py) refreshes the [Arena exports](arena/README.md#refresh) and [analyze.py](scripts/analyze.py) reports diagnostics from recorded runs.
+
 Before committing:
 
 ```sh
 cargo fmt --package libafl-llm -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s scripts
 ```
 
-Unit tests live in their modules and integration tests in `tests/`. Tests run offline with stub checkers and LLVM tools. Campaign tests pass fixed replies to `fuzz::run_with_model` and the Ollama client uses JSON fixtures in its unit tests.
+Rust unit tests live in their modules and integration tests in `tests/`. Tests run offline with stub checkers and LLVM tools. Campaign tests pass fixed replies to `fuzz::run_with_model` and the Ollama client uses JSON fixtures in its unit tests.
+
+For Python lint, formatting and type checks, run `uv run --locked ruff check .`, `uv run --locked ruff format --check .` and `uv run --locked ty check` from `scripts/`.

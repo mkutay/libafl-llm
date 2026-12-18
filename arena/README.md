@@ -15,7 +15,7 @@ The [four additional exports](extra/either.json) come from the pinned [corner ca
 From the repository root, write a fresh copy to a new directory with Python 3.9 or newer. The script uses the standard library.
 
 ```sh
-python3 arena/download.py --output runs/arena-refresh
+python3 scripts/download_arena.py --output runs/arena-refresh
 ```
 
 The downloader reads [results.json](https://arena.lean-lang.org/results.json) and [the export bundle](https://arena.lean-lang.org/lean-arena-tests.tar.gz). It checks each file's label, size and SHA-256 and copies its bytes unchanged. Use `--revision FULL_GIT_SHA` to refuse a different revision. The live site serves its latest snapshot. A compatible mirror can be selected with `--base-url HTTPS_DIRECTORY`.
@@ -27,4 +27,4 @@ Compare the new manifests and provenance with `arena/corpus/` before replacing t
 --controls runs/arena-refresh/inputs/controls.json
 ```
 
-For offline tests, run `python3 -m unittest discover -s arena`. For lint and type checks, run `uv run --locked ruff check .`, `uv run --locked ruff format --check .` and `uv run --locked ty check` from `arena/`.
+See [Development](../README.md#development) for offline tests and Python checks.

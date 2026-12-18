@@ -3,7 +3,7 @@ revision = 3
 requires-python = ">=3.9"
 
 [[package]]
-name = "lean-kernel-arena-tools"
+name = "libafl-llm-scripts"
 version = "0.1.0"
 source = { virtual = "." }
 
