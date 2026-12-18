@@ -290,36 +290,45 @@ mod tests {
     use super::*;
     use crate::{
         export::tests::{identity, rows},
-        text::{parse, render},
+        term::tests::{binder, let_term},
     };
 
-    /// Each site's path, depth and expected type as text.
-    fn shown(graph: &Graph) -> Vec<(String, u32, String)> {
-        let show = |site: &Site| {
-            let mut copy = graph.clone();
-            let ty = copy.insert(&site.ty, site.depth.into()).unwrap();
-            let path: Vec<_> = site.path.iter().map(Step::to_string).collect();
-            (
-                path.join(" "),
-                site.depth,
-                render(&copy, ty, 0, 200).unwrap(),
-            )
-        };
-        sites(graph).unwrap().iter().map(show).collect()
+    fn ty(graph: &Graph, site: &Site) -> Term {
+        let mut copy = graph.clone();
+        let id = copy.insert(&site.ty, site.depth.into()).unwrap();
+        copy.decode(id, &mut Budget::small()).unwrap()
     }
 
-    fn expected(rows: &[(&str, u32, &str)]) -> Vec<(String, u32, String)> {
-        let row =
-            |(path, depth, ty): &(&str, u32, &str)| (path.to_string(), *depth, ty.to_string());
-        rows.iter().map(row).collect()
+    fn shown(graph: &Graph) -> Vec<(String, u32, Term)> {
+        sites(graph)
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let path: Vec<_> = s.path.iter().map(Step::to_string).collect();
+                (path.join(" "), s.depth, ty(graph, s))
+            })
+            .collect()
     }
 
-    /// `identity` with value `term`.
-    fn with_value(term: &str) -> Graph {
-        let mut graph = identity();
-        let value = graph.insert(&parse(term).unwrap(), 0).unwrap();
-        let bytes = graph.replace(&[], value).unwrap().unwrap();
+    fn expected(rows: &[(&str, u32, Term)]) -> Vec<(String, u32, Term)> {
+        rows.iter()
+            .map(|(p, d, t)| (p.to_string(), *d, t.clone()))
+            .collect()
+    }
+
+    /// The graph's declaration already binds α and a.
+    fn with_body(term: Term) -> Graph {
+        let mut g = identity();
+        let row = g.insert(&term, 2).unwrap();
+        let bytes = g
+            .replace(&[Step::LamBody, Step::LamBody], row)
+            .unwrap()
+            .unwrap();
         Graph::parse(&bytes).unwrap()
+    }
+
+    fn pi(name: &str, ty: Term, body: Term) -> Term {
+        Term::Pi(binder(name, ty, body))
     }
 
     #[test]
@@ -327,11 +336,19 @@ mod tests {
         assert_eq!(
             shown(&identity()),
             expected(&[
-                ("", 0, "∀ (α : Type), ∀ (a : α), α"),
-                ("lam.type", 0, "Sort 2"),
-                ("lam.body", 1, "∀ (a : #0), #0"),
-                ("lam.body lam.type", 1, "Type"),
-                ("lam.body lam.body", 2, "#1"),
+                (
+                    "",
+                    0,
+                    pi(
+                        "α",
+                        Term::Sort(Level::one()),
+                        pi("a", Term::Bvar(0), Term::Bvar(1))
+                    )
+                ),
+                ("lam.type", 0, Term::Sort(Level::one().succ())),
+                ("lam.body", 1, pi("a", Term::Bvar(0), Term::Bvar(1))),
+                ("lam.body lam.type", 1, Term::Sort(Level::one())),
+                ("lam.body lam.body", 2, Term::Bvar(1)),
             ])
         );
         let recorded: Site =
@@ -388,36 +405,62 @@ mod tests {
     #[test]
     fn application_heads_and_arguments_are_sites_with_instantiated_types() {
         let graph = applications();
+        let constant = |n| Term::Const(Name::new(&[n]), vec![]);
+        let n = || constant("N");
+        let ty = || Term::Sort(Level::one());
+        let id = Term::Const(Name::new(&["idf"]), vec![Level::one()]);
+        let result = Term::app(constant("P"), Term::app(Term::app(id, n()), constant("z")));
         assert_eq!(
             shown(&graph),
             expected(&[
-                ("", 0, "P (idf.{1} N z)"),
-                ("app.fn", 0, "∀ (n : N), P n"),
-                ("app.arg", 0, "N"),
-                ("app.arg app.fn app.fn", 0, "∀ (α : Type), ∀ (x : α), α"),
-                ("app.arg app.fn app.arg", 0, "Type"),
-                ("app.arg app.arg", 0, "N"),
+                ("", 0, result.clone()),
+                (
+                    "app.fn",
+                    0,
+                    pi("n", n(), Term::app(constant("P"), Term::Bvar(0)))
+                ),
+                ("app.arg", 0, n()),
+                (
+                    "app.arg app.fn app.fn",
+                    0,
+                    pi("α", ty(), pi("x", Term::Bvar(0), Term::Bvar(1)))
+                ),
+                ("app.arg app.fn app.arg", 0, ty()),
+                ("app.arg app.arg", 0, n()),
             ])
         );
-        let mut copy = graph.clone();
-        let inferred = infer(&graph, graph.value(), &[], &mut Budget::small()).unwrap();
-        let ty = copy.insert(&inferred, 0).unwrap();
-        assert_eq!(render(&copy, ty, 0, 200).unwrap(), "P (idf.{1} N z)");
+        assert_eq!(
+            infer(&graph, graph.value(), &[], &mut Budget::small()),
+            Some(result)
+        );
     }
 
     #[test]
     fn a_polymorphic_relation_gets_the_simplified_product_sort() {
         let mut graph = applications();
         // Under A : Sort u (row 8), form the type of a binary relation on A.
-        let relation = parse("∀ (a : #0), ∀ (b : #0), Prop").unwrap();
+        let relation = pi(
+            "a",
+            Term::Bvar(0),
+            pi("b", Term::Bvar(1), Term::Sort(Level::Zero)),
+        );
         let row = graph.insert(&relation, 1).unwrap();
         let ty = infer(&graph, row, &[8], &mut Budget::small()).unwrap();
-        assert_eq!(ty, parse("Sort (max u 1)").unwrap());
+        assert_eq!(
+            ty,
+            Term::Sort(Level::Max(
+                Box::new(Level::Param(Name::new(&["u"]))),
+                Box::new(Level::one())
+            ))
+        );
     }
 
     #[test]
     fn shared_variables_have_a_site_and_type_at_each_occurrence() {
-        let graph = with_value("fun (A : Type) => fun (a : A) => (fun (b : A) => b) a");
+        let graph = with_body(Term::app(
+            Term::Lam(binder("b", Term::Bvar(1), Term::Bvar(0))),
+            Term::Bvar(0),
+        ));
         let sites = sites(&graph).unwrap();
         let site = |path: &[Step]| sites.iter().find(|s| s.path == path).unwrap();
         use Step::*;
@@ -428,27 +471,20 @@ mod tests {
             graph.subterm(&argument.path).unwrap()
         );
         assert_eq!((body.depth, argument.depth), (3, 2));
-        let shown = |site: &Site| {
-            let mut copy = graph.clone();
-            let ty = copy.insert(&site.ty, site.depth.into()).unwrap();
-            render(&copy, ty, 0, 100).unwrap()
-        };
-        assert_eq!(shown(body), "#2");
-        assert_eq!(shown(argument), "#1");
+        assert_eq!(ty(&graph, body), Term::Bvar(2));
+        assert_eq!(ty(&graph, argument), Term::Bvar(1));
     }
 
     #[test]
     fn let_value_and_body_get_types_in_their_own_scope() {
-        let graph = with_value("fun (A : Type) => fun (a : A) => let x : A := a; x");
+        let graph = with_body(let_term(Term::Bvar(1), Term::Bvar(0), Term::Bvar(0)));
         let sites = sites(&graph).unwrap();
         let depth_and_type = |step| {
             let path = [Step::LamBody, Step::LamBody, step];
             let site = sites.iter().find(|s| s.path == path).unwrap();
-            let mut copy = graph.clone();
-            let ty = copy.insert(&site.ty, site.depth.into()).unwrap();
-            (site.depth, render(&copy, ty, 0, 100).unwrap())
+            (site.depth, ty(&graph, site))
         };
-        assert_eq!(depth_and_type(Step::LetValue), (2, "#1".to_owned()));
-        assert_eq!(depth_and_type(Step::LetBody), (3, "#2".to_owned()));
+        assert_eq!(depth_and_type(Step::LetValue), (2, Term::Bvar(1)));
+        assert_eq!(depth_and_type(Step::LetBody), (3, Term::Bvar(2)));
     }
 }

@@ -865,7 +865,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{seed::tests::bundled, text, typing};
+    use crate::{seed::tests::bundled, term::tests::binder, typing};
 
     pub(crate) fn rows(rows: &[Value]) -> Graph {
         let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
@@ -976,10 +976,10 @@ pub(crate) mod tests {
     fn edits_that_only_rename_binders_or_leave_their_scope_change_nothing() {
         let graph = identity();
         let inner = [Step::LamBody, Step::LamBody];
-        let same = |text| edit(&graph, &inner, 2, &text::parse(text).unwrap()).unwrap();
-        assert_eq!(same("#0"), None);
-        assert!(same("#1").is_some());
-        let renamed = text::parse("fun (b : #0) => b").unwrap();
+        let same = |i| edit(&graph, &inner, 2, &Term::Bvar(i)).unwrap();
+        assert_eq!(same(0), None);
+        assert!(same(1).is_some());
+        let renamed = Term::Lam(binder("b", Term::Bvar(0), Term::Bvar(0)));
         assert_eq!(edit(&graph, &[Step::LamBody], 1, &renamed).unwrap(), None);
         assert!(edit(&graph, &inner, 2, &Term::Bvar(2)).is_err());
         let row_under_binder = lambda(Term::Bvar(0), Term::Row(1));
@@ -1006,11 +1006,20 @@ pub(crate) mod tests {
     fn inserting_reuses_rows_and_adds_names_levels_and_expressions() {
         let mut graph = pair();
         assert_eq!(
-            graph.insert(&text::parse("Pair.{u}").unwrap(), 0).unwrap(),
+            graph
+                .insert(
+                    &Term::Const(Name::new(&["Pair"]), vec![Level::Param(Name::new(&["u"]))]),
+                    0
+                )
+                .unwrap(),
             2
         );
         assert!(graph.added.is_empty(), "an existing row is reused");
-        let term = text::parse("fun (x : Sort (max u 1)) => x").unwrap();
+        let level = Level::Max(
+            Box::new(Level::Param(Name::new(&["u"]))),
+            Box::new(Level::one()),
+        );
+        let term = Term::Lam(binder("x", Term::Sort(level), Term::Bvar(0)));
         graph.insert(&term, 0).unwrap();
         let added = String::from_utf8(graph.added.clone()).unwrap();
         for key in ["{\"in\":", "{\"il\":", "{\"ie\":"] {
@@ -1020,19 +1029,18 @@ pub(crate) mod tests {
 
     #[test]
     fn unknown_constants_universes_and_variables_are_out_of_scope() {
-        for (text, depth) in [
-            ("Foo", 0),
-            ("Pair.{v}", 0),
-            ("#1", 1),
-            ("(Prop : Foo).1", 0),
+        let foo = Name::new(&["Foo"]);
+        for (term, depth) in [
+            (Term::Const(foo.clone(), vec![]), 0),
+            (
+                Term::Const(Name::new(&["Pair"]), vec![Level::Param(Name::new(&["v"]))]),
+                0,
+            ),
+            (Term::Bvar(1), 1),
+            (Term::Proj(foo, 0, Box::new(Term::Sort(Level::Zero))), 0),
         ] {
-            let error = pair()
-                .insert(&text::parse(text).unwrap(), depth)
-                .unwrap_err();
-            assert!(
-                error.downcast_ref::<OutOfScope>().is_some(),
-                "{text}: {error}"
-            );
+            let error = pair().insert(&term, depth).unwrap_err();
+            assert!(error.is::<OutOfScope>(), "{term:?}: {error}");
         }
     }
 

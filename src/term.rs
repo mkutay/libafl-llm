@@ -1,6 +1,6 @@
 //! Lean core terms as trees, and the substitutions that type inference needs.
 //!
-//! [`crate::text`] parses the model's replacement into a [`Term`].
+//! [`crate::lean`] elaborates the model's replacement into a [`Term`].
 //! [`crate::export::Graph`] stores terms as export rows and reads rows back as terms.
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,21 @@ impl Name {
     /// A name of string parts, such as `["Nat", "succ"]`.
     pub fn new(parts: &[&str]) -> Self {
         Self(parts.iter().map(|part| Part::Str((*part).into())).collect())
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, part) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(".")?;
+            }
+            match part {
+                Part::Num(n) => write!(f, "{n}")?,
+                Part::Str(s) => f.write_str(s)?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -85,7 +100,7 @@ impl Level {
     }
 
     /// The level below its successors, and how many there are.
-    pub(crate) fn offset(&self) -> (&Self, usize) {
+    fn offset(&self) -> (&Self, usize) {
         let (mut base, mut count) = (self, 0);
         while let Self::Succ(inner) = base {
             base = inner;
@@ -95,8 +110,7 @@ impl Level {
     }
 }
 
-/// How a binder's argument is supplied. The kernel ignores it; the text
-/// keeps it as the binder's brackets.
+/// How a binder's argument is supplied in Lean source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BinderInfo {
@@ -121,7 +135,7 @@ pub enum Term {
     /// Field `idx`, counted from 0, of a value of the structure `name`.
     Proj(Name, u64, Box<Term>),
     /// An existing expression row, used for expected types at edit sites.
-    /// The model's notation cannot refer to a row directly.
+    /// Only the walker can supply an existing row.
     #[serde(untagged)]
     Row(u64),
 }
@@ -160,39 +174,6 @@ impl Term {
             _ => false,
         }
     }
-
-    /// The term with every binder name anonymous. The kernel ignores binder
-    /// names, so terms that differ only in them make the same mutant.
-    pub fn anonymous(mut self) -> Self {
-        fn clear(term: &mut Term) {
-            match term {
-                Term::App(function, argument) => {
-                    clear(function);
-                    clear(argument);
-                }
-                Term::Lam(b) | Term::Pi(b) => {
-                    b.name = Name::default();
-                    clear(&mut b.ty);
-                    clear(&mut b.body);
-                }
-                Term::Let(l) => {
-                    l.name = Name::default();
-                    clear(&mut l.ty);
-                    clear(&mut l.value);
-                    clear(&mut l.body);
-                }
-                Term::Proj(_, _, value) => clear(value),
-                Term::Bvar(_)
-                | Term::Sort(_)
-                | Term::Const(..)
-                | Term::Nat(_)
-                | Term::Str(_)
-                | Term::Row(_) => {}
-            }
-        }
-        clear(&mut self);
-        self
-    }
 }
 
 /// Limits the size and nesting of a tree materialized from export rows, whose
@@ -200,7 +181,6 @@ impl Term {
 pub(crate) struct Budget {
     remaining: usize,
     depth: usize,
-    max_depth: usize,
 }
 
 impl Budget {
@@ -209,22 +189,12 @@ impl Budget {
         Self {
             remaining: 1024,
             depth: 0,
-            max_depth: 48,
-        }
-    }
-
-    /// Allow larger universe levels when rendering expressions for the model.
-    pub(crate) fn large() -> Self {
-        Self {
-            remaining: 16_384,
-            depth: 0,
-            max_depth: 512,
         }
     }
 
     /// Runs `f` one level deeper, or gives `None` once the budget is spent.
     pub(crate) fn visit<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        if self.depth >= self.max_depth {
+        if self.depth >= 48 {
             return None;
         }
         self.remaining = self.remaining.checked_sub(1)?;
@@ -335,17 +305,34 @@ impl Substitution<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::text::parse;
 
-    #[test]
-    fn anonymising_nested_binders_preserves_outer_references() {
-        let anonymous = |text| parse(text).unwrap().anonymous();
-        let term = anonymous("(let f : ∀ (a : Pair), Pair := fun (b : Pair) => b; f #0 : Pair).1");
-        let renamed = "(let g : ∀ (x : Pair), Pair := fun (y : Pair) => y; g #0 : Pair).1";
-        assert_eq!(term, anonymous(renamed));
-        assert_ne!(term, anonymous(&renamed.replace("#0", "#1")));
+    pub(crate) fn binder(name: &str, ty: Term, body: Term) -> Binder {
+        Binder {
+            name: Name::new(&[name]),
+            info: BinderInfo::Default,
+            ty: Box::new(ty),
+            body: Box::new(body),
+        }
+    }
+
+    pub(crate) fn let_term(ty: Term, value: Term, body: Term) -> Term {
+        Term::Let(Let {
+            name: Name::new(&["y"]),
+            ty: Box::new(ty),
+            value: Box::new(value),
+            body: Box::new(body),
+            nondep: false,
+        })
+    }
+
+    fn param(name: &str) -> Level {
+        Level::Param(Name::new(&[name]))
+    }
+
+    fn raw_level() -> Level {
+        Level::IMax(Box::new(Level::one()), Box::new(param("u").succ()))
     }
 
     #[test]
@@ -357,7 +344,14 @@ mod tests {
                 .unwrap(),
             Term::app(Term::Bvar(3), Term::Bvar(0))
         );
-        let lambda = parse("fun (y : #0) => #0 y").unwrap();
+        let applied = |i| {
+            Term::Lam(binder(
+                "y",
+                Term::Bvar(i),
+                Term::app(Term::Bvar(i + 1), Term::Bvar(0)),
+            ))
+        };
+        let lambda = applied(0);
         let Some(Term::Lam(result)) =
             Substitution::Value(&Term::Bvar(3)).apply(&lambda, &mut Budget::small())
         else {
@@ -369,13 +363,13 @@ mod tests {
             Substitution::Lift(2)
                 .apply(&lambda, &mut Budget::small())
                 .unwrap(),
-            parse("fun (y : #2) => #2 y").unwrap()
+            applied(2)
         );
         assert!(lambda.uses(0));
-        assert!(!parse("fun (y : Prop) => y").unwrap().uses(0));
+        assert!(!Term::Lam(binder("y", Term::Sort(Level::Zero), Term::Bvar(0))).uses(0));
         assert_eq!(
             Substitution::Levels(&[Name::new(&["u"])], &[Level::one()])
-                .apply(&parse("Sort u").unwrap(), &mut Budget::small())
+                .apply(&Term::Sort(param("u")), &mut Budget::small())
                 .unwrap(),
             Term::Sort(Level::one())
         );
@@ -384,32 +378,53 @@ mod tests {
     // Reference results from Lean 4.36.0's Expr.liftLooseBVars and Expr.instantiate1.
     #[test]
     fn changing_scope_preserves_universe_syntax() {
-        let term = parse("∀ (x : Sort (imax 1 (u+1))), let y : #0 := x; #0 (#1 y)").unwrap();
+        let dependent = |i: u64, j: u64| {
+            Term::Pi(binder(
+                "x",
+                Term::Sort(raw_level()),
+                let_term(
+                    Term::Bvar(i + 1),
+                    Term::Bvar(0),
+                    Term::app(
+                        Term::Bvar(i + 2),
+                        Term::app(Term::Bvar(j + 2), Term::Bvar(0)),
+                    ),
+                ),
+            ))
+        };
+        let term = dependent(0, 1);
         let lifted = Substitution::Lift(2).apply(&term, &mut Budget::small());
-        assert_eq!(
-            lifted.unwrap(),
-            parse("∀ (x : Sort (imax 1 (u+1))), let y : #2 := x; #2 (#3 y)").unwrap()
-        );
+        assert_eq!(lifted.unwrap(), dependent(2, 3));
         let instantiated = Substitution::Value(&Term::Bvar(3)).apply(&term, &mut Budget::small());
-        assert_eq!(
-            instantiated.unwrap(),
-            parse("∀ (x : Sort (imax 1 (u+1))), let y : #3 := x; #3 (#0 y)").unwrap()
-        );
+        assert_eq!(instantiated.unwrap(), dependent(3, 0));
     }
 
     #[test]
     fn level_substitution_preserves_supplied_and_unaffected_levels() {
         // Lean 4.36.0's Expr.instantiateLevelParams substitutes simultaneously.
-        let term = parse("F.{a, u, imax a u, max 0 1}").unwrap();
-        let Term::Sort(raw) = parse("Sort (imax 1 (u+1))").unwrap() else {
-            unreachable!()
+        let constant = |a, u, imax| {
+            Term::Const(
+                Name::new(&["F"]),
+                vec![
+                    a,
+                    u,
+                    imax,
+                    Level::Max(Box::new(Level::Zero), Box::new(Level::one())),
+                ],
+            )
         };
+        let term = constant(
+            param("a"),
+            param("u"),
+            Level::IMax(Box::new(param("a")), Box::new(param("u"))),
+        );
+        let raw = raw_level();
         let params = [Name::new(&["a"]), Name::new(&["u"])];
         let levels = [raw, Level::Zero];
         let result = Substitution::Levels(&params, &levels).apply(&term, &mut Budget::small());
         assert_eq!(
             result.unwrap(),
-            parse("F.{imax 1 (u+1), 0, 0, max 0 1}").unwrap()
+            constant(raw_level(), Level::Zero, Level::Zero)
         );
     }
 
@@ -433,6 +448,5 @@ mod tests {
         }
         let lift = |budget: &mut Budget| Substitution::Lift(1).apply(&deep, budget);
         assert!(lift(&mut Budget::small()).is_none());
-        assert!(lift(&mut Budget::large()).is_some());
     }
 }
