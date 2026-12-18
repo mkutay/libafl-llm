@@ -1,0 +1,9 @@
+{
+  "files": {
+    "corner-cases/large-elim-maybe-prop.ndjson": "b060758c2795e39d33c2e2194fb0f6017828c88fbe781c9dcf3e361478196884",
+    "corner-cases/let-value-type-mismatch.ndjson": "52e75d78c948d466e90fb203e7a04192dde4273c7319d44fc261fd2b3b6beeac",
+    "corner-cases/positivity-whnf.ndjson": "5e1c3ea262e5d57f0ffef2cbb7009a5a9020a977b648f109c0b0ab51ef3fa664",
+    "corner-cases/proof-param-swap.ndjson": "25cfb47d4c80ebe1ec61931898df8e6bd8d06793aebf3ee8b2a7cd00beca1abc"
+  },
+  "revision": "e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b"
+}
