@@ -58,10 +58,8 @@ pub fn reports(region: &Region) -> bool {
 pub struct Tools {
     pub llvm_profdata: PathBuf,
     pub llvm_cov: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llvm_profdata_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub llvm_cov_sha256: Option<String>,
+    pub llvm_profdata_sha256: String,
+    pub llvm_cov_sha256: String,
     pub library: Binary,
 }
 
@@ -86,11 +84,13 @@ impl Profiler {
 
     /// The tools and the kernel library, as a run records them.
     pub fn describe(&self) -> Result<Tools> {
+        let profdata = Binary::of(&self.profdata)?;
+        let cov = Binary::of(&self.cov)?;
         Ok(Tools {
-            llvm_profdata: self.profdata.clone(),
-            llvm_cov: self.cov.clone(),
-            llvm_profdata_sha256: Some(Binary::of(&self.profdata)?.sha256),
-            llvm_cov_sha256: Some(Binary::of(&self.cov)?.sha256),
+            llvm_profdata: profdata.path,
+            llvm_cov: cov.path,
+            llvm_profdata_sha256: profdata.sha256,
+            llvm_cov_sha256: cov.sha256,
             library: Binary::of(&self.library)?,
         })
     }
@@ -290,6 +290,19 @@ mod tests {
         }
         fs::write(root.join("library"), "").unwrap();
         Profiler::new(&llvm, &root.join("library")).unwrap()
+    }
+
+    #[test]
+    fn tool_metadata_requires_both_llvm_hashes() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = profiler(root.path()).describe().unwrap();
+        let record = serde_json::to_value(tools).unwrap();
+        serde_json::from_value::<Tools>(record.clone()).unwrap();
+        for hash in ["llvm_profdata_sha256", "llvm_cov_sha256"] {
+            let mut incomplete = record.clone();
+            incomplete.as_object_mut().unwrap().remove(hash);
+            assert!(serde_json::from_value::<Tools>(incomplete).is_err());
+        }
     }
 
     #[test]
