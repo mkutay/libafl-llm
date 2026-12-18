@@ -189,6 +189,7 @@ pub fn run_with_model(
         &BTreeMap::from([("seeds", seed_log), ("controls", control_log)]),
     )?;
     let (seeds, baseline) = calibration?;
+    write_json(&output.join("regions.json"), checkers.profiler.regions())?;
 
     // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
     let (grow, mut covered) = (config.grow, baseline.clone());
@@ -248,13 +249,16 @@ pub fn run_with_model(
         NonZeroUsize::MIN
     ));
     let mut manager = NopEventManager::new();
-    fuzzer.fuzz_loop_for(
+    if let Err(error) = fuzzer.fuzz_loop_for(
         &mut stages,
         &mut executor,
         &mut state,
         &mut manager,
         config.requests.get(),
-    )?;
+    ) {
+        journal.borrow_mut().fail_pending(&error)?;
+        return Err(error.into());
+    }
 
     let journal = journal.borrow();
     let solutions = state.solutions();
@@ -266,20 +270,20 @@ pub fn run_with_model(
         })
         .collect::<Result<Vec<_>>>()?;
     write_json(&output.join("leads.json"), &leads)?;
-    let catalog = executor.checkers.profiler.regions();
-    write_json(&output.join("regions.json"), catalog)?;
     fs::remove_dir_all(&executor.work)?;
 
+    let model_unchanged = digest().map(|final_digest| final_digest == initial_digest);
     let summary = Summary::new(
         journal.attempts(),
         &baseline,
-        catalog,
+        executor.checkers.profiler.regions(),
         &leads,
         state.corpus().count(),
-        digest()? == initial_digest,
+        model_unchanged.as_ref().ok().copied(),
         started.elapsed().as_secs_f64(),
     );
     write_json(&output.join("summary.json"), &summary)?;
+    model_unchanged.map_err(|error| format!("could not read the final model digest: {error}"))?;
     Ok(summary)
 }
 

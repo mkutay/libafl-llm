@@ -44,7 +44,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
-    /// No usable reply, including transport errors and incomplete replies.
+    /// The model reply or a later step failed. See the attempt's error.
     Failed,
     /// The reply is not a replacement in JSON, or the term does not parse.
     Invalid,
@@ -120,7 +120,7 @@ impl Attempt {
 /// The attempts of a run, each written to `attempts.jsonl` as it finishes.
 pub(crate) struct Journal {
     file: File,
-    /// The attempt whose mutant the checkers are judging.
+    /// The request being processed, including any checker work.
     pending: Option<Attempt>,
     attempts: Vec<Attempt>,
 }
@@ -145,7 +145,19 @@ impl Journal {
         }
     }
 
-    fn finish(&mut self, attempt: Attempt) -> std::result::Result<(), Error> {
+    pub(crate) fn fail_pending(&mut self, error: &Error) -> std::result::Result<(), Error> {
+        if let Some(attempt) = &mut self.pending {
+            attempt.disposition = Disposition::Failed;
+            attempt.error = Some(error.to_string());
+        }
+        self.finish(false)
+    }
+
+    fn finish(&mut self, admitted: bool) -> std::result::Result<(), Error> {
+        let Some(mut attempt) = self.pending.take() else {
+            return Ok(());
+        };
+        attempt.admitted = admitted;
         let mut line = serde_json::to_vec(&attempt).map_err(failure)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
@@ -234,8 +246,10 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         };
         let term = attempt.record_reply((self.generate)(&prompt, seed));
         attempt.seconds = started.elapsed().as_secs_f64();
+        let mut journal = self.journal.borrow_mut();
+        let attempt = journal.pending.insert(attempt);
         if let Some(term) = term
-            && let Some(bytes) = edit(graph, &term, &mut attempt).map_err(failure)?
+            && let Some(bytes) = edit(graph, &term, attempt).map_err(failure)?
         {
             let hash = sha256(&bytes);
             let new = self.seen.insert(hash.clone());
@@ -253,12 +267,10 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
                 Disposition::Duplicate
             };
         }
-        let mut journal = self.journal.borrow_mut();
         if attempt.disposition == Disposition::Checked {
-            journal.pending = Some(attempt);
             Ok(MutationResult::Mutated)
         } else {
-            journal.finish(attempt)?;
+            journal.finish(false)?;
             Ok(MutationResult::Skipped)
         }
     }
@@ -268,11 +280,6 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         _state: &mut S,
         corpus_id: Option<CorpusId>,
     ) -> std::result::Result<(), Error> {
-        let mut journal = self.journal.borrow_mut();
-        if let Some(mut attempt) = journal.pending.take() {
-            attempt.admitted = corpus_id.is_some();
-            journal.finish(attempt)?;
-        }
-        Ok(())
+        self.journal.borrow_mut().finish(corpus_id.is_some())
     }
 }

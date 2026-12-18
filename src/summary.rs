@@ -24,8 +24,8 @@ pub struct Summary {
     pub corpus: usize,
     pub leads: usize,
     pub reproduced_leads: usize,
-    /// Whether the model's digest was the same at the end.
-    pub model_unchanged: bool,
+    /// Whether the model's digest was the same at the end, if it could be read.
+    pub model_unchanged: Option<bool>,
     pub seconds: f64,
 }
 
@@ -76,7 +76,7 @@ impl Summary {
         catalog: &[Region],
         leads: &[Lead<'_>],
         corpus: usize,
-        model_unchanged: bool,
+        model_unchanged: Option<bool>,
         seconds: f64,
     ) -> Self {
         let mut groups = BTreeMap::<_, Vec<_>>::new();

@@ -1,6 +1,7 @@
 //! End-to-end campaigns with stub checkers and fixed model replies.
 
 use std::{
+    cell::Cell,
     env::consts::DLL_SUFFIX,
     fs,
     os::unix::fs::PermissionsExt,
@@ -214,7 +215,7 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(summary.totals.prompt_tokens, 70);
     assert_eq!(summary.totals.output_tokens, 21);
     assert_eq!(summary.totals.requests_missing_tokens, 2);
-    assert!(summary.model_unchanged);
+    assert_eq!(summary.model_unchanged, Some(true));
     let summary = serde_json::to_value(summary).unwrap();
     let dispositions = json!({"checked": 2, "duplicate": 1, "failed": 3, "invalid": 1, "out_of_scope": 1, "unchanged": 1});
     assert_eq!(summary["dispositions"], dispositions);
@@ -356,6 +357,72 @@ fn every_model_request_is_accounted_for() {
         "rejected"
     );
     assert!(!config.output.join("work").exists());
+}
+
+#[test]
+fn a_coverage_error_records_the_failed_attempt() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[one_site()], Arm::Minimal, 1, false);
+    let checker = root.path().join("bin/leanchecker");
+    let stub = fs::read_to_string(&checker).unwrap();
+    fs::write(
+        &checker,
+        stub.replace(
+            PROFILE,
+            &format!("if [ ! -f omit.profile ]; then\n{PROFILE}\nfi"),
+        ),
+    )
+    .unwrap();
+    let text = r#"{"replacement": "(fun (x : Type) => x) Prop"}"#;
+    let error = fuzz::run_with_model(
+        &config,
+        || Ok("stub".into()),
+        |_, _| {
+            fs::write(config.output.join("work/omit.profile"), [])?;
+            Ok(reply(text))
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("wrote no coverage profile"), "{error}");
+    let attempts = lines(&config.output.join("attempts.jsonl"));
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["disposition"], "failed");
+    assert_eq!(attempts[0]["reply"], text);
+    assert_eq!(attempts[0]["tokens"], json!([10, 3]));
+    assert_eq!(attempts[0]["error"], error);
+    assert_eq!(attempts[0]["checked"], Value::Null);
+    let regions = read_json(config.output.join("regions.json"));
+    assert_eq!(regions.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_final_digest_error_keeps_the_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[one_site()], Arm::Minimal, 1, false);
+    let read_digest = Cell::new(false);
+    let error = fuzz::run_with_model(
+        &config,
+        || {
+            if read_digest.replace(true) {
+                return Err("model server unavailable".into());
+            }
+            Ok("stub".into())
+        },
+        |_, _| Ok(reply(r#"{"replacement": "Prop"}"#)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        error,
+        "could not read the final model digest: model server unavailable"
+    );
+    let summary = read_json(config.output.join("summary.json"));
+    assert_eq!(summary["requests"], 1);
+    assert_eq!(
+        summary.as_object().unwrap().get("model_unchanged"),
+        Some(&Value::Null)
+    );
 }
 
 #[test]
