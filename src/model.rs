@@ -52,6 +52,27 @@ fn names(depth: u32) -> String {
     }
 }
 
+/// The reply without one Markdown code span or fenced block that encloses all
+/// of it. Attempts record the raw reply.
+pub fn term_text(reply: &str) -> &str {
+    let text = reply.trim();
+    let inner = match text.strip_prefix("```") {
+        Some(rest) => rest
+            .strip_suffix("```")
+            .and_then(|body| body.split_once('\n'))
+            .map(|(_, inner)| inner)
+            .filter(|inner| !inner.contains("```")),
+        None => text
+            .strip_prefix('`')
+            .and_then(|text| text.strip_suffix('`'))
+            .filter(|inner| !inner.contains('`')),
+    };
+    match inner.map(str::trim) {
+        Some(inner) if !inner.is_empty() => inner,
+        _ => reply,
+    }
+}
+
 pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
     let scope = match arm {
         Arm::Minimal => names(prepared.site.depth),
@@ -92,6 +113,23 @@ mod tests {
         }
         let goals: std::collections::BTreeSet<_> = Intent::ALL.map(goal).into();
         assert_eq!(goals.len(), Intent::ALL.len());
+    }
+
+    #[test]
+    fn replies_lose_only_a_markdown_wrapper_around_the_whole_term() {
+        assert_eq!(term_text("`PUnit.{u}`"), "PUnit.{u}");
+        assert_eq!(term_text("```lean\n(x1 x2)\n```"), "(x1 x2)");
+        assert_eq!(term_text(" ```\nx1\n```\n"), "x1");
+        for kept in [
+            "x1",
+            "`a` or `b`",
+            "`x` = y\n\n(`y`)",
+            "```x1```",
+            "``",
+            "`",
+        ] {
+            assert_eq!(term_text(kept), kept);
+        }
     }
 
     #[test]

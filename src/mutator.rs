@@ -103,7 +103,7 @@ impl Attempt {
         if truncated {
             return self.refuse(Disposition::Failed, "the reply reached the token limit");
         }
-        match frontend.read_for_edit(parent, &self.site, text) {
+        match frontend.read_for_edit(parent, &self.site, model::term_text(text)) {
             Ok(edit) => Some(edit),
             Err(error) if error.is::<OutOfScope>() => self.refuse(Disposition::OutOfScope, error),
             Err(error) if error.is::<Invalid>() => self.refuse(Disposition::Invalid, error),

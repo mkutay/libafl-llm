@@ -344,6 +344,7 @@ fn every_model_request_is_accounted_for() {
         (Ok(incomplete), Failed),
         (Ok(reply("fail frontend")), Failed),
         (Ok(reply("Prop")), Unchanged),
+        (Ok(reply("```lean\nProp\n```")), Unchanged),
     ];
     let requests = cases.len() as u64;
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, requests, false);
@@ -391,7 +392,7 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(error(7), "the model returned an incomplete reply");
 
     let totals = summary.totals;
-    assert_eq!((totals.prompt_tokens, totals.output_tokens), (80, 24));
+    assert_eq!((totals.prompt_tokens, totals.output_tokens), (90, 27));
     assert_eq!(totals.requests_missing_tokens, 2);
     assert_eq!(totals.dispositions, counts);
     assert_eq!(summary.model_unchanged, Some(true));
