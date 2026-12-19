@@ -51,18 +51,20 @@ fn goal(intent: Intent) -> &'static str {
              -- Your replacement scores when whether the kernel accepts it depends on exactly how the kernel states the rule.\n"
         }
         Intent::Cost => {
-            "-- Replace the right-hand side of the example with a term that has the same value but costs the kernel much more work to check, for example through repeated reduction, definitions to unfold again and again, or arithmetic on literals.\n\
+            "-- Replace the right-hand side of the example with a term that has the same value but costs the kernel much more work to check, for example through repeated reduction, definitions to unfold again and again, or arithmetic on literals that this file already uses.\n\
              -- Your replacement scores by how much work the kernel does while still accepting the declaration, so it must keep the value.\n"
         }
     }
 }
 
 /// The environment holds only the export's declarations, so notation and
-/// numerals that need other declarations do not elaborate.
+/// numerals that need other declarations do not elaborate. The examples name
+/// no constant or universe, since a reply copies them even where they are
+/// not declared.
 const SYNTAX: &str = "\
-    -- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort u`, constants with their universes such as `@List.nil.{u}`, literals such as `nat_lit 2` and projections such as `p.1`.\n\
-    -- Give every binder a type and write `_` for a name you do not use. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} Nat (nat_lit 0)` proves `@Eq.{1} Nat (nat_lit 0) (nat_lit 0)`.\n\
-    -- Use only constants that the environment declares. Reply with only the replacement Lean term, without Markdown, and keep it short.\n";
+    -- There is no notation and there are no operators such as `+` or `∧`. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, `@c.{0}` to give the universe levels of a constant `c` that has universe parameters, and projections such as `p.1`.\n\
+    -- Give every binder a type and write `_` for a binder name you do not use. Use only the constants that this file uses and the universe and local variables in scope.\n\
+    -- Reply with only the replacement Lean term, without Markdown, and keep it short.\n";
 
 fn names(depth: u32) -> String {
     match depth {
@@ -136,6 +138,15 @@ mod tests {
         }
         let goals: std::collections::BTreeSet<_> = Intent::ALL.map(goal).into();
         assert_eq!(goals.len(), Intent::ALL.len());
+    }
+
+    #[test]
+    fn shared_text_names_no_constant_or_universe_variable() {
+        for text in Intent::ALL.map(goal).into_iter().chain([SYNTAX]) {
+            for name in ["Nat", "nat_lit", "List", "Eq", "Sort u", ".{u"] {
+                assert!(!text.contains(name), "{name} in {text}");
+            }
+        }
     }
 
     #[test]
