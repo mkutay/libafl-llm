@@ -80,7 +80,9 @@ partial def encode (e : Expr) (depth : Nat := 0) : Encode Unit := do
   | _ => throw "open expression"
 
 -- Permit data terms only. In particular no tactics, quotations, commands,
--- arbitrary elaborators or holes. Inspect the parsed tree before elaboration.
+-- arbitrary elaborators or synthetic holes. A hole `_` names an unused binder
+-- or must be solved by unification, since `readTerm` rejects an incomplete
+-- term. Inspect the parsed tree before elaboration.
 partial def permitted : Syntax → Bool
   | .missing => false
   | .ident .. | .atom .. => true
@@ -90,7 +92,8 @@ partial def permitted : Syntax → Bool
       `Lean.Parser.Level.paren, `Lean.Parser.Term.app, `Lean.Parser.Term.arrow,
       `Lean.Parser.Term.basicFun, `Lean.Parser.Term.depArrow, `Lean.Parser.Term.explicit,
       `Lean.Parser.Term.explicitBinder, `Lean.Parser.Term.explicitUniv, `Lean.Parser.Term.forall,
-      `Lean.Parser.Term.fun, `Lean.Parser.Term.hygienicLParen, `Lean.Parser.Term.implicitBinder,
+      `Lean.Parser.Term.fun, `Lean.Parser.Term.hole, `Lean.Parser.Term.hygienicLParen,
+      `Lean.Parser.Term.implicitBinder,
       `Lean.Parser.Term.instBinder, `Lean.Parser.Term.strictImplicitBinder,
       `Lean.Parser.Term.let, `Lean.Parser.Term.have, `Lean.Parser.Term.letConfig,
       `Lean.Parser.Term.letDecl, `Lean.Parser.Term.letId, `Lean.Parser.Term.letIdDecl,
