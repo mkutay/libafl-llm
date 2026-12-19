@@ -60,7 +60,8 @@ fn goal(intent: Intent) -> &'static str {
 /// The environment holds only the export's declarations, so notation and
 /// numerals that need other declarations do not elaborate.
 const SYNTAX: &str = "\
-    -- There is no notation: write core Lean with `fun`, `∀`, `let`, application, `@` for explicit arguments, projections such as `p.1`, `Sort u` and literals such as `nat_lit 2`, and no operators such as `+` or `∧`.\n\
+    -- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort u`, constants with their universes such as `@List.nil.{u}`, literals such as `nat_lit 2` and projections such as `p.1`.\n\
+    -- Give every binder a type and write `_` for a name you do not use. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} Nat (nat_lit 0)` proves `@Eq.{1} Nat (nat_lit 0) (nat_lit 0)`.\n\
     -- Use only constants that the environment declares. Reply with only the replacement Lean term, without Markdown, and keep it short.\n";
 
 fn names(depth: u32) -> String {

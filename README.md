@@ -31,14 +31,15 @@ Each request carries an _intent_ that sets the goal and the measure of success.
 
 ### What the model sees
 
-For example, this is the complete `minimal` prompt for the `same` intent at a site in `PSigma.snd`. The first comment lines state the intent's goal, the routes it can take and how a replacement scores. The next two describe the syntax the export's environment supports and the reply.
+For example, this is the complete `minimal` prompt for the `same` intent at a site in `PSigma.snd`. The first comment lines state the intent's goal, the routes it can take and how a replacement scores. The next three describe the syntax the export's environment supports and the reply.
 
 ```lean
 -- You are testing the Lean 4 kernel's type checker.
 -- Replace the right-hand side of the example with a different term that has the same value, so that the declaration is still accepted.
 -- The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance.
 -- Your replacement scores when the kernel accepts it after checking work that the original did not need. A term with a different value is rejected and scores nothing.
--- There is no notation: write core Lean with `fun`, `∀`, `let`, application, `@` for explicit arguments, projections such as `p.1`, `Sort u` and literals such as `nat_lit 2`, and no operators such as `+` or `∧`.
+-- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort u`, constants with their universes such as `@List.nil.{u}`, literals such as `nat_lit 2` and projections such as `p.1`.
+-- Give every binder a type and write `_` for a name you do not use. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} Nat (nat_lit 0)` proves `@Eq.{1} Nat (nat_lit 0) (nat_lit 0)`.
 -- Use only constants that the environment declares. Reply with only the replacement Lean term, without Markdown, and keep it short.
 
 -- x1 and x2 are in scope.
