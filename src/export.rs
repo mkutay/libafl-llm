@@ -1,12 +1,5 @@
-//! Lean export files (format 3.1.0) as graphs of typed rows, and
-//! copy-on-write edits of the last declaration's value.
-//!
-//! An export is one JSON row per line: names, universe levels and
-//! expressions, each with an id, and declarations that refer to them. Rows
-//! share children, so an export is a graph. An edit replaces one subterm of
-//! the last declaration's value. New rows are appended after the existing
-//! ones and only the path from the value to the subterm is rebuilt, so shared
-//! rows, the declaration's type and every other declaration stay as they were.
+//! Lean export format 3.1.0. Rows can be shared, so an edit appends new
+//! rows and copies only the path to the selected occurrence.
 
 use std::{
     cell::OnceCell,
@@ -395,20 +388,21 @@ impl<T: Clone + Eq + Hash> Table<T> {
         index.get(row).copied()
     }
 
-    /// The id of `row`, and whether it had to be added.
-    fn intern(&mut self, row: T) -> (u64, bool) {
+    /// Only new rows go into the export, in dependency order.
+    fn intern(&mut self, row: T, write: impl FnOnce(u64, &T) -> Result<()>) -> Result<u64> {
         if let Some(id) = self.find(&row) {
-            return (id, false);
+            return Ok(id);
         }
         let id = self
             .rows
             .last_key_value()
             .map_or(self.first, |(id, _)| id + 1);
+        write(id, &row)?;
         if let Some(index) = self.index.get_mut() {
             index.insert(row.clone(), id);
         }
         self.rows.insert(id, row);
-        (id, true)
+        Ok(id)
     }
 }
 
@@ -623,27 +617,33 @@ impl Graph {
         })
     }
 
+    /// Visit binders outermost first. The Lean frontend needs the binder
+    /// rows (including let values), while scope queries need their types.
+    pub(crate) fn follow(&self, path: &[Step], mut bind: impl FnMut(u64, &Expr)) -> Result<u64> {
+        let mut id = self.value();
+        for &step in path {
+            let row = self.expr(id)?;
+            let child = row
+                .child(step)
+                .ok_or_else(|| format!("expression {id} has no {step}"))?;
+            if step.binds() {
+                bind(id, row);
+            }
+            id = child;
+        }
+        Ok(id)
+    }
+
     /// The expression at `path` from the last declaration's value.
     pub fn subterm(&self, path: &[Step]) -> Result<u64> {
-        path.iter().try_fold(self.value(), |id, step| {
-            let child = self.expr(id)?.child(*step);
-            child.ok_or_else(|| format!("expression {id} has no {step}").into())
-        })
+        self.follow(path, |_, _| {})
     }
 
     /// The types of the binders that `path` enters, outermost first.
     pub fn scope(&self, path: &[Step]) -> Result<Vec<u64>> {
-        let (mut id, mut binders) = (self.value(), Vec::new());
-        for step in path {
-            let row = self.expr(id)?;
-            if step.binds() {
-                binders.extend(row.binder_type());
-            }
-            id = row
-                .child(*step)
-                .ok_or_else(|| format!("expression {id} has no {step}"))?;
-        }
-        Ok(binders)
+        let mut types = Vec::new();
+        self.follow(path, |_, row| types.extend(row.binder_type()))?;
+        Ok(types)
     }
 
     /// The constant whose name has this id.
@@ -749,17 +749,9 @@ impl Graph {
     }
 
     fn intern(&mut self, row: Expr) -> Result<u64> {
-        let (ie, new) = self.exprs.intern(row);
-        if new {
-            write_line(
-                &mut self.added,
-                &ExprLine {
-                    ie,
-                    row: &self.exprs.rows[&ie],
-                },
-            )?;
-        }
-        Ok(ie)
+        self.exprs.intern(row, |ie, row| {
+            write_line(&mut self.added, &ExprLine { ie, row })
+        })
     }
 
     fn insert_level(&mut self, level: &Level) -> Result<u64> {
@@ -774,32 +766,16 @@ impl Graph {
                 LevelRow::Param(id.ok_or_else(|| OutOfScope(format!("unknown universe {name}")))?)
             }
         };
-        let (il, new) = self.levels.intern(row);
-        if new {
-            write_line(
-                &mut self.added,
-                &LevelLine {
-                    il,
-                    row: &self.levels.rows[&il],
-                },
-            )?;
-        }
-        Ok(il)
+        self.levels.intern(row, |il, row| {
+            write_line(&mut self.added, &LevelLine { il, row })
+        })
     }
 
     fn insert_name(&mut self, name: &Name) -> Result<u64> {
         name.0.iter().try_fold(0, |pre, part| {
-            let (id, new) = self.names.intern(NameRow::new(pre, part));
-            if new {
-                write_line(
-                    &mut self.added,
-                    &NameLine {
-                        id,
-                        row: &self.names.rows[&id],
-                    },
-                )?;
-            }
-            Ok(id)
+            self.names.intern(NameRow::new(pre, part), |id, row| {
+                write_line(&mut self.added, &NameLine { id, row })
+            })
         })
     }
 
@@ -874,20 +850,7 @@ pub(crate) mod tests {
 
     /// `def id : ∀ (α : Type), α → α := fun α a => a`.
     pub(crate) fn identity() -> Graph {
-        rows(&[
-            json!({"meta": {"format": {"version": "3.1.0"}}}),
-            json!({"in": 1, "str": {"pre": 0, "str": "α"}}),
-            json!({"in": 2, "str": {"pre": 0, "str": "a"}}),
-            json!({"il": 1, "succ": 0}),
-            json!({"ie": 0, "sort": 1}),
-            json!({"ie": 1, "bvar": 0}),
-            json!({"ie": 2, "bvar": 1}),
-            json!({"ie": 3, "forallE": {"name": 2, "type": 1, "body": 2, "binderInfo": "default"}}),
-            json!({"ie": 4, "forallE": {"name": 1, "type": 0, "body": 3, "binderInfo": "default"}}),
-            json!({"ie": 5, "lam": {"name": 2, "type": 1, "body": 1, "binderInfo": "default"}}),
-            json!({"ie": 6, "lam": {"name": 1, "type": 0, "body": 5, "binderInfo": "default"}}),
-            json!({"def": {"name": 0, "type": 4, "value": 6}}),
-        ])
+        Graph::parse(include_bytes!("../tests/fixtures/identity.ndjson")).unwrap()
     }
 
     fn lambda(ty: Term, body: Term) -> Term {
@@ -988,7 +951,7 @@ pub(crate) mod tests {
 
     /// `axiom Pair.{u} : Sort u` with `Pair.{u}` already used, and a
     /// declaration with universe `u`.
-    pub(crate) fn pair() -> Graph {
+    fn pair() -> Graph {
         rows(&[
             json!({"in": 1, "str": {"pre": 0, "str": "Pair"}}),
             json!({"in": 2, "str": {"pre": 0, "str": "u"}}),
@@ -1044,11 +1007,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every seed's added rows and edited declaration read back as written:
-    /// an identity wrapper at each site makes an export that parses to the
-    /// same rows, plus the new ones.
     #[test]
-    fn edited_exports_parse_back_for_every_seed() {
+    fn identity_wrappers_parse_back_on_tutorial_sites() {
         let mut edited = 0;
         for seed in bundled("tutorial/") {
             let Ok(graph) = Graph::parse(&seed.bytes) else {

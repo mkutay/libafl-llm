@@ -352,19 +352,9 @@ pub(crate) mod tests {
             ))
         };
         let lambda = applied(0);
-        let Some(Term::Lam(result)) =
-            Substitution::Value(&Term::Bvar(3)).apply(&lambda, &mut Budget::small())
-        else {
-            panic!("a lambda");
-        };
-        assert_eq!(*result.ty, Term::Bvar(3));
-        assert_eq!(*result.body, Term::app(Term::Bvar(4), Term::Bvar(0)));
-        assert_eq!(
-            Substitution::Lift(2)
-                .apply(&lambda, &mut Budget::small())
-                .unwrap(),
-            applied(2)
-        );
+        let substitute = |op: Substitution<'_>| op.apply(&lambda, &mut Budget::small()).unwrap();
+        assert_eq!(substitute(Substitution::Value(&Term::Bvar(3))), applied(3));
+        assert_eq!(substitute(Substitution::Lift(2)), applied(2));
         assert!(lambda.uses(0));
         assert!(!Term::Lam(binder("y", Term::Sort(Level::Zero), Term::Bvar(0))).uses(0));
         assert_eq!(
@@ -418,9 +408,8 @@ pub(crate) mod tests {
             param("u"),
             Level::IMax(Box::new(param("a")), Box::new(param("u"))),
         );
-        let raw = raw_level();
         let params = [Name::new(&["a"]), Name::new(&["u"])];
-        let levels = [raw, Level::Zero];
+        let levels = [raw_level(), Level::Zero];
         let result = Substitution::Levels(&params, &levels).apply(&term, &mut Budget::small());
         assert_eq!(
             result.unwrap(),

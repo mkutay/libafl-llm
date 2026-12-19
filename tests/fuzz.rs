@@ -141,20 +141,8 @@ fn one_site() -> String {
     ])
 }
 
-/// `def f : ∀ (α : Type), α → α := fun α a => a`, with sites under binders.
 fn identity() -> String {
-    ndjson(&[
-        json!({"meta": {"format": {"version": "3.1.0"}}}),
-        json!({"il": 1, "succ": 0}),
-        json!({"ie": 0, "sort": 1}),
-        json!({"ie": 1, "bvar": 0}),
-        json!({"ie": 2, "bvar": 1}),
-        json!({"ie": 3, "forallE": {"name": 0, "type": 1, "body": 2, "binderInfo": "default"}}),
-        json!({"ie": 4, "forallE": {"name": 0, "type": 0, "body": 3, "binderInfo": "default"}}),
-        json!({"ie": 5, "lam": {"name": 0, "type": 1, "body": 1, "binderInfo": "default"}}),
-        json!({"ie": 6, "lam": {"name": 0, "type": 0, "body": 5, "binderInfo": "default"}}),
-        json!({"def": {"name": 0, "type": 4, "value": 6}}),
-    ])
+    include_str!("fixtures/identity.ndjson").into()
 }
 
 fn reply(text: &str) -> Reply {

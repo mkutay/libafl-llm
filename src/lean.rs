@@ -40,13 +40,7 @@ struct Request<'a> {
 
 fn location(graph: &Graph, site: &Site) -> Result<(Vec<u64>, u64)> {
     let mut binders = Vec::new();
-    let mut row = graph.value();
-    for step in &site.path {
-        if step.binds() {
-            binders.push(row);
-        }
-        row = graph.expr(row)?.child(*step).ok_or("invalid site path")?;
-    }
+    let row = graph.follow(&site.path, |id, _| binders.push(id))?;
     if binders.len() != site.depth as usize {
         return Err("invalid site depth".into());
     }

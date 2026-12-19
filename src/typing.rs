@@ -299,21 +299,15 @@ mod tests {
         copy.decode(id, &mut Budget::small()).unwrap()
     }
 
-    fn shown(graph: &Graph) -> Vec<(String, u32, Term)> {
-        sites(graph)
-            .unwrap()
-            .iter()
-            .map(|s| {
-                let path: Vec<_> = s.path.iter().map(Step::to_string).collect();
-                (path.join(" "), s.depth, ty(graph, s))
-            })
-            .collect()
-    }
-
-    fn expected(rows: &[(&str, u32, Term)]) -> Vec<(String, u32, Term)> {
-        rows.iter()
-            .map(|(p, d, t)| (p.to_string(), *d, t.clone()))
-            .collect()
+    fn assert_sites(graph: &Graph, expected: &[(&str, u32, Term)]) {
+        let actual = sites(graph).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (site, (path, depth, expected_ty)) in actual.iter().zip(expected) {
+            let steps: Vec<_> = site.path.iter().map(|step| step.name()).collect();
+            assert_eq!(steps.join(" "), *path);
+            assert_eq!(site.depth, *depth, "{path}");
+            assert_eq!(ty(graph, site), *expected_ty, "{path}");
+        }
     }
 
     /// The graph's declaration already binds α and a.
@@ -333,23 +327,23 @@ mod tests {
 
     #[test]
     fn sites_are_the_subterms_whose_type_is_known() {
-        assert_eq!(
-            shown(&identity()),
-            expected(&[
+        assert_sites(
+            &identity(),
+            &[
                 (
                     "",
                     0,
                     pi(
                         "α",
                         Term::Sort(Level::one()),
-                        pi("a", Term::Bvar(0), Term::Bvar(1))
-                    )
+                        pi("a", Term::Bvar(0), Term::Bvar(1)),
+                    ),
                 ),
                 ("lam.type", 0, Term::Sort(Level::one().succ())),
                 ("lam.body", 1, pi("a", Term::Bvar(0), Term::Bvar(1))),
                 ("lam.body lam.type", 1, Term::Sort(Level::one())),
                 ("lam.body lam.body", 2, Term::Bvar(1)),
-            ])
+            ],
         );
         let recorded: Site =
             serde_json::from_value(json!({"path": ["lam.body"], "ty": 3, "depth": 1})).unwrap();
@@ -410,24 +404,24 @@ mod tests {
         let ty = || Term::Sort(Level::one());
         let id = Term::Const(Name::new(&["idf"]), vec![Level::one()]);
         let result = Term::app(constant("P"), Term::app(Term::app(id, n()), constant("z")));
-        assert_eq!(
-            shown(&graph),
-            expected(&[
+        assert_sites(
+            &graph,
+            &[
                 ("", 0, result.clone()),
                 (
                     "app.fn",
                     0,
-                    pi("n", n(), Term::app(constant("P"), Term::Bvar(0)))
+                    pi("n", n(), Term::app(constant("P"), Term::Bvar(0))),
                 ),
                 ("app.arg", 0, n()),
                 (
                     "app.arg app.fn app.fn",
                     0,
-                    pi("α", ty(), pi("x", Term::Bvar(0), Term::Bvar(1)))
+                    pi("α", ty(), pi("x", Term::Bvar(0), Term::Bvar(1))),
                 ),
                 ("app.arg app.fn app.arg", 0, ty()),
                 ("app.arg app.arg", 0, n()),
-            ])
+            ],
         );
         assert_eq!(
             infer(&graph, graph.value(), &[], &mut Budget::small()),
