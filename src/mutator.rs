@@ -54,6 +54,19 @@ pub enum Disposition {
     Checked,
 }
 
+impl Disposition {
+    /// The disposition of a reply that the frontend could not read.
+    pub(crate) fn unread(error: &(dyn std::error::Error + 'static)) -> Self {
+        if error.is::<OutOfScope>() {
+            Self::OutOfScope
+        } else if error.is::<Invalid>() {
+            Self::Invalid
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// One request, written as one line of `attempts.jsonl`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Attempt {
@@ -105,9 +118,7 @@ impl Attempt {
         }
         match frontend.read_for_edit(parent, &self.site, model::term_text(text)) {
             Ok(edit) => Some(edit),
-            Err(error) if error.is::<OutOfScope>() => self.refuse(Disposition::OutOfScope, error),
-            Err(error) if error.is::<Invalid>() => self.refuse(Disposition::Invalid, error),
-            Err(error) => self.refuse(Disposition::Failed, error),
+            Err(error) => self.refuse(Disposition::unread(&*error), error),
         }
     }
 
@@ -180,21 +191,45 @@ pub(crate) struct Local<'a> {
     pub(crate) intents: &'a [Intent],
 }
 
-/// Adds `term` at the attempt's site: the edited export, or `None` with the
-/// disposition recorded.
-fn edit(mut graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<Vec<u8>>> {
-    let new = match graph.insert(term, attempt.site.depth.into()) {
+/// Why a term leaves no export to check.
+pub(crate) struct Refused {
+    pub(crate) disposition: Disposition,
+    pub(crate) error: Option<String>,
+}
+
+/// Adds `term` at `site`: the edited export, or why there is none.
+pub(crate) fn write_back(
+    mut graph: Graph,
+    term: &Term,
+    site: &Site,
+) -> Result<std::result::Result<Vec<u8>, Refused>> {
+    let new = match graph.insert(term, site.depth.into()) {
         Ok(new) => new,
         Err(error) if error.is::<OutOfScope>() => {
-            return Ok(attempt.refuse(Disposition::OutOfScope, error));
+            return Ok(Err(Refused {
+                disposition: Disposition::OutOfScope,
+                error: Some(error.to_string()),
+            }));
         }
         Err(error) => return Err(error),
     };
-    let edited = graph.replace(&attempt.site.path, new)?;
-    if edited.is_none() {
-        attempt.disposition = Disposition::Unchanged;
-    }
-    Ok(edited)
+    Ok(graph.replace(&site.path, new)?.ok_or(Refused {
+        disposition: Disposition::Unchanged,
+        error: None,
+    }))
+}
+
+/// Adds `term` at the attempt's site: the edited export, or `None` with the
+/// disposition recorded.
+fn edit(graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<Vec<u8>>> {
+    Ok(match write_back(graph, term, &attempt.site)? {
+        Ok(bytes) => Some(bytes),
+        Err(refused) => {
+            attempt.disposition = refused.disposition;
+            attempt.error = refused.error;
+            None
+        }
+    })
 }
 
 impl Named for Local<'_> {
