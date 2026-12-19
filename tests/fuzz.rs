@@ -250,6 +250,7 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["seeds"], json!(config.seeds));
     assert_eq!(run["group"], config.group);
     assert_eq!(run["controls"], json!(config.controls));
+    assert_eq!(run["model"], config.model);
     assert_eq!(run["model_digest"], "stub");
     assert_eq!(run["ollama"], config.ollama);
     assert_eq!(run["model_timeout_ms"], 15_000);
@@ -259,6 +260,21 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["intents"], json!(config.intents));
     assert_eq!(run["grow"], false);
     assert_eq!(run["seed"], config.seed);
+    assert_eq!(run["frontend"]["timeout_ms"], 60_000);
+    assert_eq!(
+        run["frontend"]["binary"]["sha256"],
+        sha256(&fs::read(&config.lean).unwrap())
+    );
+    for field in [
+        "output",
+        "lean",
+        "comparisons",
+        "llvm",
+        "timeout",
+        "model_timeout",
+    ] {
+        assert!(run.get(field).is_none(), "unexpected config field {field}");
+    }
     assert_eq!(
         run["frontend"]["source_sha256"],
         sha256(include_bytes!("../src/Bridge.lean"))

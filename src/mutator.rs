@@ -1,9 +1,5 @@
-//! How one request becomes a mutant, and how it is recorded.
-//!
-//! The mutator picks a site of the parent and an intent, asks the model for a
-//! replacement and puts it in place. Every request ends as one line of
-//! `attempts.jsonl`; a new mutant's line is written after the checkers have
-//! judged it.
+//! A skipped mutation finishes immediately. A new export stays pending until
+//! LibAFL reports whether it joined the corpus or the run fails.
 
 use std::{
     borrow::Cow,

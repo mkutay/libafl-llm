@@ -12,8 +12,9 @@ use tempfile::TempDir;
 
 use crate::{
     Result, canonical,
+    checkers::Binary,
     export::{Graph, OutOfScope},
-    process,
+    process, sha256,
     term::{Binder, BinderInfo, Let, Level, Name, Term},
     typing::{Site, sites},
 };
@@ -79,6 +80,14 @@ impl Frontend {
         fs::write(this.dir.path().join("Main.lean"), MAIN)?;
         this.run(&["-o", "Bridge.olean", "Bridge.lean"])?;
         Ok(this)
+    }
+
+    pub(crate) fn describe(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "binary": Binary::of(&self.lean)?,
+            "source_sha256": sha256(SOURCE.as_bytes()),
+            "timeout_ms": self.timeout.as_millis(),
+        }))
     }
 
     fn run(&self, args: &[&str]) -> Result<()> {

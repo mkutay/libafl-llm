@@ -1,15 +1,7 @@
-//! Local, context-aware LLM fuzzing of the Lean kernel.
+//! Local, context-aware mutation of exported Lean terms.
 //!
-//! A LibAFL loop asks a local Ollama model to replace one subterm of an
-//! exported Lean declaration per request. It checks every new export with
-//! the official Lean kernel and the configured comparison checkers, and
-//! measures the official kernel's region coverage and work.
-//!
-//! - [`export`] reads and edits export rows. [`lean`] prints sites and reads
-//!   replacements into the trees defined in [`term`].
-//! - [`typing`] finds the typed edit sites and [`model`] builds prompts for each arm.
-//! - [`mutator`] and [`fuzz`] run the loop with [`checkers`] and [`coverage`];
-//!   [`summary`] totals a run.
+//! [`fuzz::run`] uses Ollama. [`fuzz::run_with_model`] accepts a model callback
+//! for replay. Both use the same [`lean`] frontend, [`checkers`] and [`coverage`].
 
 #![cfg(unix)]
 

@@ -1,15 +1,6 @@
-//! Region coverage of the official kernel.
-//!
-//! The official checker comes from a Lean build with `-DKERNEL_COVERAGE=ON`,
-//! which compiles the C++ kernel with Clang source-based coverage. The
-//! checker writes its profile when it exits, or as soon as the kernel rejects
-//! a declaration, so printing the error is not counted. A stopped process
-//! leaves no profile, or one from a rejection before it was stopped, which is
-//! not counted as complete. A region is one code region of one function,
-//! keyed by its file under `src/kernel/`, the function and its span. The sum
-//! of the code regions' execution counts measures how much kernel work a run
-//! did: it is deterministic, and it rises with extra checking that the
-//! checker's time cannot resolve.
+//! LLVM code regions in the official Lean kernel. The instrumented checker
+//! writes its profile at exit or on rejection, before printing the error.
+//! Even a stopped process may leave a profile, so completion is tracked separately.
 
 use std::{
     cell::OnceCell,
@@ -26,7 +17,6 @@ use crate::{Result, canonical, checkers::Binary, process};
 /// The checker's `LLVM_PROFILE_FILE`.
 pub const PROFILE: &str = "official.profraw";
 const INDEXED: &str = "official.profdata";
-/// How long converting one profile may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A code region: kernel file, function, and start and end line and column.
@@ -43,10 +33,8 @@ pub struct Coverage {
     pub complete: bool,
 }
 
-/// Whether a region only reports a rejection rather than checking anything:
-/// it builds or catches a kernel exception, or it is in `lean_add_decl`,
-/// which passes a declaration to the kernel and writes the profile when the
-/// kernel rejects it.
+/// Exclude exception handling from checking coverage. The `lean_add_decl`
+/// wrapper also contains the instrumentation that flushes rejected profiles.
 pub fn reports(region: &Region) -> bool {
     region.0 == "kernel_exception.h"
         || region.1.contains("exception")

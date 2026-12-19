@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum Arm {
     /// The original subterm and the names of the locals in scope.
     Minimal,
-    /// The model also sees the expected type, the binders in scope and the
-    /// types of the constants used.
+    /// Also include the expected type and the types of locals and dependencies.
     Typed,
 }
 
@@ -27,20 +26,17 @@ impl FromStr for Arm {
     }
 }
 
-/// What a request's edit is meant to do, and so how it is measured. Each
-/// request draws one with its site.
+/// The edit goal drawn alongside each site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Intent {
-    /// The same value by a route the kernel must check: accepted, and
-    /// measured by the new regions of accepted runs.
+    /// A definitionally equal term.
     Same,
-    /// A nearly equal value: usually rejected, and measured by checking regions.
+    /// A small change to the original.
     Near,
-    /// A value at a typing rule's boundary, so far universe levels: measured
-    /// by checking regions and verdicts.
+    /// A typing boundary, such as a universe level or projection.
     Boundary,
-    /// A value that costs more to check: measured by kernel work.
+    /// A definitionally equal term that takes more work to check.
     Cost,
 }
 

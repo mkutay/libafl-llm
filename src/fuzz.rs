@@ -1,12 +1,5 @@
-//! The LibAFL fuzzing loop.
-//!
-//! Each iteration takes the next corpus entry, picks one of its sites and an
-//! intent, asks the model for one replacement and checks a new export with the
-//! configured checkers, recording the official kernel's region coverage. When the
-//! corpus grows, exports that every checker accepts and that reach a kernel
-//! region no corpus entry reached join it. Acceptance disagreements and
-//! unexplained outcomes are objectives ("leads") and are checked twice more
-//! at the end. Every request is one line of `attempts.jsonl`.
+//! LibAFL schedules one model request per visit. Feedback admits new parents,
+//! while the objective collects checker disagreements and unexplained outcomes.
 
 use std::{
     borrow::Cow,
@@ -38,13 +31,12 @@ use libafl_bolts::{
     rands::StdRand,
     tuples::{RefIndexable, tuple_list},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::{
     Result,
     arms::{Arm, Intent},
-    canonical,
     checkers::{Checked, Checkers, Comparison, Verdict},
     coverage::Tools,
     export::Graph,
@@ -58,6 +50,9 @@ use crate::{
     typing::{Site, sites},
 };
 
+/// Campaign settings serialized into `run.json`. The run directory is implicit
+/// and the tool paths are recorded with the corresponding binary hashes.
+#[derive(Serialize)]
 pub struct Config {
     /// Directory or manifest of candidate exports.
     pub seeds: PathBuf,
@@ -66,58 +61,54 @@ pub struct Config {
     /// Independent exports that every checker must refuse.
     pub controls: PathBuf,
     /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
+    #[serde(skip)]
     pub lean: PathBuf,
     /// Executables to compare with the official kernel.
+    #[serde(skip)]
     pub comparisons: BTreeMap<Comparison, PathBuf>,
-    /// The directory of the `llvm-profdata` and `llvm-cov` that match the
-    /// Clang that built Lean.
+    /// Directory of the LLVM tools matching the Clang that built Lean.
+    #[serde(skip)]
     pub llvm: PathBuf,
     /// A new directory for the run.
+    #[serde(skip)]
     pub output: PathBuf,
     pub arm: Arm,
-    /// The intents that requests draw from uniformly; a repeated intent is
-    /// drawn more often.
+    /// Repeated intents receive proportionally more weight.
     pub intents: Vec<Intent>,
-    /// The number of model requests.
     pub requests: NonZeroU64,
     pub seed: u64,
-    /// Whether accepted mutants that reach new kernel regions join the corpus.
-    /// Without growth, every arm with the same seed mutates the same parents
-    /// at the same sites with the same intents.
+    /// Disable growth to pair parents, sites and intents across arms.
     pub grow: bool,
     pub model: String,
     /// The Ollama server's `host:port`.
     pub ollama: String,
     /// The deadline for each Ollama request.
+    #[serde(rename = "model_timeout_ms", serialize_with = "milliseconds")]
     pub model_timeout: Duration,
     pub sampling: Sampling,
     /// The deadline for each checker process.
+    #[serde(rename = "checker_timeout_ms", serialize_with = "milliseconds")]
     pub timeout: Duration,
 }
 
-/// `run.json`: the configuration and every program the run used.
+fn milliseconds<S: Serializer>(
+    value: &Duration,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_u128(value.as_millis())
+}
+
 #[derive(Serialize)]
 struct RunRecord<'a> {
     schema_version: u32,
-    arm: Arm,
-    intents: &'a [Intent],
-    requests: NonZeroU64,
-    seed: u64,
-    grow: bool,
-    seeds: &'a Path,
+    #[serde(flatten)]
+    config: &'a Config,
     seed_revision: Option<&'a str>,
-    group: &'a str,
-    controls: &'a Path,
     control_revision: Option<&'a str>,
-    model: &'a str,
     model_digest: &'a str,
-    ollama: &'a str,
-    model_timeout_ms: u128,
-    sampling: Sampling,
     frontend: Value,
     checkers: &'a Checkers,
     coverage: Tools,
-    checker_timeout_ms: u128,
     version: &'static str,
 }
 
@@ -158,37 +149,20 @@ pub fn run_with_model(
     )?;
     let initial_digest = digest()?;
 
-    let frontend_timeout = Duration::from_secs(60);
     let mut parents = Parents {
-        frontend: Frontend::new(&config.lean, frontend_timeout)?,
+        frontend: Frontend::new(&config.lean, Duration::from_secs(60))?,
         sites: Default::default(),
     };
     let output = &config.output;
     let record = RunRecord {
         schema_version: 3,
-        frontend: json!({
-            "binary":crate::checkers::Binary::of(&canonical(&config.lean)?)?,
-            "source_sha256":sha256(include_bytes!("Bridge.lean")),
-            "timeout_ms":frontend_timeout.as_millis(),
-        }),
-        arm: config.arm,
-        intents: &config.intents,
-        requests: config.requests,
-        seed: config.seed,
-        grow: config.grow,
-        seeds: &config.seeds,
+        config,
         seed_revision: candidates.revision.as_deref(),
-        group: &config.group,
-        controls: &config.controls,
         control_revision: controls.revision.as_deref(),
-        model: &config.model,
         model_digest: &initial_digest,
-        ollama: &config.ollama,
-        model_timeout_ms: config.model_timeout.as_millis(),
-        sampling: config.sampling,
+        frontend: parents.frontend.describe()?,
         checkers: &checkers,
         coverage: checkers.profiler.describe()?,
-        checker_timeout_ms: config.timeout.as_millis(),
         version: env!("CARGO_PKG_VERSION"),
     };
     create_run_dir(output)?;
@@ -214,20 +188,19 @@ pub fn run_with_model(
     write_json(&output.join("regions.json"), checkers.profiler.regions())?;
     let (seeds, baseline) = calibration?;
 
-    // Accepted mutants that reach new kernel regions join the corpus; leads are solutions.
-    let (grow, mut covered) = (config.grow, baseline.clone());
+    let mut covered = config.grow.then(|| baseline.clone());
     let parents = Rc::new(RefCell::new(parents));
     let admission = parents.clone();
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
         test: Box::new(move |checked, input| {
-            if !grow || !checked.accepted() {
-                return Ok(false);
-            }
-            let Some(profile) = &checked.coverage else {
+            let (Some(covered), Some(profile)) = (&mut covered, &checked.coverage) else {
                 return Ok(false);
             };
-            if !profile.complete || profile.regions.iter().all(|id| covered.contains(id)) {
+            if !checked.accepted()
+                || !profile.complete
+                || profile.regions.iter().all(|id| covered.contains(id))
+            {
                 return Ok(false);
             }
             let graph = Graph::parse(input.as_ref())?;
