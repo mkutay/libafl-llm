@@ -211,22 +211,30 @@ impl Frontend {
         };
         match self.call(parent, &[request])?.remove(0) {
             Response::Parsed { term, .. } => Ok((graph, decode(term)?)),
-            Response::Error { error } if scope_error(&error) => Err(OutOfScope(error).into()),
+            Response::Error { error } if scope_error(&error, text) => Err(OutOfScope(error).into()),
             Response::Error { error } => Err(Invalid(error).into()),
         }
     }
 }
 
-fn scope_error(message: &str) -> bool {
+/// An unknown name is out of scope, including one a literal needs. A missing
+/// coercion class that the reply did not write, such as `CoeFun` for an
+/// applied non-function, means that the reply is ill-typed instead.
+fn scope_error(message: &str, reply: &str) -> bool {
     let text = message.to_ascii_lowercase();
-    [
+    let unknown = [
         "unknown identifier",
         "unknown constant",
         "unknown universe",
         "out of scope",
     ]
     .iter()
-    .any(|prefix| text.starts_with(prefix))
+    .any(|prefix| text.starts_with(prefix));
+    let name = message
+        .lines()
+        .next()
+        .and_then(|line| line.split('`').skip(1).find(|part| !part.is_empty()));
+    unknown && !name.is_some_and(|name| name.starts_with("Coe") && !reply.contains(name))
 }
 
 /// A reply that did not elaborate to a supported expression.
@@ -345,6 +353,29 @@ fn decode(nodes: Vec<Node>) -> Result<Term> {
 mod tests {
     use super::*;
     use crate::export::{Step, tests::identity};
+
+    #[test]
+    fn unknown_names_are_out_of_scope_unless_lean_inserted_a_coercion() {
+        for (message, reply) in [
+            ("Unknown constant `Nat`", "@Quot.mk.{u} (nat_lit 0)"),
+            ("unknown universe level ``u`", "@Bool.true.{u}"),
+            (
+                "Unknown identifier `«Prop».impredicative.elim`",
+                "@Prop.impredicative.elim",
+            ),
+            ("Unknown constant `CoeFun.coe`", "@CoeFun.coe x1"),
+            ("out of scope", "x1"),
+        ] {
+            assert!(scope_error(message, reply), "{message}");
+        }
+        for (message, reply) in [
+            ("Unknown constant `CoeFun`", "x1 x2"),
+            ("Unknown constant `CoeSort`", "fun (y : x1) => y"),
+            ("Application type mismatch: The argument", "x1 x1"),
+        ] {
+            assert!(!scope_error(message, reply), "{message}");
+        }
+    }
 
     #[test]
     fn a_path_supplies_only_binders_around_the_selected_child() {
