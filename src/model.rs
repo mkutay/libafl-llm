@@ -60,9 +60,11 @@ fn goal(intent: Intent) -> &'static str {
 /// The environment holds only the export's declarations, so notation and
 /// numerals that need other declarations do not elaborate. Replies copy the
 /// examples, so these name no universe variable and no constant but `Eq`.
+/// Lean infers a `let`'s type from its value, so `minimal`, which sees no
+/// types, can still write one.
 const SYNTAX: &str = "\
     -- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, constants with their universe levels such as `@Eq.refl.{1}` and projections such as `p.1`.\n\
-    -- Give every binder a type. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body, as in `let _ : A := v; b`. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.\n\
+    -- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.\n\
     -- Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.\n";
 
 /// The universe and local variables in scope, declared as typed declares

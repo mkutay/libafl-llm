@@ -30,7 +30,7 @@ For example, this is the complete `minimal` prompt for the `same` intent at a si
 -- The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance.
 -- Your replacement scores when the kernel accepts it after checking work that the original did not need. A term with a different value is rejected and scores nothing.
 -- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, constants with their universe levels such as `@Eq.refl.{1}` and projections such as `p.1`.
--- Give every binder a type. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body, as in `let _ : A := v; b`. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.
+-- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.
 -- Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.
 
 universe u v
