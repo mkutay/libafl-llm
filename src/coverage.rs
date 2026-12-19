@@ -235,19 +235,13 @@ mod tests {
     fn exception_code_only_reports() {
         let region =
             |file: &str, function: &str| (file.to_owned(), function.to_owned(), [1, 1, 1, 9]);
-        assert!(reports(&region(
-            "kernel_exception.h",
-            "_ZN4lean16kernel_exceptionC2ERKNS_11environmentE"
-        )));
+        assert!(reports(&region("kernel_exception.h", "what")));
         assert!(reports(&region(
             "type_checker.cpp",
-            "_ZN4lean23catch_kernel_exceptionsINS_11environmentEEEP11lean_objectRKNSt3__18functionIFT_vEEE"
+            "catch_kernel_exceptions"
         )));
         assert!(reports(&region("environment.cpp", "lean_add_decl")));
-        assert!(!reports(&region(
-            "type_checker.cpp",
-            "_ZN4lean12type_checker9whnf_coreERKNS_4exprEbb"
-        )));
+        assert!(!reports(&region("type_checker.cpp", "whnf_core")));
     }
 
     #[test]
@@ -306,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_to_unreached_regions_invalidate_the_catalog() {
+    fn the_entire_catalog_must_match_even_for_unreached_regions() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let profiler = profiler(dir);
@@ -314,10 +308,12 @@ mod tests {
         fs::write(dir.join(PROFILE), &original).unwrap();
         profiler.read(dir, true).unwrap();
 
-        let changed = original.replace("expr.h", "level.h");
-        fs::write(dir.join(PROFILE), changed).unwrap();
-        let error = profiler.read(dir, true).unwrap_err();
-        assert!(error.to_string().contains("coverage map changed"));
+        let empty = json!({"data": [{"functions": []}]}).to_string();
+        for changed in [original.replace("expr.h", "level.h"), empty] {
+            fs::write(dir.join(PROFILE), changed).unwrap();
+            let error = profiler.read(dir, true).unwrap_err();
+            assert!(error.to_string().contains("coverage map changed"));
+        }
     }
 
     #[test]
@@ -338,9 +334,5 @@ mod tests {
         fs::write(dir.join(PROFILE), export([0, 3, 0])).unwrap();
         let partial = profiler.read(dir, false).unwrap().unwrap();
         assert_eq!((partial.regions, partial.complete), (vec![0], false));
-
-        let other = json!({"data": [{"functions": []}]}).to_string();
-        fs::write(dir.join(PROFILE), other).unwrap();
-        assert!(profiler.read(dir, true).is_err());
     }
 }

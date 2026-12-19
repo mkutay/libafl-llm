@@ -168,23 +168,10 @@ mod tests {
     use super::*;
 
     fn args(options: &[&str]) -> FuzzArgs {
-        let required = [
-            "libafl-llm",
-            "fuzz",
-            "--arm",
-            "typed",
-            "--lean",
-            "lean",
-            "--nanoda",
-            "nanoda",
-            "--con-leche",
-            "con-leche",
-            "--llvm",
-            "llvm",
-            "--output",
-            "out",
-        ];
-        let Cli::Fuzz(args) = Cli::try_parse_from(required.iter().chain(options)).unwrap();
+        let required = "libafl-llm fuzz --arm typed --lean lean --nanoda nanoda \
+                        --con-leche con-leche --llvm llvm --output out";
+        let argv = required.split_whitespace().chain(options.iter().copied());
+        let Cli::Fuzz(args) = Cli::try_parse_from(argv).unwrap();
         args
     }
 

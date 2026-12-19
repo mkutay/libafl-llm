@@ -90,14 +90,8 @@ mod tests {
             assert!(minimal.ends_with("example :=\n  @PSigma.{u, v} x1 x2\n"));
             assert!(minimal.contains(goal(intent)));
         }
-        assert_eq!(
-            Intent::ALL
-                .map(goal)
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            4
-        );
+        let goals: std::collections::BTreeSet<_> = Intent::ALL.map(goal).into();
+        assert_eq!(goals.len(), Intent::ALL.len());
     }
 
     #[test]
