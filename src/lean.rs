@@ -132,9 +132,17 @@ impl Frontend {
     /// Print every site once. Exclude sites whose printed term would itself
     /// change the graph, e.g. a universe simplified during elaboration.
     pub fn prepare(&mut self, graph: &Graph) -> Result<Vec<Prepared>> {
-        let sites = sites(graph)?;
+        self.prepare_sites(graph, sites(graph)?)
+    }
+
+    /// Calibration already walked this graph to determine whether to check it.
+    pub(crate) fn prepare_sites(
+        &mut self,
+        graph: &Graph,
+        sites: Vec<Site>,
+    ) -> Result<Vec<Prepared>> {
         let mut scratch = graph.clone();
-        let mut requests = Vec::new();
+        let mut requests = Vec::with_capacity(sites.len());
         for site in &sites {
             let (binders, original) = location(graph, site)?;
             let expected = scratch.insert(&site.ty, site.depth.into())?;
@@ -179,7 +187,18 @@ impl Frontend {
     /// Read one term in the original scope. No expected type or equality
     /// check here: acceptance is measured on the mutated export.
     pub fn read(&mut self, parent: &[u8], site: &Site, text: &str) -> Result<Term> {
-        let (binders, original) = location(&Graph::parse(parent)?, site)?;
+        self.read_for_edit(parent, site, text).map(|(_, term)| term)
+    }
+
+    /// Keep the graph that supplied the binders for the subsequent edit.
+    pub(crate) fn read_for_edit(
+        &mut self,
+        parent: &[u8],
+        site: &Site,
+        text: &str,
+    ) -> Result<(Graph, Term)> {
+        let graph = Graph::parse(parent)?;
+        let (binders, original) = location(&graph, site)?;
         let request = Request {
             binders,
             original,
@@ -188,7 +207,7 @@ impl Frontend {
             reply: Some(text),
         };
         match self.call(parent, &[request])?.remove(0) {
-            Response::Parsed { term, .. } => decode(term),
+            Response::Parsed { term, .. } => Ok((graph, decode(term)?)),
             Response::Error { error } if scope_error(&error) => Err(OutOfScope(error).into()),
             Response::Error { error } => Err(Invalid(error).into()),
         }

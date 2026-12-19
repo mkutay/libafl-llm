@@ -6,7 +6,7 @@ use crate::{
     arms::{Arm, Intent},
     export::Graph,
     lean::{Frontend, Prepared},
-    sha256,
+    typing::Site,
 };
 use std::collections::HashMap;
 
@@ -17,11 +17,16 @@ pub(crate) struct Parents {
 }
 
 impl Parents {
-    pub(crate) fn prepare(&mut self, bytes: &[u8]) -> Result<usize> {
-        let eligible = self.frontend.prepare(&Graph::parse(bytes)?)?;
+    pub(crate) fn prepare(
+        &mut self,
+        hash: String,
+        graph: &Graph,
+        sites: Vec<Site>,
+    ) -> Result<usize> {
+        let eligible = self.frontend.prepare_sites(graph, sites)?;
         let count = eligible.len();
         if count > 0 {
-            self.sites.insert(sha256(bytes), eligible);
+            self.sites.insert(hash, eligible);
         }
         Ok(count)
     }

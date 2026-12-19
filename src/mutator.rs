@@ -90,7 +90,7 @@ impl Attempt {
         reply: Result<Reply>,
         frontend: &mut Frontend,
         parent: &[u8],
-    ) -> Option<Term> {
+    ) -> Option<(Graph, Term)> {
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => return self.refuse(Disposition::Failed, error),
@@ -107,15 +107,15 @@ impl Attempt {
         if truncated {
             return self.refuse(Disposition::Failed, "the reply reached the token limit");
         }
-        match frontend.read(parent, &self.site, text) {
-            Ok(term) => Some(term),
+        match frontend.read_for_edit(parent, &self.site, text) {
+            Ok(edit) => Some(edit),
             Err(error) if error.is::<OutOfScope>() => self.refuse(Disposition::OutOfScope, error),
             Err(error) if error.is::<Invalid>() => self.refuse(Disposition::Invalid, error),
             Err(error) => self.refuse(Disposition::Failed, error),
         }
     }
 
-    fn refuse(&mut self, disposition: Disposition, error: impl ToString) -> Option<Term> {
+    fn refuse<T>(&mut self, disposition: Disposition, error: impl ToString) -> Option<T> {
         self.disposition = disposition;
         self.error = Some(error.to_string());
         None
@@ -190,8 +190,7 @@ fn edit(mut graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<V
     let new = match graph.insert(term, attempt.site.depth.into()) {
         Ok(new) => new,
         Err(error) if error.is::<OutOfScope>() => {
-            attempt.refuse(Disposition::OutOfScope, error);
-            return Ok(None);
+            return Ok(attempt.refuse(Disposition::OutOfScope, error));
         }
         Err(error) => return Err(error),
     };
@@ -247,7 +246,7 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             checked: None,
             admitted: false,
         };
-        let term = attempt.record_reply(
+        let replacement = attempt.record_reply(
             (self.generate)(&prompt, seed),
             &mut parents.frontend,
             input.as_ref(),
@@ -255,13 +254,8 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         attempt.seconds = started.elapsed().as_secs_f64();
         let mut journal = self.journal.borrow_mut();
         let attempt = journal.pending.insert(attempt);
-        if let Some(term) = term
-            && let Some(bytes) = edit(
-                Graph::parse(input.as_ref()).map_err(failure)?,
-                &term,
-                attempt,
-            )
-            .map_err(failure)?
+        if let Some((graph, term)) = replacement
+            && let Some(bytes) = edit(graph, &term, attempt).map_err(failure)?
         {
             let hash = sha256(&bytes);
             let new = self.seen.insert(hash.clone());

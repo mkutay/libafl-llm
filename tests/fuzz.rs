@@ -681,6 +681,8 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
     let rows = report["seeds"].as_array().unwrap();
     assert_eq!(rows.len(), seeds.len());
     assert_eq!(rows[0]["admitted"], true);
+    assert_eq!(rows[0]["sites"], 1);
+    assert_eq!(rows[0]["eligible_sites"], 1);
     for (row, reason) in rows[1..5].iter().zip([
         "duplicate",
         "parse_error",
@@ -692,6 +694,24 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
         assert_eq!(row["admitted"], false);
     }
     assert_eq!(rows[4]["skipped"]["detail"], "missing expression 7");
+    // Only the two variable occurrences in the identity survive the stub frontend.
+    assert_eq!(rows[5]["sites"], 5);
+    assert_eq!(rows[5]["eligible_sites"], 2);
+    let edit = attempts
+        .iter()
+        .find(|a| a["parent"] == rows[5]["sha256"] && a["disposition"] == "checked")
+        .unwrap();
+    let hash = edit["mutant"].as_str().unwrap();
+    let exported = lines(&config.output.join(format!("inputs/{hash}.ndjson")));
+    // Preparing the type of Type creates a temporary successor level. The
+    // replacement Prop needs no new level in the export.
+    assert_eq!(
+        exported
+            .iter()
+            .filter(|row| row.get("il").is_some())
+            .count(),
+        1
+    );
 }
 
 #[test]

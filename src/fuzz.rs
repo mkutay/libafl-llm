@@ -55,7 +55,7 @@ use crate::{
     seed::{self, Seed},
     sha256,
     summary::{Lead, Summary},
-    typing::sites,
+    typing::{Site, sites},
 };
 
 pub struct Config {
@@ -230,7 +230,10 @@ pub fn run_with_model(
             if !profile.complete || profile.regions.iter().all(|id| covered.contains(id)) {
                 return Ok(false);
             }
-            if admission.borrow_mut().prepare(input.as_ref())? == 0 {
+            let graph = Graph::parse(input.as_ref())?;
+            let sites = sites(&graph)?;
+            let hash = sha256(input.as_ref());
+            if admission.borrow_mut().prepare(hash, &graph, sites)? == 0 {
                 return Ok(false);
             }
             covered.extend(&profile.regions);
@@ -423,7 +426,7 @@ enum Skipped {
 fn inspect_seed(
     seed: &Seed,
     seen: &mut HashSet<String>,
-) -> std::result::Result<NonZeroUsize, Skipped> {
+) -> std::result::Result<(Graph, Vec<Site>), Skipped> {
     if !seen.insert(seed.sha256.clone()) {
         return Err(Skipped::Duplicate);
     }
@@ -431,7 +434,10 @@ fn inspect_seed(
         .map_err(|e| Skipped::ParseError(e.to_string()))?
         .ok_or(Skipped::UnsupportedDeclaration)?;
     let sites = sites(&graph).map_err(|e| Skipped::TraversalError(e.to_string()))?;
-    NonZeroUsize::new(sites.len()).ok_or(Skipped::NoSites)
+    if sites.is_empty() {
+        return Err(Skipped::NoSites);
+    }
+    Ok((graph, sites))
 }
 
 /// Admit the first copy of each editable export accepted by all checkers.
@@ -446,18 +452,18 @@ fn calibrate_seeds(
     let mut seen = HashSet::new();
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
     for seed in candidates {
-        let (sites, checked, mut skipped) = match inspect_seed(&seed, &mut seen) {
-            Ok(n) => (n.get(), Some(checkers.check(&seed.bytes, &work)?), None),
-            Err(reason) => (0, None, Some(reason)),
-        };
-        let eligible = if checked.as_ref().is_some_and(Checked::accepted) {
-            let n = parents.prepare(&seed.bytes)?;
-            if n == 0 {
-                skipped = Some(Skipped::NoFaithfulSites);
+        let mut eligible = None;
+        let (sites, checked, skipped) = match inspect_seed(&seed, &mut seen) {
+            Ok((graph, sites)) => {
+                let count = sites.len();
+                let checked = checkers.check(&seed.bytes, &work)?;
+                if checked.accepted() {
+                    eligible = Some(parents.prepare(seed.sha256.clone(), &graph, sites)?);
+                }
+                let skipped = (eligible == Some(0)).then_some(Skipped::NoFaithfulSites);
+                (count, Some(checked), skipped)
             }
-            Some(n)
-        } else {
-            None
+            Err(reason) => (0, None, Some(reason)),
         };
         let admitted = eligible.is_some_and(|n| n > 0);
         log.push(json!({
