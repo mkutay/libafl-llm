@@ -51,8 +51,8 @@ fn goal(intent: Intent) -> &'static str {
              -- Your replacement scores when whether the kernel accepts it depends on exactly how the kernel states the rule.\n"
         }
         Intent::Cost => {
-            "-- Replace the right-hand side of the example with a term that has the same value but costs the kernel much more work to check, for example through repeated reduction, definitions to unfold again and again, or arithmetic on literals that this file already uses.\n\
-             -- Your replacement scores by how much work the kernel does while still accepting the declaration, so it must keep the value.\n"
+            "-- Replace the right-hand side of the example with a term that has the same value but makes the kernel do more work to check it, for example by reducing a `let` or a function application, unfolding a definition, or computing with literals that this file already uses.\n\
+             -- Your replacement scores when the kernel accepts it after work that the original did not need, so it must keep the value. One such step is enough: a long or repetitive reply is cut off and scores nothing.\n"
         }
     }
 }
