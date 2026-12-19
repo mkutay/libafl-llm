@@ -33,12 +33,13 @@ For example, this is the complete `minimal` prompt for the `same` intent at a si
 -- Give every binder a type and write `_` for a binder name you do not use. Use only the constants that this file uses and the universe and local variables in scope.
 -- Reply with only the replacement Lean term, without Markdown, and keep it short.
 
+universe u v
 -- x1 and x2 are in scope.
 example :=
   @PSigma.{u, v} x1 x2
 ```
 
-The `typed` prompt replaces the scope comment with the following Lean declarations and checks.
+The `typed` prompt replaces the two scope lines with the following Lean declarations and checks.
 
 ```lean
 section

@@ -27,6 +27,8 @@ const MAIN: &str = "import Bridge\ndef main : IO Unit := Bridge.run\n";
 pub struct Prepared {
     pub site: Site,
     pub original: String,
+    /// The declaration's universe parameters, in scope at every site.
+    pub universes: Vec<String>,
     pub context: String,
 }
 
@@ -164,6 +166,7 @@ impl Frontend {
             });
         }
         let responses = self.call(&scratch.into_bytes()?, &requests)?;
+        let universes: Vec<String> = graph.universes().iter().map(ToString::to_string).collect();
         let mut check = graph.clone();
         let mut prepared = Vec::new();
         for ((site, req), response) in sites.into_iter().zip(requests).zip(responses) {
@@ -180,6 +183,7 @@ impl Frontend {
                 prepared.push(Prepared {
                     site,
                     original: original.ok_or("missing original term")?,
+                    universes: universes.clone(),
                     context: context.ok_or("missing typed context")?,
                 });
             }

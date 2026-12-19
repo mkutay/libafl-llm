@@ -520,6 +520,11 @@ impl Graph {
         self.last.ty
     }
 
+    /// The universe parameters of the last declaration.
+    pub fn universes(&self) -> Vec<Name> {
+        self.names(&self.last.level_params)
+    }
+
     pub fn expr(&self, id: u64) -> Result<&Expr> {
         let row = self.exprs.get(id);
         row.ok_or_else(|| format!("missing expression {id}").into())
@@ -963,6 +968,12 @@ pub(crate) mod tests {
             json!({"ie": 2, "const": {"name": 1, "us": [1]}}),
             json!({"def": {"name": 3, "levelParams": [2], "type": 1, "value": 1}}),
         ])
+    }
+
+    #[test]
+    fn universes_are_the_parameters_of_the_last_declaration() {
+        assert_eq!(pair().universes(), [Name::new(&["u"])]);
+        assert!(identity().universes().is_empty());
     }
 
     #[test]

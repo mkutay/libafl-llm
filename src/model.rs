@@ -66,15 +66,22 @@ const SYNTAX: &str = "\
     -- Give every binder a type and write `_` for a binder name you do not use. Use only the constants that this file uses and the universe and local variables in scope.\n\
     -- Reply with only the replacement Lean term, without Markdown, and keep it short.\n";
 
-fn names(depth: u32) -> String {
-    match depth {
+/// The universe and local variables in scope, declared as typed declares
+/// them but without types.
+fn names(universes: &[String], depth: u32) -> String {
+    let declared = match universes {
+        [] => String::new(),
+        names => format!("universe {}\n", names.join(" ")),
+    };
+    let locals = match depth {
         0 => String::new(),
         1 => "-- x1 is in scope.\n".into(),
         n => {
             let locals = (1..n).map(|i| format!("x{i}")).collect::<Vec<_>>();
             format!("-- {} and x{n} are in scope.\n", locals.join(", "))
         }
-    }
+    };
+    declared + &locals
 }
 
 /// The reply without one Markdown code span or fenced block that encloses all
@@ -100,7 +107,7 @@ pub fn term_text(reply: &str) -> &str {
 
 pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
     let scope = match arm {
-        Arm::Minimal => names(prepared.site.depth),
+        Arm::Minimal => names(&prepared.universes, prepared.site.depth),
         Arm::Typed => prepared.context.clone(),
     };
     let rhs = prepared.original.replace('\n', "\n  ");
@@ -120,17 +127,19 @@ mod tests {
         let prepared = Prepared {
             site: Site { depth: 2, path: vec![], ty: Term::Row(0) },
             original: "@PSigma.{u, v} x1 x2".into(),
+            universes: vec!["u".into(), "v".into()],
             context: "universe u v\nvariable (x1 : Sort u) (x2 : x1 → Sort v)\n\n-- Expected type of the replacement\n#check (Sort (max (max 1 u) v))\n\n".into(),
         };
+        let scope = "universe u v\n-- x1 and x2 are in scope.\n";
         for intent in Intent::ALL {
             let minimal = prompt(&prepared, intent, Arm::Minimal);
             let typed = prompt(&prepared, intent, Arm::Typed);
-            assert!(minimal.contains("-- x1 and x2 are in scope.\n"));
+            assert!(minimal.contains(scope));
             assert!(!minimal.contains("variable (") && !minimal.contains("#check ("));
             assert!(minimal.contains(SYNTAX) && typed.contains(SYNTAX));
             assert!(typed.contains(&prepared.context));
             assert_eq!(
-                minimal.replace("-- x1 and x2 are in scope.\n", ""),
+                minimal.replace(scope, ""),
                 typed.replace(&prepared.context, "")
             );
             assert!(minimal.ends_with("example :=\n  @PSigma.{u, v} x1 x2\n"));
@@ -168,8 +177,13 @@ mod tests {
 
     #[test]
     fn minimal_discloses_only_the_names_in_scope() {
-        assert_eq!(names(0), "");
-        assert_eq!(names(1), "-- x1 is in scope.\n");
-        assert_eq!(names(3), "-- x1, x2 and x3 are in scope.\n");
+        assert_eq!(names(&[], 0), "");
+        assert_eq!(names(&[], 1), "-- x1 is in scope.\n");
+        assert_eq!(names(&[], 3), "-- x1, x2 and x3 are in scope.\n");
+        assert_eq!(names(&["u_1".into()], 0), "universe u_1\n");
+        assert_eq!(
+            names(&["u".into(), "v".into()], 1),
+            "universe u v\n-- x1 is in scope.\n"
+        );
     }
 }
