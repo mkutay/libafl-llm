@@ -32,14 +32,36 @@ impl Parents {
     }
 }
 
+/// The goal of each intent, the routes it can take and how a replacement
+/// scores, one comment line per sentence.
 fn goal(intent: Intent) -> &'static str {
     match intent {
-        Intent::Same => "that is definitionally equal to it.",
-        Intent::Near => "that differs in one small detail, such as an argument or variable.",
-        Intent::Boundary => "that tests a typing boundary, such as a universe level or projection.",
-        Intent::Cost => "that is definitionally equal but takes more work to check.",
+        Intent::Same => {
+            "-- Replace the right-hand side of the example with a different term that has the same value, so that the declaration is still accepted.\n\
+             -- The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance.\n\
+             -- Your replacement scores when the kernel accepts it after checking work that the original did not need. A term with a different value is rejected and scores nothing.\n"
+        }
+        Intent::Near => {
+            "-- Replace the right-hand side of the example with a term that is nearly the same but differs in one small detail, such as one argument, variable, constant, literal or universe level.\n\
+             -- The kernel will usually reject it, which is expected.\n\
+             -- Your replacement scores by how much checking the kernel does before it finds the difference, so keep the rest of the term well typed.\n"
+        }
+        Intent::Boundary => {
+            "-- Replace the right-hand side of the example with a term at the boundary of one of the kernel's typing rules, such as universe levels (`max`, `imax`, `Prop` and `Type`), the impredicativity of `Prop`, elimination from a proposition into data, or projections.\n\
+             -- Your replacement scores when whether the kernel accepts it depends on exactly how the kernel states the rule.\n"
+        }
+        Intent::Cost => {
+            "-- Replace the right-hand side of the example with a term that has the same value but costs the kernel much more work to check, for example through repeated reduction, definitions to unfold again and again, or arithmetic on literals.\n\
+             -- Your replacement scores by how much work the kernel does while still accepting the declaration, so it must keep the value.\n"
+        }
     }
 }
+
+/// The environment holds only the export's declarations, so notation and
+/// numerals that need other declarations do not elaborate.
+const SYNTAX: &str = "\
+    -- There is no notation: write core Lean with `fun`, `∀`, `let`, application, `@` for explicit arguments, projections such as `p.1`, `Sort u` and literals such as `nat_lit 2`, and no operators such as `+` or `∧`.\n\
+    -- Use only constants that the environment declares. Reply with only the replacement Lean term, without Markdown, and keep it short.\n";
 
 fn names(depth: u32) -> String {
     match depth {
@@ -80,8 +102,7 @@ pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
     };
     let rhs = prepared.original.replace('\n', "\n  ");
     format!(
-        "-- Replace the right-hand side of the example with a different term\n\
-         -- {} Return only the replacement Lean term.\n\n{scope}example :=\n  {rhs}\n",
+        "-- You are testing the Lean 4 kernel's type checker.\n{}{SYNTAX}\n{scope}example :=\n  {rhs}\n",
         goal(intent)
     )
 }
@@ -102,7 +123,8 @@ mod tests {
             let minimal = prompt(&prepared, intent, Arm::Minimal);
             let typed = prompt(&prepared, intent, Arm::Typed);
             assert!(minimal.contains("-- x1 and x2 are in scope.\n"));
-            assert!(!minimal.contains("Sort"));
+            assert!(!minimal.contains("variable (") && !minimal.contains("#check ("));
+            assert!(minimal.contains(SYNTAX) && typed.contains(SYNTAX));
             assert!(typed.contains(&prepared.context));
             assert_eq!(
                 minimal.replace("-- x1 and x2 are in scope.\n", ""),
