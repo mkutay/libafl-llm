@@ -151,11 +151,12 @@ fn run() -> Result<()> {
     })?;
     let totals = &summary.totals;
     println!(
-        "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} new checking regions, {} leads ({} reproduced)",
+        "{} requests, {} checked, {} admitted, {} new regions from accepted runs ({} beyond the trivial floor), {} new checking regions, {} leads ({} reproduced)",
         totals.requests,
         totals.dispositions.get(&Disposition::Checked).unwrap_or(&0),
         totals.admitted,
         totals.coverage.new_regions,
+        totals.coverage.new_regions_beyond_floor,
         totals.coverage.new_checking_regions,
         summary.leads,
         summary.reproduced_leads

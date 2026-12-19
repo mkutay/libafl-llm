@@ -56,7 +56,8 @@ variable (x1 : Sort u) (x2 : x1 → Sort v)
 
 ### Measures
 
-- **New regions from accepted runs**, the primary measure: kernel code regions that no seed reached and that a mutant accepted by the official kernel did. It rewards edits that stay valid but take the kernel down another path.
+- **New regions beyond the trivial floor**, the primary measure: kernel code regions that no seed reached and that a mutant accepted by the official kernel did, except those that the trivial reply `let y := (orig); @y` reaches at a site the run visited. After its requests, a run checks that reply once per visited site and records it in `floor.json`. Any accepted change of a declaration's inferred type takes the kernel's general definitional-equality path once, and the wrapper takes it too, so the floor keeps that path from deciding the measure.
+- **New regions from accepted runs**: the same without the floor, reported alongside. It rewards edits that stay valid but take the kernel down another path.
 - **New checking regions**: new regions reached by any completed run, accepted or not, excluding code that only builds or catches a kernel exception. It also rewards near misses that the kernel checks deeply before rejecting.
 - **Kernel work**: the sum of every kernel region's execution count in a run. Unlike checker time, which is also recorded, it is deterministic.
 

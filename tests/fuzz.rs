@@ -76,8 +76,11 @@ def respond(req):
         raise SystemExit(1)
     if text=='List.nil':
         return {'error':'Unknown identifier `List.nil`'}
+    # The trivial floor's wrapper of `Prop` reads as a beta redex, so that the
+    # stub checkers accept it and it reaches region 2.
     fixtures = {
         'Prop':prop,
+        'let y := (Prop); @y':beta,
         'let x : Type := Prop; x':ty+prop+[var,{'let':False}],
         '(fun (x : Type) => x) Prop':beta,
         '(fun (y : Type) => y) Prop':beta,
@@ -419,7 +422,8 @@ fn coverage_distinguishes_acceptance_from_checking() {
     assert_eq!(
         summary["coverage"],
         json!({
-            "new_regions": 1, "new_checking_regions": 2, "partial_runs": 0
+            "new_regions": 1, "new_regions_beyond_floor": 0,
+            "new_checking_regions": 2, "partial_runs": 0
         })
     );
     assert_eq!(summary["admitted"], 0);
@@ -446,6 +450,47 @@ fn coverage_distinguishes_acceptance_from_checking() {
         Some("(kernel) type mismatch")
     );
     assert!(disagreement.lead());
+}
+
+#[test]
+fn the_trivial_floor_wraps_each_visited_site_once() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE, IDENTITY], Arm::Minimal, 6, false);
+    let summary = replay(&config, &[BETA, "Prop", "Prop", "Prop", "Prop", "Prop"]).unwrap();
+    let log = attempts(&config);
+    let mut visited = Vec::new();
+    for attempt in &log {
+        if !visited.contains(&(&attempt.parent, &attempt.site)) {
+            visited.push((&attempt.parent, &attempt.site));
+        }
+    }
+    let floor = output(&config, "floor.json");
+    assert_eq!(floor["template"], "let y := (orig); @y");
+    let sites = floor["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), visited.len());
+    assert!(visited.len() < log.len());
+    // The root `Prop` of ONE_SITE wraps into an accepted export that reaches
+    // region 2, as BETA does; the identity's variables do not elaborate.
+    let root_site = sites
+        .iter()
+        .find(|s| s["parent"] == sha256(ONE_SITE.as_bytes()))
+        .unwrap();
+    assert_eq!(root_site["reply"], "let y := (Prop); @y");
+    assert_eq!(root_site["disposition"], "checked");
+    assert_eq!(root_site["checked"]["official"]["verdict"], "accepted");
+    let hash = root_site["mutant"].as_str().unwrap();
+    assert!(config.output.join(format!("inputs/{hash}.ndjson")).exists());
+    for site in sites.iter().filter(|s| s["parent"] != root_site["parent"]) {
+        assert_eq!(site["disposition"], "invalid");
+        assert_eq!(site["checked"], Value::Null);
+    }
+    assert_eq!(floor["regions"], json!([1]));
+    assert_eq!(summary.floor_regions, 1);
+    let coverage = &summary.totals.coverage;
+    assert_eq!(
+        (coverage.new_regions, coverage.new_regions_beyond_floor),
+        (1, 0)
+    );
 }
 
 #[test]

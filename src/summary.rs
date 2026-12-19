@@ -20,6 +20,8 @@ pub struct Summary {
     pub kernel_regions: usize,
     pub reporting_regions: usize,
     pub seed_regions: usize,
+    /// Regions beyond the seeds that the trivial floor reaches.
+    pub floor_regions: usize,
     /// The corpus size at the end.
     pub corpus: usize,
     pub leads: usize,
@@ -53,10 +55,19 @@ pub struct Totals {
 pub struct CoverageTotals {
     /// New regions reached by exports the official kernel accepted.
     pub new_regions: usize,
+    /// Of those, the regions that the trivial floor does not reach.
+    pub new_regions_beyond_floor: usize,
     /// New regions reached by any completed run, excluding exception reporting.
     pub new_checking_regions: usize,
     /// Runs whose incomplete profiles were excluded from the region counts.
     pub partial_runs: usize,
+}
+
+/// Regions the coverage measures do not credit: the seeds' and, for the
+/// primary measure, the trivial floor's.
+pub(crate) struct Known<'a> {
+    pub(crate) seeds: &'a BTreeSet<u32>,
+    pub(crate) floor: &'a BTreeSet<u32>,
 }
 
 /// A lead in `leads.json`, with up to two repeat checks of the same export.
@@ -72,7 +83,7 @@ pub(crate) struct Lead<'a> {
 impl Summary {
     pub(crate) fn new(
         attempts: &[Attempt],
-        baseline: &BTreeSet<u32>,
+        known: &Known<'_>,
         catalog: &[Region],
         leads: &[Lead<'_>],
         corpus: usize,
@@ -84,14 +95,15 @@ impl Summary {
             groups.entry(attempt.intent).or_default().push(attempt);
         }
         Self {
-            totals: totals(attempts, baseline, catalog),
+            totals: totals(attempts, known, catalog),
             intents: groups
                 .into_iter()
-                .map(|(intent, attempts)| (intent, totals(attempts, baseline, catalog)))
+                .map(|(intent, attempts)| (intent, totals(attempts, known, catalog)))
                 .collect(),
             kernel_regions: catalog.len(),
             reporting_regions: catalog.iter().filter(|r| coverage::reports(r)).count(),
-            seed_regions: baseline.len(),
+            seed_regions: known.seeds.len(),
+            floor_regions: known.floor.len(),
             corpus,
             leads: leads.len(),
             reproduced_leads: leads.iter().filter(|lead| lead.reproduced).count(),
@@ -103,7 +115,7 @@ impl Summary {
 
 fn totals<'a>(
     attempts: impl IntoIterator<Item = &'a Attempt>,
-    baseline: &BTreeSet<u32>,
+    known: &Known<'_>,
     catalog: &[Region],
 ) -> Totals {
     let mut totals = Totals::default();
@@ -143,9 +155,13 @@ fn totals<'a>(
             _ => totals.coverage.partial_runs += 1,
         }
     }
-    totals.coverage.new_regions = accepted.difference(baseline).count();
+    totals.coverage.new_regions = accepted.difference(known.seeds).count();
+    totals.coverage.new_regions_beyond_floor = accepted
+        .difference(known.seeds)
+        .filter(|region| !known.floor.contains(region))
+        .count();
     totals.coverage.new_checking_regions = reached
-        .difference(baseline)
+        .difference(known.seeds)
         .filter(|&&region| !coverage::reports(&catalog[region as usize]))
         .count();
     totals

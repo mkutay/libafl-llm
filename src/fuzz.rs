@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     fs,
     num::{NonZeroU64, NonZeroUsize},
@@ -42,11 +42,11 @@ use crate::{
     export::Graph,
     lean::Frontend,
     model::Parents,
-    mutator::{Attempt, Journal, Local},
+    mutator::{Attempt, Disposition, Journal, Local, write_back},
     ollama::{Ollama, Reply, Sampling},
     seed::{self, Seed},
     sha256,
-    summary::{Lead, Summary},
+    summary::{Known, Lead, Summary},
     typing::{Site, sites},
 };
 
@@ -191,6 +191,7 @@ pub fn run_with_model(
     let mut covered = config.grow.then(|| baseline.clone());
     let parents = Rc::new(RefCell::new(parents));
     let admission = parents.clone();
+    let prepared = parents.clone();
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
         test: Box::new(move |checked, input| {
@@ -279,12 +280,29 @@ pub fn run_with_model(
     });
     write_json(&output.join("leads.json"), &leads)?;
     rechecks?;
+    let mut exports = HashMap::new();
+    for id in state.corpus().ids() {
+        let input = state.corpus().cloned_input_for_id(id)?;
+        exports.insert(sha256(input.as_ref()), input.as_ref().to_vec());
+    }
+    let floor = trivial_floor(
+        journal.attempts(),
+        &mut prepared.borrow_mut(),
+        &exports,
+        &executor,
+        output,
+        &baseline,
+    )?;
     fs::remove_dir_all(&executor.work)?;
 
     let model_unchanged = digest().map(|final_digest| final_digest == initial_digest);
+    let known = Known {
+        seeds: &baseline,
+        floor: &floor,
+    };
     let summary = Summary::new(
         journal.attempts(),
-        &baseline,
+        &known,
         executor.checkers.profiler.regions(),
         &leads,
         state.corpus().count(),
@@ -294,6 +312,111 @@ pub fn run_with_model(
     write_json(&output.join("summary.json"), &summary)?;
     model_unchanged.map_err(|error| format!("could not read the final model digest: {error}"))?;
     Ok(summary)
+}
+
+/// The reply whose regions form the trivial floor: the original subterm,
+/// unchanged, bound by a `let`. `@y` stops Lean inserting implicit arguments.
+fn wrapper(original: &str) -> String {
+    format!("let y := ({original}); @y")
+}
+
+/// `floor.json`: the template, the floor's regions and every wrapped site.
+#[derive(Serialize)]
+struct Floor<'a> {
+    template: String,
+    /// Regions beyond the seeds that accepted wrappers reach.
+    regions: &'a BTreeSet<u32>,
+    sites: Vec<FloorSite<'a>>,
+}
+
+/// The wrapper of one visited site, checked as a reply would be.
+#[derive(Serialize)]
+struct FloorSite<'a> {
+    parent: &'a str,
+    site: &'a Site,
+    reply: String,
+    disposition: Disposition,
+    error: Option<String>,
+    /// The SHA-256 of the wrapped export, saved in `inputs/`.
+    mutant: Option<String>,
+    checked: Option<Checked>,
+}
+
+/// Checks the wrapper of every distinct visited site and writes `floor.json`.
+/// Returns the regions beyond `baseline` that accepted wrappers reach, which
+/// the measure does not credit to replies at the same visits.
+fn trivial_floor(
+    attempts: &[Attempt],
+    parents: &mut Parents,
+    exports: &HashMap<String, Vec<u8>>,
+    executor: &Kernels,
+    output: &Path,
+    baseline: &BTreeSet<u32>,
+) -> Result<BTreeSet<u32>> {
+    let mut regions = BTreeSet::new();
+    let mut sites: Vec<FloorSite> = Vec::new();
+    for attempt in attempts {
+        if sites
+            .iter()
+            .any(|done| done.parent == attempt.parent && *done.site == attempt.site)
+        {
+            continue;
+        }
+        let parent = exports
+            .get(&attempt.parent)
+            .ok_or("a visited parent is missing from the corpus")?;
+        let original = &parents
+            .sites
+            .get(&attempt.parent)
+            .and_then(|prepared| prepared.iter().find(|p| p.site == attempt.site))
+            .ok_or("a visited site was not prepared")?
+            .original;
+        let mut site = FloorSite {
+            parent: &attempt.parent,
+            site: &attempt.site,
+            reply: wrapper(original),
+            disposition: Disposition::Checked,
+            error: None,
+            mutant: None,
+            checked: None,
+        };
+        match parents
+            .frontend
+            .read_for_edit(parent, &attempt.site, &site.reply)
+        {
+            Err(error) => {
+                site.disposition = Disposition::unread(&*error);
+                site.error = Some(error.to_string());
+            }
+            Ok((graph, term)) => match write_back(graph, &term, &attempt.site)? {
+                Err(refused) => {
+                    site.disposition = refused.disposition;
+                    site.error = refused.error;
+                }
+                Ok(bytes) => {
+                    let hash = sha256(&bytes);
+                    fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
+                    let checked = executor.checkers.check(&bytes, &executor.work)?;
+                    require_checker_setup(&checked, "while checking the trivial floor")?;
+                    if checked.official.verdict == Verdict::Accepted
+                        && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
+                    {
+                        regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
+                    }
+                    site.mutant = Some(hash);
+                    site.checked = Some(checked);
+                }
+            },
+        }
+        sites.push(site);
+    }
+    let floor = Floor {
+        template: wrapper("orig"),
+        regions: &regions,
+        sites,
+    };
+    write_json(&output.join("floor.json"), &floor)?;
+    Ok(regions)
 }
 
 /// Creates the run's new output directory and its subdirectories.
