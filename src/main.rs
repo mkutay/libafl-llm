@@ -101,8 +101,8 @@ struct FuzzArgs {
     /// Context window in tokens.
     #[arg(long, default_value = "8192")]
     num_ctx: NonZeroU32,
-    /// Maximum tokens per reply.
-    #[arg(long, default_value = "512")]
+    /// Maximum output tokens per reply. A reply that reaches it fails.
+    #[arg(long, default_value = "256")]
     num_predict: NonZeroU32,
 }
 
