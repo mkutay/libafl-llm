@@ -58,13 +58,12 @@ fn goal(intent: Intent) -> &'static str {
 }
 
 /// The environment holds only the export's declarations, so notation and
-/// numerals that need other declarations do not elaborate. The examples name
-/// no constant or universe, since a reply copies them even where they are
-/// not declared.
+/// numerals that need other declarations do not elaborate. Replies copy the
+/// examples, so these name no universe variable and no constant but `Eq`.
 const SYNTAX: &str = "\
-    -- There is no notation and there are no operators such as `+` or `∧`. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, `@c.{0}` to give the universe levels of a constant `c` that has universe parameters, and projections such as `p.1`.\n\
-    -- Give every binder a type and write `_` for a binder name you do not use. Use only the constants that this file uses and the universe and local variables in scope.\n\
-    -- Reply with only the replacement Lean term, without Markdown, and keep it short.\n";
+    -- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, constants with their universe levels such as `@Eq.refl.{1}` and projections such as `p.1`.\n\
+    -- Give every binder a type. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body, as in `let _ : A := v; b`. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.\n\
+    -- Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.\n";
 
 /// The universe and local variables in scope, declared as typed declares
 /// them but without types.
@@ -150,9 +149,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_text_names_no_constant_or_universe_variable() {
+    fn shared_text_suggests_no_nat_list_or_universe_variable() {
         for text in Intent::ALL.map(goal).into_iter().chain([SYNTAX]) {
-            for name in ["Nat", "nat_lit", "List", "Eq", "Sort u", ".{u"] {
+            for name in ["Nat", "nat_lit", "List", "Sort u", ".{u"] {
                 assert!(!text.contains(name), "{name} in {text}");
             }
         }
