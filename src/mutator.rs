@@ -50,7 +50,8 @@ pub enum Disposition {
     Unchanged,
     /// The mutant was already checked in this run.
     Duplicate,
-    /// A new mutant, checked by all configured checkers.
+    /// A new mutant, checked by the official kernel and by the comparison
+    /// checkers that accepted its parent.
     Checked,
 }
 
@@ -148,6 +149,11 @@ impl Journal {
 
     pub(crate) fn attempts(&self) -> &[Attempt] {
         &self.attempts
+    }
+
+    /// The SHA-256 of the parent of the request being processed.
+    pub(crate) fn pending_parent(&self) -> Option<&str> {
+        self.pending.as_ref().map(|attempt| attempt.parent.as_str())
     }
 
     /// Attaches the checkers' verdicts to the pending attempt.

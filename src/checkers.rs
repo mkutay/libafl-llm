@@ -1,7 +1,7 @@
 //! The official Lean kernel and the Nanoda and con-leche checkers.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env::{self, consts::DLL_SUFFIX},
     fs,
     path::{Path, PathBuf},
@@ -158,8 +158,14 @@ impl Checked {
         self.results().map(|(name, result)| (name, result.verdict))
     }
 
-    pub fn accepted(&self) -> bool {
-        self.verdicts().all(|(_, v)| v == Verdict::Accepted)
+    /// The comparison checkers that accepted the export, which alone check its
+    /// mutants: a refusal of the parent leaves nothing to compare them with.
+    pub fn accepted_by(&self) -> BTreeSet<Comparison> {
+        self.comparisons
+            .iter()
+            .filter(|(_, result)| result.verdict == Verdict::Accepted)
+            .map(|(&kind, _)| kind)
+            .collect()
     }
 
     /// An acceptance disagreement or an unexplained outcome. A Nanoda panic
@@ -225,9 +231,20 @@ impl Checkers {
         })
     }
 
-    /// Read the official profile before running comparisons, stopping at the first
-    /// setup error and returning the results collected so far.
-    pub fn check(&self, export: &[u8], dir: &Path) -> Result<Checked> {
+    /// The comparison checkers of this run.
+    pub fn comparisons(&self) -> BTreeSet<Comparison> {
+        self.comparisons.keys().copied().collect()
+    }
+
+    /// Read the official profile before running the configured checkers among
+    /// `selected`, stopping at the first setup error and returning the results
+    /// collected so far.
+    pub fn check(
+        &self,
+        export: &[u8],
+        dir: &Path,
+        selected: &BTreeSet<Comparison>,
+    ) -> Result<Checked> {
         self.profiler.clear(dir)?;
         let run = self.official.run(export, dir, self.timeout)?;
         let official = CheckResult::from_run(&run, lean_verdict);
@@ -245,7 +262,8 @@ impl Checkers {
         });
         let mut comparisons = BTreeMap::new();
         if official.verdict != Verdict::SetupError {
-            for (&kind, program) in &self.comparisons {
+            let programs = self.comparisons.iter();
+            for (&kind, program) in programs.filter(|(kind, _)| selected.contains(kind)) {
                 let result = kind.check(program, export, dir, self.timeout)?;
                 comparisons.insert(kind, result);
                 if result.verdict == Verdict::SetupError {
@@ -501,7 +519,6 @@ mod tests {
             kernel_error: None,
             coverage: None,
         };
-        assert!(checked(Accepted, &[]).accepted());
         assert!(!checked(Accepted, &[]).lead());
         assert!(checked(Unknown, &[]).lead());
         assert!(!checked(Accepted, &[(Nanoda, SetupError)]).lead());
@@ -510,5 +527,31 @@ mod tests {
         assert!(!checked(Rejected, &[(Nanoda, Panic), (ConLeche, Rejected)]).lead());
         assert!(checked(Rejected, &[(Nanoda, Accepted), (ConLeche, Rejected)]).lead());
         assert!(checked(Rejected, &[(Nanoda, Panic), (ConLeche, Timeout)]).lead());
+    }
+
+    #[test]
+    fn only_comparisons_that_accept_an_export_check_its_mutants() {
+        use Comparison::*;
+        let result = |verdict| CheckResult {
+            verdict,
+            seconds: 0.0,
+        };
+        let checked = |official, comparisons: &[(Comparison, Verdict)]| Checked {
+            official: result(official),
+            comparisons: comparisons.iter().map(|&(k, v)| (k, result(v))).collect(),
+            kernel_error: None,
+            coverage: None,
+        };
+        let accepted_by = |official, comparisons| -> Vec<_> {
+            checked(official, comparisons)
+                .accepted_by()
+                .into_iter()
+                .collect()
+        };
+        let both = [(Nanoda, Accepted), (ConLeche, Accepted)];
+        assert_eq!(accepted_by(Accepted, &both), [Nanoda, ConLeche]);
+        let refused = [(Nanoda, ParseError), (ConLeche, Accepted)];
+        assert_eq!(accepted_by(Accepted, &refused), [ConLeche]);
+        assert_eq!(accepted_by(Rejected, &[(ConLeche, Unsupported)]), []);
     }
 }

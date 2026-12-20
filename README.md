@@ -15,10 +15,10 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 
 ## How it works
 
-1. **Check the setup and seeds.** Negative controls and a malformed export test the checkers. A seed joins the corpus only if every configured checker accepts it and Lean can print and read back at least one edit site without changing it.
+1. **Check the setup and seeds.** Negative controls and a malformed export test the checkers. A seed joins the corpus only if the official kernel accepts it and Lean can print and read back at least one edit site without changing it. Nanoda and con-leche need not accept it; con-leche, for example, does not support axioms other than Lean's standard ones.
 2. **Choose a site.** A site is a subterm with a known type, its path in the declaration, and the binders and expected type in scope. We replay the export without its last declaration, then print each site in Lean and read it back. Both prompt styles choose from the same sites.
 3. **Ask and apply.** The model sees a Lean example with the edit goal in a comment, then returns one term. We elaborate it in the original scope, including local definitions, without giving Lean an expected type hint. The reply must use only variables, constants and universes in scope. Invalid, out-of-scope, unchanged and duplicate replies are recorded but not checked. We copy the branch leading to the chosen site so other uses of shared terms stay unchanged.
-4. **Check and record.** The official kernel, Nanoda and con-leche check identical bytes. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. Disagreements, timeouts, signals, parse panics and unexplained outcomes become leads, which we check twice more.
+4. **Check and record.** The official kernel and every comparison checker that accepted the parent check identical bytes. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. Disagreements, timeouts, signals, parse panics and unexplained outcomes become leads, which we check twice more.
 
 ### What the model sees
 

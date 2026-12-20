@@ -170,6 +170,7 @@ pub fn run_with_model(
 
     let work = output.join("work");
     let (mut seed_log, mut control_log) = (Vec::new(), Vec::new());
+    let mut compared = Compared::new();
     let calibration = validate_checkers(&controls.entries, &checkers, &work, &mut control_log)
         .and_then(|()| {
             calibrate_seeds(
@@ -178,6 +179,7 @@ pub fn run_with_model(
                 output,
                 &mut seed_log,
                 &mut parents,
+                &mut compared,
             )
         });
     // Keep the diagnostics even when validation fails or no seeds qualify.
@@ -192,13 +194,15 @@ pub fn run_with_model(
     let parents = Rc::new(RefCell::new(parents));
     let admission = parents.clone();
     let prepared = parents.clone();
+    let compared = Rc::new(RefCell::new(compared));
+    let admitted = compared.clone();
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
         test: Box::new(move |checked, input| {
             let (Some(covered), Some(profile)) = (&mut covered, &checked.coverage) else {
                 return Ok(false);
             };
-            if !checked.accepted()
+            if checked.official.verdict != Verdict::Accepted
                 || !profile.complete
                 || profile.regions.iter().all(|id| covered.contains(id))
             {
@@ -207,10 +211,14 @@ pub fn run_with_model(
             let graph = Graph::parse(input.as_ref())?;
             let sites = sites(&graph)?;
             let hash = sha256(input.as_ref());
-            if admission.borrow_mut().prepare(hash, &graph, sites)? == 0 {
+            let eligible = admission
+                .borrow_mut()
+                .prepare(hash.clone(), &graph, sites)?;
+            if eligible == 0 {
                 return Ok(false);
             }
             covered.extend(&profile.regions);
+            admitted.borrow_mut().insert(hash, checked.accepted_by());
             Ok(true)
         }),
     };
@@ -243,6 +251,7 @@ pub fn run_with_model(
         checkers,
         work,
         journal: journal.clone(),
+        compared,
         observers: (Verdicts::default(), ()),
     };
     let mutator = Local {
@@ -396,7 +405,7 @@ fn trivial_floor(
                 Ok(bytes) => {
                     let hash = sha256(&bytes);
                     fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
-                    let checked = executor.checkers.check(&bytes, &executor.work)?;
+                    let checked = executor.check(&bytes, &attempt.parent)?;
                     require_checker_setup(&checked, "while checking the trivial floor")?;
                     if checked.official.verdict == Verdict::Accepted
                         && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
@@ -457,7 +466,7 @@ fn recheck<'a>(
     });
     let lead = &mut leads[index];
     for number in 1..=2 {
-        let repeat = executor.checkers.check(bytes, &executor.work)?;
+        let repeat = executor.check(bytes, &attempt.parent)?;
         let setup = require_checker_setup(
             &repeat,
             format_args!("on repeat {number} of request {}", attempt.request),
@@ -480,8 +489,9 @@ fn validate_checkers(
     controls: &mut Vec<Value>,
 ) -> Result<()> {
     let mut sound = true;
+    let all = checkers.comparisons();
     for fixture in fixtures {
-        let checked = checkers.check(&fixture.bytes, work)?;
+        let checked = checkers.check(&fixture.bytes, work, &all)?;
         sound &= checked
             .verdicts()
             .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
@@ -497,7 +507,7 @@ fn validate_checkers(
         .next()
         .unwrap_or_default();
     let malformed = [header, b"\n{\n".as_slice()].concat();
-    let checked = checkers.check(&malformed, work)?;
+    let checked = checkers.check(&malformed, work, &all)?;
     sound &= checked.verdicts().all(|(_, v)| v == Verdict::ParseError);
     controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
     require_checker_setup(&checked, "on the malformed control")?;
@@ -536,15 +546,23 @@ fn inspect_seed(
     Ok((graph, sites))
 }
 
-/// Admit the first copy of each editable export accepted by all checkers.
+/// The comparison checkers that accepted each corpus entry, by SHA-256: the
+/// ones that check the entry's mutants.
+type Compared = HashMap<String, BTreeSet<Comparison>>;
+
+/// Admit the first copy of each editable export that the official kernel
+/// accepts, whatever the comparison checkers say. Those that accept it too
+/// check its mutants.
 fn calibrate_seeds(
     candidates: Vec<Seed>,
     checkers: &Checkers,
     output: &Path,
     log: &mut Vec<Value>,
     parents: &mut Parents,
+    compared: &mut Compared,
 ) -> Result<(Vec<Seed>, BTreeSet<u32>)> {
     let work = output.join("work");
+    let all = checkers.comparisons();
     let mut seen = HashSet::new();
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
     for seed in candidates {
@@ -552,8 +570,10 @@ fn calibrate_seeds(
         let (sites, checked, skipped) = match inspect_seed(&seed, &mut seen) {
             Ok((graph, sites)) => {
                 let count = sites.len();
-                let checked = checkers.check(&seed.bytes, &work)?;
-                if checked.accepted() {
+                let checked = checkers.check(&seed.bytes, &work, &all)?;
+                // A setup error stops the run below, so it admits nothing.
+                let set_up = checked.verdicts().all(|(_, v)| v != Verdict::SetupError);
+                if set_up && checked.official.verdict == Verdict::Accepted {
                     eligible = Some(parents.prepare(seed.sha256.clone(), &graph, sites)?);
                 }
                 let skipped = (eligible == Some(0)).then_some(Skipped::NoFaithfulSites);
@@ -574,6 +594,7 @@ fn calibrate_seeds(
         let Some(checked) = checked else { continue };
         require_checker_setup(&checked, format_args!("on seed {}", seed.name))?;
         if admitted {
+            compared.insert(seed.sha256.clone(), checked.accepted_by());
             if let Some(coverage) = checked.coverage {
                 baseline.extend(coverage.regions);
             }
@@ -591,7 +612,8 @@ fn calibrate_seeds(
     );
     if corpus.is_empty() {
         return Err(
-            "no seed has a site and is accepted by every checker, see calibration.json".into(),
+            "no seed has a site and is accepted by the official kernel, see calibration.json"
+                .into(),
         );
     }
     Ok((corpus, baseline))
@@ -617,7 +639,20 @@ struct Kernels {
     checkers: Checkers,
     work: PathBuf,
     journal: Rc<RefCell<Journal>>,
+    compared: Rc<RefCell<Compared>>,
     observers: (Verdicts, ()),
+}
+
+impl Kernels {
+    /// Checks a mutant of the corpus entry `parent` with the official kernel
+    /// and the comparison checkers that accepted the parent.
+    fn check(&self, export: &[u8], parent: &str) -> Result<Checked> {
+        let compared = self.compared.borrow();
+        let comparisons = compared
+            .get(parent)
+            .ok_or("a parent is not in the corpus")?;
+        self.checkers.check(export, &self.work, comparisons)
+    }
 }
 
 impl HasObservers for Kernels {
@@ -641,10 +676,9 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for Kernels {
         input: &BytesInput,
     ) -> std::result::Result<ExitKind, Error> {
         *state.executions_mut() += 1;
-        let checked = self
-            .checkers
-            .check(input.as_ref(), &self.work)
-            .map_err(failure)?;
+        let parent = self.journal.borrow().pending_parent().map(str::to_owned);
+        let parent = parent.ok_or_else(|| Error::illegal_state("a mutant has no request"))?;
+        let checked = self.check(input.as_ref(), &parent).map_err(failure)?;
         self.journal.borrow_mut().checked(&checked);
         require_checker_setup(&checked, "while checking a mutant").map_err(failure)?;
         let exit = if checked.verdicts().any(|(_, v)| v == Verdict::Timeout) {

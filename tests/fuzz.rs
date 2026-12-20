@@ -33,6 +33,7 @@ fn script(path: &Path, body: &str) {
 }
 
 // Only Nanoda accepts a let, so a single let tests disagreement and rechecks.
+// con-leche does not support axioms, as for non-standard axioms.
 fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let bin = root.join("bin");
     let llvm = root.join("llvm");
@@ -108,6 +109,7 @@ echo 'Lean default kernel accepts the solution'"#
         r#"[ "$#" -eq 3 ] && [ "$1 $2 $3" = "--verified --jobs=1 input.ndjson" ] || exit 3
 if tail -n 1 input.ndjson | grep -qx '{'; then echo 'con-leche: input.ndjson:2: parse error' >&2; exit 3; fi
 if grep -q -e REJECT -e letE input.ndjson; then echo 'con-leche: invalid: type mismatch' >&2; exit 1; fi
+if grep -q '"axiom"' input.ndjson; then echo 'con-leche: not implemented yet' >&2; exit 2; fi
 echo 'con-leche: accepted 1 declarations (--verified)'"#,
     );
     script(
@@ -131,6 +133,15 @@ const ONE_SITE: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
 {"il":1,"succ":0}
 {"ie":0,"sort":1}
 {"ie":1,"sort":0}
+{"def":{"name":0,"type":0,"value":1}}
+"#;
+// `axiom ax : Prop` before `def f : Type := Prop`
+const AXIOM: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"ax"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":1}
+{"ie":1,"sort":0}
+{"axiom":{"name":1,"type":1}}
 {"def":{"name":0,"type":0,"value":1}}
 "#;
 const IDENTITY: &str = include_str!("fixtures/identity.ndjson");
@@ -733,6 +744,59 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     );
     assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
     assert!(attempts(&config)[1].admitted);
+}
+
+#[test]
+fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[AXIOM], Arm::Minimal, 2, false);
+    let summary = replay(&config, &[BETA, LET]).unwrap();
+    let calibration = output(&config, "calibration.json");
+    let seed = &calibration["seeds"][0];
+    assert_eq!(seed["admitted"], true);
+    assert_eq!(
+        seed["checked"]["comparisons"]["con-leche"]["verdict"],
+        "unsupported"
+    );
+    let nanoda_only = |checked: &Value| {
+        let names = checked["comparisons"].as_object().unwrap().keys();
+        assert!(names.eq(["nanoda"]), "{checked}");
+    };
+    for attempt in attempts(&config) {
+        nanoda_only(&json!(attempt.checked.unwrap()));
+    }
+    nanoda_only(&output(&config, "floor.json")["sites"][0]["checked"]);
+    // Nanoda's acceptance of the let is still a disagreement.
+    let leads = output(&config, "leads.json");
+    assert_eq!(leads.as_array().unwrap().len(), 1);
+    for repeat in leads[0]["repeats"].as_array().unwrap() {
+        nanoda_only(repeat);
+    }
+    assert_eq!(
+        summary.totals.verdicts,
+        BTreeMap::from([
+            ("official=Accepted/nanoda=Accepted".into(), 1),
+            ("official=Rejected/nanoda=Accepted".into(), 1),
+        ])
+    );
+}
+
+#[test]
+fn an_admitted_mutant_is_compared_like_its_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[AXIOM], Arm::Minimal, 2, true);
+    // A mutant that a comparison refuses is a lead and never joins the corpus,
+    // so the beta redex joins with the seed's comparisons. The let then
+    // replaces either of its sites.
+    let summary = replay(&config, &[BETA, LET]).unwrap();
+    assert_eq!(summary.corpus, 2);
+    let log = attempts(&config);
+    assert!(log[0].admitted);
+    assert_eq!(Some(&log[1].parent), log[0].mutant.as_ref());
+    for attempt in &log {
+        let checked = attempt.checked.as_ref().unwrap();
+        assert!(checked.comparisons.keys().eq([&Comparison::Nanoda]));
+    }
 }
 
 #[test]
