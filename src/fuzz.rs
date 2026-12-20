@@ -41,13 +41,13 @@ use crate::{
     coverage::Tools,
     export::Graph,
     lean::Frontend,
-    model::Parents,
+    model::{Counts, Parents},
     mutator::{Attempt, Disposition, Journal, Local, write_back},
     ollama::{Ollama, Reply, Sampling},
     seed::{self, Seed},
     sha256,
     summary::{Known, Lead, Summary},
-    typing::{Site, sites},
+    typing::{Site, targets},
 };
 
 /// Campaign settings serialized into `run.json`. The run directory is implicit
@@ -151,7 +151,7 @@ pub fn run_with_model(
 
     let mut parents = Parents {
         frontend: Frontend::new(&config.lean, Duration::from_secs(60))?,
-        sites: Default::default(),
+        targets: Default::default(),
     };
     let output = &config.output;
     let record = RunRecord {
@@ -208,13 +208,13 @@ pub fn run_with_model(
             {
                 return Ok(false);
             }
-            let graph = Graph::parse(input.as_ref())?;
-            let sites = sites(&graph)?;
+            let mut graph = Graph::parse(input.as_ref())?;
+            let targets = targets(&mut graph)?;
             let hash = sha256(input.as_ref());
             let eligible = admission
                 .borrow_mut()
-                .prepare(hash.clone(), &graph, sites)?;
-            if eligible == 0 {
+                .prepare(hash.clone(), graph, targets)?;
+            if eligible.sites == 0 {
                 return Ok(false);
             }
             covered.extend(&profile.regions);
@@ -375,9 +375,14 @@ fn trivial_floor(
             .get(&attempt.parent)
             .ok_or("a visited parent is missing from the corpus")?;
         let original = &parents
-            .sites
+            .targets
             .get(&attempt.parent)
-            .and_then(|prepared| prepared.iter().find(|p| p.site == attempt.site))
+            .and_then(|targets| {
+                targets
+                    .iter()
+                    .find(|sites| sites[0].site.declaration == attempt.site.declaration)
+            })
+            .and_then(|sites| sites.iter().find(|p| p.site == attempt.site))
             .ok_or("a visited site was not prepared")?
             .original;
         let mut site = FloorSite {
@@ -523,27 +528,23 @@ fn validate_checkers(
 enum Skipped {
     Duplicate,
     ParseError(String),
-    UnsupportedDeclaration,
+    NoValueDeclaration,
     TraversalError(String),
-    NoSites,
     NoFaithfulSites,
 }
 
 fn inspect_seed(
     seed: &Seed,
     seen: &mut HashSet<String>,
-) -> std::result::Result<(Graph, Vec<Site>), Skipped> {
+) -> std::result::Result<(Graph, Vec<Vec<Site>>), Skipped> {
     if !seen.insert(seed.sha256.clone()) {
         return Err(Skipped::Duplicate);
     }
-    let graph = Graph::editable(&seed.bytes)
+    let mut graph = Graph::editable(&seed.bytes)
         .map_err(|e| Skipped::ParseError(e.to_string()))?
-        .ok_or(Skipped::UnsupportedDeclaration)?;
-    let sites = sites(&graph).map_err(|e| Skipped::TraversalError(e.to_string()))?;
-    if sites.is_empty() {
-        return Err(Skipped::NoSites);
-    }
-    Ok((graph, sites))
+        .ok_or(Skipped::NoValueDeclaration)?;
+    let targets = targets(&mut graph).map_err(|e| Skipped::TraversalError(e.to_string()))?;
+    Ok((graph, targets))
 }
 
 /// The comparison checkers that accepted each corpus entry, by SHA-256: the
@@ -567,26 +568,32 @@ fn calibrate_seeds(
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
     for seed in candidates {
         let mut eligible = None;
-        let (sites, checked, skipped) = match inspect_seed(&seed, &mut seen) {
-            Ok((graph, sites)) => {
-                let count = sites.len();
+        let (declarations, walked, checked, skipped) = match inspect_seed(&seed, &mut seen) {
+            Ok((graph, targets)) => {
+                let declarations = graph.value_declarations().len();
+                let counts = Counts::of(&targets);
                 let checked = checkers.check(&seed.bytes, &work, &all)?;
                 // A setup error stops the run below, so it admits nothing.
                 let set_up = checked.verdicts().all(|(_, v)| v != Verdict::SetupError);
                 if set_up && checked.official.verdict == Verdict::Accepted {
-                    eligible = Some(parents.prepare(seed.sha256.clone(), &graph, sites)?);
+                    eligible = Some(parents.prepare(seed.sha256.clone(), graph, targets)?);
                 }
-                let skipped = (eligible == Some(0)).then_some(Skipped::NoFaithfulSites);
-                (count, Some(checked), skipped)
+                let skipped = eligible
+                    .is_some_and(|n| n.sites == 0)
+                    .then_some(Skipped::NoFaithfulSites);
+                (Some(declarations), counts, Some(checked), skipped)
             }
-            Err(reason) => (0, None, Some(reason)),
+            Err(reason) => (None, Counts::default(), None, Some(reason)),
         };
-        let admitted = eligible.is_some_and(|n| n > 0);
+        let admitted = eligible.is_some_and(|n| n.sites > 0);
         log.push(json!({
             "name": seed.name,
             "sha256": seed.sha256,
-            "sites": sites,
-            "eligible_sites": eligible,
+            "value_declarations": declarations,
+            "targets": walked.targets,
+            "eligible_targets": eligible.map(|n| n.targets),
+            "sites": walked.sites,
+            "eligible_sites": eligible.map(|n| n.sites),
             "skipped": skipped,
             "checked": checked,
             "admitted": admitted,

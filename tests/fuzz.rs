@@ -13,11 +13,13 @@ use std::{
 use libafl_llm::{
     arms::{Arm, Intent},
     checkers::{Comparison, Verdict},
+    export::{Expr, Graph},
     fuzz::{self, Config},
     mutator::{Attempt, Disposition},
     ollama::{Reply, Sampling},
     sha256,
     summary::Summary,
+    term::Name,
 };
 use serde_json::{Value, json};
 
@@ -54,12 +56,21 @@ python3 - <<'PYTHON'
 import json
 rows = [json.loads(line) for line in open('parent.ndjson')]
 exprs = {r['ie']:r for r in rows if 'ie' in r}
+names = {r['in']:r['str']['str'] for r in rows if 'in' in r and 'str' in r}
+params = {r['il']:names[r['param']] for r in rows if 'param' in r}
+values = {r[k]['name']:r[k]['value'] for r in rows for k in ('def','thm','opaque') if k in r}
+requests = json.load(open('request.json'))
+assert len(requests) <= 512
 prop = ['zero','sort']
 ty = ['zero','succ','sort']
 var = {'bvar':0}
 lam = {'lam':'default'}
 beta = ty+[var,lam]+prop+['app']
 def respond(req):
+    root = values[req['target']]
+    assert req['expected'] in exprs
+    if 'sort' in exprs[root] or 'const' in exprs[root]:
+        assert req['original'] == root
     text = req['reply']
     if text is None:
         row = exprs[req['original']]
@@ -68,6 +79,9 @@ def respond(req):
             rhs = 'x'+str(len(req['binders'])-row['bvar'])
         elif row.get('sort')==0:
             node, rhs = prop, 'Prop'
+        elif row.get('sort') in params:
+            name = params[row['sort']]
+            node, rhs = [{'param':[{'Str':name}]}, 'sort'], 'Sort '+name
         else:
             return {'error':'unavailable site'}
         if 'simplified' in rows[0]['meta']:
@@ -88,7 +102,7 @@ def respond(req):
         '(fun (x : Type) => (fun (y : Type) => y) x) Prop':ty+ty+[var,lam,var,'app',lam]+prop+['app'],
     }
     return {'term':fixtures[text]} if text in fixtures else {'error':'invalid term'}
-json.dump([respond(r) for r in json.load(open('request.json'))],open('result.json','w'))
+json.dump([respond(r) for r in requests],open('result.json','w'))
 PYTHON
 ;;
 *) exit 1 ;;
@@ -144,6 +158,19 @@ const AXIOM: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
 {"axiom":{"name":1,"type":1}}
 {"def":{"name":0,"type":0,"value":1}}
 "#;
+// Only the first value prints in the stub. The second depends on it.
+const TWO: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"first"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":1}
+{"ie":1,"sort":0}
+{"def":{"name":1,"type":0,"value":1}}
+{"in":2,"str":{"pre":0,"str":"second"}}
+{"ie":2,"const":{"name":1,"us":[]}}
+{"def":{"name":2,"type":0,"value":2}}
+"#;
+const INDUCTIVE: &str =
+    include_str!("../arena/corpus/inputs/tutorial/055_reduceCtorParam.mk.ndjson");
 const IDENTITY: &str = include_str!("fixtures/identity.ndjson");
 const BETA: &str = "(fun (x : Type) => x) Prop";
 const LET: &str = "let x : Type := Prop; x";
@@ -706,7 +733,7 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
     for (row, reason) in rows[1..5].iter().zip([
         "duplicate",
         "parse_error",
-        "unsupported_declaration",
+        "no_value_declaration",
         "traversal_error",
     ]) {
         assert_eq!(row["skipped"]["reason"], reason);
@@ -732,9 +759,51 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
 }
 
 #[test]
+fn campaign_edits_an_earlier_value_and_admits_an_export_ending_in_an_inductive() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[TWO, INDUCTIVE], Arm::Typed, 2, false);
+    let summary = replay(&config, &[BETA, "Prop"]).unwrap();
+    assert_eq!(summary.corpus, 2);
+    let report = output(&config, "calibration.json");
+    let seeds = report["seeds"].as_array().unwrap();
+    for seed in seeds {
+        assert_eq!(seed["admitted"], true);
+        assert_eq!(seed["value_declarations"], 2);
+        assert_eq!(seed["targets"], 2);
+    }
+    assert_eq!(seeds[0]["sites"], 2);
+    assert_eq!(seeds[0]["eligible_sites"], 1);
+    assert_eq!(seeds[0]["eligible_targets"], 1);
+    assert_eq!(seeds[1]["eligible_targets"], 2);
+    // Sort u can round-trip only under the first declaration's universe parameters.
+    assert_eq!(seeds[1]["eligible_sites"], 4);
+
+    let log = attempts(&config);
+    let edit = &log[0];
+    assert_eq!(edit.parent, sha256(TWO.as_bytes()));
+    assert_eq!(edit.site.declaration, Name::new(&["first"]));
+    assert_eq!(edit.disposition, Disposition::Checked);
+    let hash = edit.mutant.as_ref().unwrap();
+    let bytes = fs::read(config.output.join(format!("inputs/{hash}.ndjson"))).unwrap();
+    assert!(bytes.ends_with(format!("{}\n", TWO.lines().last().unwrap()).as_bytes()));
+    let mut graph = Graph::parse(&bytes).unwrap();
+    assert_eq!(graph.value(), 2);
+    graph.select(&edit.site.declaration).unwrap();
+    assert!(matches!(
+        graph.expr(graph.value()).unwrap(),
+        Expr::App { .. }
+    ));
+
+    let floor = output(&config, "floor.json");
+    let wrapped = &floor["sites"][0];
+    assert_eq!(wrapped["site"], json!(edit.site));
+    assert_eq!(wrapped["mutant"], hash.as_str());
+}
+
+#[test]
 fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[ONE_SITE], Arm::Typed, 3, true);
+    let config = config(root.path(), &[TWO], Arm::Typed, 3, true);
     // Both applications are accepted, but only the first reaches a new region.
     let nested = "(fun (x : Type) => (fun (y : Type) => y) x) Prop";
     let summary = replay(&config, &[LET, BETA, nested]).unwrap();
@@ -743,7 +812,10 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
         2
     );
     assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
-    assert!(attempts(&config)[1].admitted);
+    let log = attempts(&config);
+    assert!(log[1].admitted);
+    assert_eq!(Some(&log[2].parent), log[1].mutant.as_ref());
+    assert_eq!(log[2].site.declaration, Name::new(&["first"]));
 }
 
 #[test]
@@ -836,7 +908,7 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
 fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     let visits = |arm| {
         let root = tempfile::tempdir().unwrap();
-        let seeds = [ONE_SITE, IDENTITY];
+        let seeds = [ONE_SITE, INDUCTIVE];
         let mut config = config(root.path(), &seeds, arm, 8, false);
         config.intents = vec![Intent::Same, Intent::Cost, Intent::Cost];
         // A different number of checker calls must not shift the next random draw.

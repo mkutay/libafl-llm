@@ -9,6 +9,7 @@ open Lean Elab Term
 namespace Bridge
 
 structure Request where
+  target : Nat
   binders : Array Nat
   original : Nat
   expected : Nat
@@ -200,14 +201,32 @@ public def run : IO Unit := do
   let grammar ← importModules #[{module := `Init.Notation}] {} (loadExts := true)
   let (_,rows) ← IO.FS.withFile "parent.ndjson" .read fun h =>
     LeanExport.Parse.M.run LeanExport.Parse.parseFile (.ofHandle h)
-  let name := rows.constOrder.back!
-  let decls := [name, `Quot.mk, `Quot.lift, `Quot.ind].foldl (·.erase ·) rows.constMap
-  let env := Environment.ofKernelEnv (← (← mkEmptyEnvironment).toKernelEnv.replay decls)
-  if env.contains name then throw (IO.userError "target visible")
-  let seed : Seed := {grammar, env, rows, params := rows.constMap[name]!.levelParams}
   let data ← IO.FS.readFile "request.json"
   let requests : Array Request ← IO.ofExcept (Json.parse data >>= fromJson?)
-  let results ← requests.mapM (handle seed)
+  let mut groups : Std.HashMap Name (Array (Nat × Request)) := {}
+  for req in requests, i in [:requests.size] do
+    let some name := rows.nameMap[req.target]? | throw (IO.userError "missing target name")
+    groups := groups.insert name ((groups.getD name #[]).push (i, req))
+
+  -- Replay each prefix once. A target joins the next prefix only after its requests.
+  let mut results := Array.replicate requests.size Json.null
+  let mut kernel := (← mkEmptyEnvironment).toKernelEnv
+  let mut pending : Std.HashMap Name ConstantInfo := {}
+  for name in rows.constOrder do
+    let info := rows.constMap[name]!
+    if let some group := groups[name]? then
+      kernel ← kernel.replay pending
+      pending := {}
+      let env := Environment.ofKernelEnv kernel
+      if env.contains name then throw (IO.userError s!"target visible: {name}")
+      let seed : Seed := {grammar, env, rows, params := info.levelParams}
+      for (i, req) in group do
+        results := results.set! i (← handle seed req)
+      groups := groups.erase name
+      if groups.isEmpty then break
+    unless [`Quot.mk, `Quot.lift, `Quot.ind].contains name do
+      pending := pending.insert name info
+  unless groups.isEmpty do throw (IO.userError "missing target declaration")
   IO.FS.writeFile "result.json" (toJson results).compress
 
 end Bridge

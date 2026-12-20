@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error, fmt,
     hash::Hash,
+    ops::Range,
 };
 
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -259,7 +260,7 @@ enum Line {
     Expr(ExprLine<Expr>),
     Level(LevelLine<LevelRow>),
     Name(NameLine<NameRow>),
-    Declaration(DeclarationRow<Valued>),
+    Declaration(DeclarationRow),
     Meta {
         #[serde(rename = "meta")]
         _meta: IgnoredAny,
@@ -290,10 +291,10 @@ struct NameLine<T> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum DeclarationRow<T> {
-    Def(T),
-    Thm(T),
-    Opaque(T),
+enum DeclarationRow {
+    Def(Edited),
+    Thm(Edited),
+    Opaque(Edited),
     Axiom(Constant),
     Quot(Constant),
     Inductive {
@@ -312,15 +313,6 @@ pub(crate) struct Constant {
     pub ty: u64,
     #[serde(default)]
     pub level_params: Vec<u64>,
-}
-
-// Check the required fields for each declaration without storing them in the graph.
-#[derive(Deserialize)]
-struct Valued {
-    #[serde(flatten)]
-    header: Constant,
-    #[serde(rename = "value")]
-    _value: u64,
 }
 
 #[derive(Deserialize)]
@@ -343,7 +335,7 @@ struct ConstructorRow {
     _num_fields: u64,
 }
 
-/// The last declaration, whose value is edited.
+/// The fields written back when editing a value declaration.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Edited {
@@ -425,53 +417,56 @@ impl fmt::Display for OutOfScope {
 
 impl error::Error for OutOfScope {}
 
-/// The rows of one export, with its last declaration ready to edit.
+#[derive(Clone)]
+struct Target {
+    declaration: usize,
+    name: u64,
+    kind: &'static str,
+    fields: Edited,
+}
+
+/// An export with shared row tables and one selected value declaration.
 #[derive(Clone)]
 pub struct Graph {
-    /// Every line before the last declaration; edits keep it byte for byte.
-    prefix: Vec<u8>,
-    /// The last declaration's kind (`def`, `thm` or `opaque`) and fields.
-    kind: &'static str,
-    last: Edited,
+    parent: Vec<u8>,
+    /// Byte ranges of declaration lines, including their original line endings.
+    declarations: Vec<Range<usize>>,
+    values: Vec<Target>,
+    selected: usize,
     names: Table<NameRow>,
     levels: Table<LevelRow>,
     exprs: Table<Expr>,
-    /// The lines of the rows created since parsing, to write after the prefix.
+    /// Rows interned since parsing, in dependency order.
     added: Vec<u8>,
-    /// Constants declared before the last declaration, by name id.
-    constants: BTreeMap<u64, Constant>,
+    /// Name id to declaration position and header.
+    constants: BTreeMap<u64, (usize, Constant)>,
 }
 
 impl Graph {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Self::editable(bytes)?.ok_or_else(|| "the last declaration has no editable value".into())
+        Self::editable(bytes)?.ok_or_else(|| "export has no value declaration".into())
     }
 
-    /// A recognised declaration without a value (e.g. an inductive) is uneditable.
+    /// Start with the final value declaration selected, if there is one.
     pub(crate) fn editable(bytes: &[u8]) -> Result<Option<Self>> {
-        let text = std::str::from_utf8(bytes)?.trim_end_matches(['\n', '\r']);
-        let split = text.rfind('\n').map_or(0, |i| i + 1);
-        let last = serde_json::from_str(&text[split..])
-            .map_err(|error| format!("unreadable last export row: {error}"))?;
-        let (kind, last) = match last {
-            DeclarationRow::Def(last) => ("def", last),
-            DeclarationRow::Thm(last) => ("thm", last),
-            DeclarationRow::Opaque(last) => ("opaque", last),
-            DeclarationRow::Axiom(_)
-            | DeclarationRow::Quot(_)
-            | DeclarationRow::Inductive { .. } => return Ok(None),
-        };
         let mut graph = Self {
-            prefix: text.as_bytes()[..split].to_vec(),
-            kind,
-            last,
+            parent: bytes.to_vec(),
+            declarations: Vec::new(),
+            values: Vec::new(),
+            selected: 0,
             names: Table::new(1),
             levels: Table::new(1),
             exprs: Table::new(0),
             added: Vec::new(),
             constants: BTreeMap::new(),
         };
-        for line in text[..split].lines() {
+        let mut offset = 0;
+        for line in std::str::from_utf8(bytes)?.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            if line.trim().is_empty() {
+                continue;
+            }
             let row = serde_json::from_str(line).map_err(|error| {
                 let start: String = line.chars().take(120).collect();
                 format!("unreadable export row {start}: {error}")
@@ -480,22 +475,32 @@ impl Graph {
                 Line::Expr(line) => drop(graph.exprs.rows.insert(line.ie, line.row)),
                 Line::Level(line) => drop(graph.levels.rows.insert(line.il, line.row)),
                 Line::Name(line) => drop(graph.names.rows.insert(line.id, line.row)),
-                Line::Declaration(row) => graph.declare(row),
+                Line::Declaration(row) => graph.declare(row, start..offset)?,
                 Line::Meta { .. } => {}
             }
         }
+        let Some(last) = graph.values.len().checked_sub(1) else {
+            return Ok(None);
+        };
+        graph.selected = last;
         Ok(Some(graph))
     }
 
-    fn declare(&mut self, row: DeclarationRow<Valued>) {
+    fn declare(&mut self, row: DeclarationRow, range: Range<usize>) -> Result<()> {
+        let declaration = self.declarations.len();
+        self.declarations.push(range);
         let mut add = |constant: Constant| {
-            self.constants.insert(constant.name, constant);
+            self.constants
+                .insert(constant.name, (declaration, constant));
         };
-        match row {
-            DeclarationRow::Def(row) | DeclarationRow::Thm(row) | DeclarationRow::Opaque(row) => {
-                add(row.header)
+        let (kind, fields) = match row {
+            DeclarationRow::Def(row) => ("def", row),
+            DeclarationRow::Thm(row) => ("thm", row),
+            DeclarationRow::Opaque(row) => ("opaque", row),
+            DeclarationRow::Axiom(header) | DeclarationRow::Quot(header) => {
+                add(header);
+                return Ok(());
             }
-            DeclarationRow::Axiom(header) | DeclarationRow::Quot(header) => add(header),
             DeclarationRow::Inductive { types, ctors, recs } => {
                 for row in types {
                     add(row.header);
@@ -506,23 +511,65 @@ impl Graph {
                 for header in recs {
                     add(header);
                 }
+                return Ok(());
             }
-        }
+        };
+        let name = fields
+            .rest
+            .get("name")
+            .and_then(Value::as_u64)
+            .ok_or("missing declaration name")?;
+        add(Constant {
+            name,
+            ty: fields.ty,
+            level_params: fields.level_params.clone(),
+        });
+        self.values.push(Target {
+            declaration,
+            name,
+            kind,
+            fields,
+        });
+        Ok(())
     }
 
-    /// The expression id of the last declaration's value.
+    /// Value declarations in export order.
+    pub fn value_declarations(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Name> + ExactSizeIterator + '_ {
+        self.values.iter().map(|target| self.name(target.name))
+    }
+
+    pub fn select(&mut self, name: &Name) -> Result<()> {
+        let selected = self
+            .value_declarations()
+            .rposition(|candidate| candidate == *name)
+            .ok_or_else(|| format!("no value declaration named {name}"))?;
+        self.selected = selected;
+        Ok(())
+    }
+
+    fn target(&self) -> &Target {
+        &self.values[self.selected]
+    }
+
+    pub(crate) fn target_id(&self) -> u64 {
+        self.target().name
+    }
+
+    /// The expression id of the selected declaration's value.
     pub fn value(&self) -> u64 {
-        self.last.value
+        self.target().fields.value
     }
 
-    /// The expression id of the last declaration's type.
+    /// The expression id of the selected declaration's type.
     pub fn ty(&self) -> u64 {
-        self.last.ty
+        self.target().fields.ty
     }
 
-    /// The universe parameters of the last declaration.
+    /// The universe parameters of the selected declaration.
     pub fn universes(&self) -> Vec<Name> {
-        self.names(&self.last.level_params)
+        self.names(&self.target().fields.level_params)
     }
 
     pub fn expr(&self, id: u64) -> Result<&Expr> {
@@ -533,7 +580,7 @@ impl Graph {
     /// A name id as a name; 0 is the anonymous name.
     pub fn name(&self, mut id: u64) -> Name {
         let mut parts = Vec::new();
-        while id != 0 && parts.len() < 64 {
+        while id != 0 && parts.len() <= self.names.rows.len() {
             let Some(row) = self.names.get(id) else {
                 parts.push(Part::Str(format!("?{id}")));
                 break;
@@ -639,7 +686,7 @@ impl Graph {
         Ok(id)
     }
 
-    /// The expression at `path` from the last declaration's value.
+    /// The expression at `path` from the selected declaration's value.
     pub fn subterm(&self, path: &[Step]) -> Result<u64> {
         self.follow(path, |_, _| {})
     }
@@ -653,12 +700,13 @@ impl Graph {
 
     /// The constant whose name has this id.
     pub(crate) fn constant_named(&self, id: u64) -> Option<&Constant> {
-        self.constants.get(&id)
+        let (position, constant) = self.constants.get(&id)?;
+        (*position < self.target().declaration).then_some(constant)
     }
 
     fn constant_id(&self, name: &Name) -> Option<u64> {
         self.find_name(name)
-            .filter(|id| self.constants.contains_key(id))
+            .filter(|id| self.constant_named(*id).is_some())
     }
 
     pub fn is_constant(&self, name: &Name) -> bool {
@@ -766,7 +814,7 @@ impl Graph {
             Level::Max(a, b) => LevelRow::Max([self.insert_level(a)?, self.insert_level(b)?]),
             Level::IMax(a, b) => LevelRow::Imax([self.insert_level(a)?, self.insert_level(b)?]),
             Level::Param(name) => {
-                let params = &self.last.level_params;
+                let params = &self.target().fields.level_params;
                 let id = self.find_name(name).filter(|id| params.contains(id));
                 LevelRow::Param(id.ok_or_else(|| OutOfScope(format!("unknown universe {name}")))?)
             }
@@ -796,16 +844,39 @@ impl Graph {
         if self.alpha_equal(self.subterm(path)?, new)? {
             return Ok(None);
         }
-        self.last.value = self.rebuild(self.value(), path, new)?;
-        self.into_bytes().map(Some)
+        let value = self.rebuild(self.value(), path, new)?;
+        let target = &mut self.values[self.selected];
+        target.fields.value = value;
+        let line = &self.declarations[target.declaration];
+        let later = &self.declarations[target.declaration + 1..];
+        let mut bytes = Vec::with_capacity(self.parent.len() + self.added.len());
+        bytes.extend_from_slice(&self.parent[..line.start]);
+        // Move the intervening rows ahead of the edit, preserving all row ids.
+        let mut start = line.end;
+        for declaration in later {
+            bytes.extend_from_slice(&self.parent[start..declaration.start]);
+            start = declaration.end;
+        }
+        bytes.extend_from_slice(&self.parent[start..]);
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(&self.added);
+        write_line(&mut bytes, &BTreeMap::from([(target.kind, &target.fields)]))?;
+        for declaration in later {
+            bytes.extend_from_slice(&self.parent[declaration.clone()]);
+        }
+        Ok(Some(bytes))
     }
 
-    /// Flush interned rows, including inferred types in a private prompt copy.
-    pub(crate) fn into_bytes(self) -> Result<Vec<u8>> {
-        let mut bytes = self.prefix;
+    /// The helper accepts extra rows for inferred types after the parent.
+    pub(crate) fn with_added_rows(&self) -> Vec<u8> {
+        let mut bytes = self.parent.clone();
+        if !self.added.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
         bytes.extend_from_slice(&self.added);
-        write_line(&mut bytes, &BTreeMap::from([(self.kind, &self.last)]))?;
-        Ok(bytes)
+        bytes
     }
 
     /// Copies the expressions from `id` along `path`, so that shared rows stay
@@ -921,7 +992,7 @@ pub(crate) mod tests {
         let path = [Step::LamBody, Step::LamBody];
         let wrapper = Term::app(lambda(Term::Bvar(1), Term::Bvar(0)), Term::Row(1));
         let edited = edit(&graph, &path, 2, &wrapper).unwrap().unwrap();
-        assert!(edited.starts_with(&graph.prefix));
+        assert!(edited.starts_with(&graph.parent[..graph.declarations[0].start]));
         let edited = Graph::parse(&edited).unwrap();
         assert_eq!(edited.ty(), 4);
         let Expr::App { function, arg } = edited.expr(edited.subterm(&path).unwrap()).unwrap()
@@ -938,6 +1009,92 @@ pub(crate) mod tests {
             graph.expr(6).unwrap(),
             "rows are unchanged"
         );
+    }
+
+    #[test]
+    fn editing_a_middle_value_preserves_rows_and_other_declarations_verbatim() {
+        let prefix = r#"{"meta": {}}
+{"in": 1, "str":{"pre":0,"str":"before"}}
+{"in": 2, "str":{"pre":0,"str":"middle"}}
+{"il": 1, "succ":0}
+{"ie": 0, "sort":1}
+{"ie": 1, "sort":0}
+{"def": {"name":1,"type":0,"value":1}}
+"#;
+        let middle = r#"{"opaque":{"name":2,"type":0,"value":1,"levelParams":[],"all":[2]}}
+"#;
+        let rows = r#"{"in": 3, "str":{"pre":0,"str":"after"}}
+{"il": 2, "succ":1}
+{"ie": 2, "bvar":0}
+"#
+        .replace('\n', "\r\n");
+        let after = r#"{"thm": { "name":3, "type":0, "value":1 }}
+"#;
+        let more = r#"{"in": 4, "str":{"pre":0,"str":"last"}}
+{"ie": 3, "sort":2}
+"#;
+        let last = r#"{"axiom": { "name":4, "type":3 }}"#;
+        let parent = format!("{prefix}{middle}{rows}{after}{more}{last}");
+        let mut graph = Graph::parse(parent.as_bytes()).unwrap();
+        let name = Name::new(&["middle"]);
+        graph.select(&name).unwrap();
+        let term = Term::Lam(binder(
+            "fresh",
+            Term::Sort(Level::one().succ().succ()),
+            Term::Bvar(0),
+        ));
+        let bytes = edit(&graph, &[], 0, &term).unwrap().unwrap();
+        // The binder reuses bvar 0 and the new level builds on level 2, both from later rows.
+        let added = r#"{"in":5,"str":{"pre":0,"str":"fresh"}}
+{"il":3,"succ":2}
+{"ie":4,"sort":3}
+{"ie":5,"lam":{"name":5,"type":4,"body":2,"binderInfo":"default"}}
+{"opaque":{"type":0,"value":5,"levelParams":[],"all":[2],"name":2}}
+"#;
+        assert_eq!(
+            bytes,
+            format!("{prefix}{rows}{more}{added}{after}{last}").as_bytes()
+        );
+        let mut parsed = Graph::parse(&bytes).unwrap();
+        assert!(parsed.value_declarations().eq(graph.value_declarations()));
+        assert_eq!(parsed.value(), 1);
+        parsed.select(&name).unwrap();
+        assert_eq!(
+            parsed.decode(parsed.value(), &mut Budget::small()),
+            Some(term)
+        );
+        parsed.select(&Name::new(&["before"])).unwrap();
+        assert_eq!(parsed.value(), 1);
+    }
+
+    #[test]
+    fn selection_limits_constants_and_universes_to_the_target_scope() {
+        let mut graph = rows(&[
+            json!({"in":1,"str":{"pre":0,"str":"a"}}),
+            json!({"in":2,"str":{"pre":0,"str":"f"}}),
+            json!({"in":3,"str":{"pre":0,"str":"g"}}),
+            json!({"in":4,"str":{"pre":0,"str":"u"}}),
+            json!({"in":5,"str":{"pre":0,"str":"v"}}),
+            json!({"ie":0,"sort":0}),
+            json!({"axiom":{"name":1,"type":0}}),
+            json!({"def":{"name":2,"type":0,"value":0,"levelParams":[4]}}),
+            json!({"opaque":{"name":3,"type":0,"value":0,"levelParams":[5]}}),
+        ]);
+        let [a, f, g, u, v] = ["a", "f", "g", "u", "v"].map(|s| Name::new(&[s]));
+        assert!(graph.is_constant(&f));
+        assert_eq!(graph.universes(), std::slice::from_ref(&v));
+        graph.select(&f).unwrap();
+        assert!(graph.is_constant(&a));
+        assert_eq!(graph.universes(), std::slice::from_ref(&u));
+        graph.insert(&Term::Sort(Level::Param(u)), 0).unwrap();
+        for term in [
+            Term::Const(f, vec![]),
+            Term::Const(g, vec![]),
+            Term::Sort(Level::Param(v)),
+        ] {
+            assert!(graph.insert(&term, 0).unwrap_err().is::<OutOfScope>());
+        }
+        assert!(graph.select(&a).is_err());
     }
 
     #[test]
@@ -971,7 +1128,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn universes_are_the_parameters_of_the_last_declaration() {
+    fn universes_are_the_parameters_of_the_selected_declaration() {
         assert_eq!(pair().universes(), [Name::new(&["u"])]);
         assert!(identity().universes().is_empty());
     }

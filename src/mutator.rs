@@ -209,6 +209,7 @@ pub(crate) fn write_back(
     term: &Term,
     site: &Site,
 ) -> Result<std::result::Result<Vec<u8>, Refused>> {
+    graph.select(&site.declaration)?;
     let new = match graph.insert(term, site.depth.into()) {
         Ok(new) => new,
         Err(error) if error.is::<OutOfScope>() => {
@@ -253,10 +254,11 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
     ) -> std::result::Result<MutationResult, Error> {
         let parent = sha256(input.as_ref());
         let mut parents = self.parents.borrow_mut();
-        let sites = parents
-            .sites
+        let targets = parents
+            .targets
             .get(&parent)
             .ok_or_else(|| Error::illegal_state("missing prepared sites"))?;
+        let sites = &targets[state.rand_mut().below_or_zero(targets.len())];
         let prepared = &sites[state.rand_mut().below_or_zero(sites.len())];
         let seed = (state.rand_mut().next() >> 32) as u32;
         let intent = self.intents[state.rand_mut().below_or_zero(self.intents.len())];

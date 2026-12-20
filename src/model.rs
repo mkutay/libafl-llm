@@ -10,25 +10,40 @@ use crate::{
 };
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counts {
+    pub(crate) targets: usize,
+    pub(crate) sites: usize,
+}
+
+impl Counts {
+    pub(crate) fn of<T>(groups: &[Vec<T>]) -> Self {
+        Self {
+            targets: groups.len(),
+            sites: groups.iter().map(Vec::len).sum(),
+        }
+    }
+}
+
 /// Prepare each parent once, before admitting it to the scheduler.
 pub(crate) struct Parents {
     pub(crate) frontend: Frontend,
-    pub(crate) sites: HashMap<String, Vec<Prepared>>,
+    pub(crate) targets: HashMap<String, Vec<Vec<Prepared>>>,
 }
 
 impl Parents {
     pub(crate) fn prepare(
         &mut self,
         hash: String,
-        graph: &Graph,
-        sites: Vec<Site>,
-    ) -> Result<usize> {
-        let eligible = self.frontend.prepare_sites(graph, sites)?;
-        let count = eligible.len();
-        if count > 0 {
-            self.sites.insert(hash, eligible);
+        graph: Graph,
+        targets: Vec<Vec<Site>>,
+    ) -> Result<Counts> {
+        let eligible = self.frontend.prepare(graph, targets)?;
+        let counts = Counts::of(&eligible);
+        if !eligible.is_empty() {
+            self.targets.insert(hash, eligible);
         }
-        Ok(count)
+        Ok(counts)
     }
 }
 
@@ -126,7 +141,7 @@ mod tests {
     #[test]
     fn paired_fragments_share_only_the_task_and_original() {
         let prepared = Prepared {
-            site: Site { depth: 2, path: vec![], ty: Term::Row(0) },
+            site: Site { declaration: Default::default(), depth: 2, path: vec![], ty: Term::Row(0) },
             original: "@PSigma.{u, v} x1 x2".into(),
             universes: vec!["u".into(), "v".into()],
             context: "universe u v\nvariable (x1 : Sort u) (x2 : x1 → Sort v)\n\n-- Expected type of the replacement\n#check (Sort (max (max 1 u) v))\n\n".into(),

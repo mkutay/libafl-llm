@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -16,7 +17,7 @@ use crate::{
     export::{Graph, OutOfScope},
     process, sha256,
     term::{Binder, BinderInfo, Let, Level, Name, Term},
-    typing::{Site, sites},
+    typing::Site,
 };
 
 const SOURCE: &str = include_str!("Bridge.lean");
@@ -34,11 +35,32 @@ pub struct Prepared {
 
 #[derive(Serialize)]
 struct Request<'a> {
+    target: u64,
     binders: Vec<u64>,
     original: u64,
     expected: u64,
     dependencies: Vec<u64>,
     reply: Option<&'a str>,
+}
+
+/// Each target contributes at most 128 sites. Pack whole targets into each call.
+fn batches(sizes: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
+    const LIMIT: usize = 512;
+    let mut batches = Vec::new();
+    let mut batch = 0..0;
+    for size in sizes {
+        assert!(size <= LIMIT);
+        if batch.len() + size > LIMIT {
+            let end = batch.end;
+            batches.push(batch);
+            batch = end..end;
+        }
+        batch.end += size;
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 fn location(graph: &Graph, site: &Site) -> Result<(Vec<u64>, u64)> {
@@ -134,58 +156,68 @@ impl Frontend {
         Ok(responses)
     }
 
-    /// Print every site once. Exclude sites whose printed term would itself
-    /// change the graph, e.g. a universe simplified during elaboration.
-    pub fn prepare(&mut self, graph: &Graph) -> Result<Vec<Prepared>> {
-        self.prepare_sites(graph, sites(graph)?)
-    }
-
-    /// Calibration already walked this graph to determine whether to check it.
-    pub(crate) fn prepare_sites(
+    /// Print and read back the sites, keeping faithful sites grouped by declaration.
+    pub(crate) fn prepare(
         &mut self,
-        graph: &Graph,
-        sites: Vec<Site>,
-    ) -> Result<Vec<Prepared>> {
-        let mut scratch = graph.clone();
-        let mut requests = Vec::with_capacity(sites.len());
-        for site in &sites {
-            let (binders, original) = location(graph, site)?;
-            let expected = scratch.insert(&site.ty, site.depth.into())?;
-            let dependencies = scratch
-                .used_constants(&[original, expected], 160)?
-                .into_iter()
-                .filter(|id| graph.constant_named(*id).is_some())
-                .take(12)
-                .collect();
-            requests.push(Request {
-                binders,
-                original,
-                expected,
-                dependencies,
-                reply: None,
-            });
-        }
-        let responses = self.call(&scratch.into_bytes()?, &requests)?;
-        let universes: Vec<String> = graph.universes().iter().map(ToString::to_string).collect();
-        let mut check = graph.clone();
-        let mut prepared = Vec::new();
-        for ((site, req), response) in sites.into_iter().zip(requests).zip(responses) {
-            let Response::Parsed {
-                term,
-                original,
-                context,
-            } = response
-            else {
-                continue;
-            };
-            let recovered = check.insert(&decode(term)?, site.depth.into())?;
-            if check.alpha_equal(req.original, recovered)? {
-                prepared.push(Prepared {
-                    site,
-                    original: original.ok_or("missing original term")?,
-                    universes: universes.clone(),
-                    context: context.ok_or("missing typed context")?,
+        mut graph: Graph,
+        targets: Vec<Vec<Site>>,
+    ) -> Result<Vec<Vec<Prepared>>> {
+        let targets: Vec<_> = targets.into_iter().filter(|s| !s.is_empty()).collect();
+        let mut requests = Vec::new();
+        for sites in &targets {
+            graph.select(&sites[0].declaration)?;
+            for site in sites {
+                let (binders, original) = location(&graph, site)?;
+                let expected = graph.insert(&site.ty, site.depth.into())?;
+                let dependencies = graph
+                    .used_constants(&[original, expected], 160)?
+                    .into_iter()
+                    .filter(|id| graph.constant_named(*id).is_some())
+                    .take(12)
+                    .collect();
+                requests.push(Request {
+                    target: graph.target_id(),
+                    binders,
+                    original,
+                    expected,
+                    dependencies,
+                    reply: None,
                 });
+            }
+        }
+        let parent = graph.with_added_rows();
+        let mut responses = Vec::with_capacity(requests.len());
+        for batch in batches(targets.iter().map(Vec::len)) {
+            responses.extend(self.call(&parent, &requests[batch])?);
+        }
+        let mut results = requests.into_iter().zip(responses);
+        let mut prepared = Vec::new();
+        for sites in targets {
+            graph.select(&sites[0].declaration)?;
+            let universes: Vec<String> =
+                graph.universes().iter().map(ToString::to_string).collect();
+            let mut faithful = Vec::new();
+            for (site, (req, response)) in sites.into_iter().zip(&mut results) {
+                let Response::Parsed {
+                    term,
+                    original,
+                    context,
+                } = response
+                else {
+                    continue;
+                };
+                let recovered = graph.insert(&decode(term)?, site.depth.into())?;
+                if graph.alpha_equal(req.original, recovered)? {
+                    faithful.push(Prepared {
+                        site,
+                        original: original.ok_or("missing original term")?,
+                        universes: universes.clone(),
+                        context: context.ok_or("missing typed context")?,
+                    });
+                }
+            }
+            if !faithful.is_empty() {
+                prepared.push(faithful);
             }
         }
         Ok(prepared)
@@ -204,9 +236,11 @@ impl Frontend {
         site: &Site,
         text: &str,
     ) -> Result<(Graph, Term)> {
-        let graph = Graph::parse(parent)?;
+        let mut graph = Graph::parse(parent)?;
+        graph.select(&site.declaration)?;
         let (binders, original) = location(&graph, site)?;
         let request = Request {
+            target: graph.target_id(),
             binders,
             original,
             expected: original,
@@ -359,6 +393,13 @@ mod tests {
     use crate::export::{Step, tests::identity};
 
     #[test]
+    fn requests_fill_batches_without_splitting_a_target() {
+        assert_eq!(batches([128; 9]), [0..512, 512..1024, 1024..1152]);
+        assert_eq!(batches([128, 127, 128, 120, 10, 128]), [0..503, 503..641]);
+        assert!(batches([]).is_empty());
+    }
+
+    #[test]
     fn unknown_names_are_out_of_scope_unless_lean_inserted_a_coercion() {
         for (message, reply) in [
             ("Unknown constant `Nat`", "@Quot.mk.{u} (nat_lit 0)"),
@@ -385,6 +426,7 @@ mod tests {
     fn a_path_supplies_only_binders_around_the_selected_child() {
         let graph = identity();
         let site = Site {
+            declaration: Name::default(),
             path: vec![Step::LamBody, Step::LamType],
             depth: 1,
             ty: Term::Row(0),

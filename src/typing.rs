@@ -1,4 +1,4 @@
-//! Typed positions in the last declaration's value: the edit sites.
+//! Typed positions in the selected declaration's value: the edit sites.
 //!
 //! An annotation or a visible function domain supplies a position's expected
 //! type. Otherwise the subterm supplies its own type, by syntax-directed
@@ -13,16 +13,20 @@ use crate::{
     term::{Binder, Budget, Level, Name, Substitution, Term},
 };
 
-/// Limits on the walk. A shared row is visited separately at each
+/// The number of value declarations walked per export: the last ones.
+const MAX_TARGETS: usize = 16;
+
+/// Limits on each declaration's walk. A shared row is visited separately at each
 /// occurrence, with the binders in scope along that path.
 const MAX_SITES: usize = 128;
 const MAX_VISITS: usize = 2048;
 const MAX_BINDERS: usize = 64;
 const MAX_PATH: usize = 256;
 
-/// A subterm of the last declaration's value with a known type.
+/// A subterm of the selected declaration's value with a known type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Site {
+    pub declaration: Name,
     /// The steps from the value to the subterm; empty for the value itself.
     pub path: Vec<Step>,
     /// The number of bound variables in scope.
@@ -32,10 +36,26 @@ pub struct Site {
     pub ty: Term,
 }
 
+/// The sites of the last [`MAX_TARGETS`] value declarations, one group per
+/// declaration in export order, each walked with a fresh budget.
+pub(crate) fn targets(graph: &mut Graph) -> Result<Vec<Vec<Site>>> {
+    let names = graph.value_declarations();
+    let skip = names.len().saturating_sub(MAX_TARGETS);
+    let names: Vec<_> = names.skip(skip).collect();
+    names
+        .iter()
+        .map(|name| {
+            graph.select(name)?;
+            sites(graph)
+        })
+        .collect()
+}
+
 /// The typed sites in pre-order, the value itself first.
 pub fn sites(graph: &Graph) -> Result<Vec<Site>> {
     let mut walk = Walk {
         graph,
+        declaration: graph.name(graph.target_id()),
         path: Vec::new(),
         binders: Vec::new(),
         sites: Vec::new(),
@@ -173,6 +193,7 @@ fn declared(graph: &Graph, name: &str) -> Option<Term> {
 
 struct Walk<'a> {
     graph: &'a Graph,
+    declaration: Name,
     path: Vec<Step>,
     /// The types of the binders in scope, innermost last.
     binders: Vec<u64>,
@@ -201,6 +222,7 @@ impl Walk<'_> {
         };
         if let Some(ty) = &ty {
             self.sites.push(Site {
+                declaration: self.declaration.clone(),
                 path: self.path.clone(),
                 depth: self.binders.len() as u32,
                 ty: ty.clone(),
@@ -326,6 +348,29 @@ mod tests {
     }
 
     #[test]
+    fn targets_keep_the_last_sixteen_values_and_identify_every_site_by_name() {
+        let mut lines = vec![
+            json!({"ie":0,"sort":0}),
+            json!({"ie":1,"bvar":0}),
+            json!({"ie":2,"lam":{"name":0,"type":0,"body":1,"binderInfo":"default"}}),
+        ];
+        for id in 1..=18 {
+            lines.push(json!({"in":id,"str":{"pre":0,"str":format!("f{id}")}}));
+            lines.push(json!({"def":{"name":id,"type":0,"value":2}}));
+        }
+        lines.push(json!({"axiom":{"name":0,"type":0}}));
+        let mut graph = rows(&lines);
+        assert_eq!(graph.value_declarations().len(), 18);
+        let groups = targets(&mut graph).unwrap();
+        assert_eq!(groups.len(), 16);
+        for (id, sites) in (3..=18).zip(groups) {
+            let name = Name::new(&[&format!("f{id}")]);
+            assert_eq!(sites.len(), 3);
+            assert!(sites.iter().all(|s| s.declaration == name));
+        }
+    }
+
+    #[test]
     fn sites_are_the_subterms_whose_type_is_known() {
         assert_sites(
             &identity(),
@@ -345,8 +390,10 @@ mod tests {
                 ("lam.body lam.body", 2, Term::Bvar(1)),
             ],
         );
-        let recorded: Site =
-            serde_json::from_value(json!({"path": ["lam.body"], "ty": 3, "depth": 1})).unwrap();
+        let recorded: Site = serde_json::from_value(
+            json!({"declaration": [], "path": ["lam.body"], "ty": 3, "depth": 1}),
+        )
+        .unwrap();
         assert_eq!(recorded.ty, Term::Row(3));
         assert_eq!(serde_json::to_value(&recorded).unwrap()["ty"], 3);
     }
