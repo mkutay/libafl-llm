@@ -91,9 +91,10 @@ struct CheckerSetup {
     env: BTreeMap<&'static str, String>,
 }
 
-/// One thread, a 32 MiB stack, no permitted axioms, natural and string
-/// extensions, and no output but the success line that marks acceptance.
-const NANODA_CONFIG: &str = r#"{"export_file_path":"input.ndjson","num_threads":1,"stack_size_bytes":33554432,"permitted_axioms":[],"unpermitted_axiom_hard_error":true,"nat_extension":true,"string_extension":true,"print_success_message":true,"print_axioms":false}"#;
+/// One thread, a 32 MiB stack, Lean's three standard axioms and no others,
+/// natural and string extensions, and no output but the success line that
+/// marks acceptance.
+const NANODA_CONFIG: &str = r#"{"export_file_path":"input.ndjson","num_threads":1,"stack_size_bytes":33554432,"permitted_axioms":["propext","Quot.sound","Classical.choice"],"unpermitted_axiom_hard_error":true,"nat_extension":true,"string_extension":true,"print_success_message":true,"print_axioms":false}"#;
 
 /// One checker's judgement of an export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
