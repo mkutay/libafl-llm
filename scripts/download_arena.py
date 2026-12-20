@@ -26,7 +26,6 @@ CONTROLS = {
     "tutorial/014_selfProof",
     "tutorial/019_tut06_bad01",
 }
-STANDARD_AXIOMS = {("propext",), ("Quot", "sound"), ("Classical", "choice")}
 
 
 class HttpsRedirect(HTTPRedirectHandler):
@@ -88,26 +87,13 @@ def reject_nonfinite(value: str) -> NoReturn:
 
 
 def candidate(data: bytes) -> bool:
-    """Read only enough of an accepted export to check format and axioms: no
-    axioms but Lean's standard ones, which every configured checker permits."""
-    rows = (
-        json.loads(line, parse_constant=reject_nonfinite) for line in io.BytesIO(data)
-    )
-    names: dict[int, tuple[str | int, ...]] = {0: ()}
+    """Read only the header of an accepted export, whose format must be 3.1.0.
+    The official kernel decides admission, whatever axioms the export declares."""
+    header = data.split(b"\n", 1)[0]
     try:
-        if next(rows)["meta"]["format"]["version"] != "3.1.0":
-            return False
-        for row in rows:
-            if not isinstance(row, dict):
-                return False
-            if "in" in row:
-                step = row["str"] if "str" in row else row["num"]
-                part = step["str"] if "str" in row else step["i"]
-                names[row["in"]] = (*names[step["pre"]], part)
-            elif "axiom" in row and names[row["axiom"]["name"]] not in STANDARD_AXIOMS:
-                return False
-        return True
-    except (KeyError, TypeError, ValueError, StopIteration):
+        row = json.loads(header, parse_constant=reject_nonfinite)
+        return row["meta"]["format"]["version"] == "3.1.0"
+    except (KeyError, TypeError, ValueError):
         return False
 
 

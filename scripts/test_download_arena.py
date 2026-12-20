@@ -30,23 +30,11 @@ def bundle(*paths: str, link: bool = False) -> bytes:
 
 class ImportTests(unittest.TestCase):
     def test_selection(self):
-        names = DATA + b'{"in":1,"str":{"pre":0,"str":"Quot"}}\n'
-        names += b'{"in":2,"str":{"pre":1,"str":"sound"}}\n'
-        names += b'{"in":3,"str":{"pre":0,"str":"Quot.sound"}}\n'
-        names += b'{"in":4,"num":{"pre":1,"i":7}}\n'
-        axiom = b'{"axiom":{"isUnsafe":false,"levelParams":[],"name":%d,"type":0}}'
+        axiom = b'{"in":1,"str":{"pre":0,"str":"ax"}}\n'
+        axiom += b'{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":0}}\n'
         self.assertTrue(candidate(DATA))
-        self.assertTrue(candidate(names + axiom % 2))
-        for data in (
-            names + axiom % 1,
-            names + axiom % 3,
-            names + axiom % 4,
-            names + axiom % 5,
-            DATA + b'{"axiom":{}}',
-            DATA + b"[]",
-            DATA + b"{",
-            DATA.replace(b"3.1", b"3.2"),
-        ):
+        self.assertTrue(candidate(DATA + axiom))
+        for data in (DATA.replace(b"3.1", b"3.2"), b"[]\n" + DATA, b"{\n", b""):
             self.assertFalse(candidate(data))
 
     def test_archive_paths(self):
