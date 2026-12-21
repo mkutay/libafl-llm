@@ -83,6 +83,8 @@ Use `bin/con-leche` from the Lean 4.36.0 release. If you use Elan, install the r
 
 Install Ollama, start `ollama serve`, and run `ollama pull gemma4:12b-it-q4_K_M`.
 
+To run on a rented GPU instead, see [`cloud/README.md`](cloud/README.md).
+
 ## Run
 
 Run from `libafl-llm/` with your con-leche path and the LLVM tools that match the Clang used to build Lean.

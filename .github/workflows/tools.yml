@@ -1,0 +1,58 @@
+# Builds the tools image of cloud/Dockerfile and pushes it to GitHub's container
+# registry, tagged with the first 16 hex digits of the file's SHA-256, which is
+# the tag that cloud/vast.sh rents. A tag that exists is never rebuilt, so each
+# tag names one build.
+name: tools image
+
+on:
+  push:
+    branches: [main]
+    paths: [cloud/Dockerfile, .github/workflows/tools.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Name the image
+        id: image
+        run: |
+          image="ghcr.io/${{ github.repository }}-tools:$(sha256sum cloud/Dockerfile | cut -c1-16)"
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$image" > /dev/null 2>&1; then
+            echo "$image exists, so it is not rebuilt"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space for the Lean build
+        if: steps.image.outputs.exists != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/build-push-action@v7
+        if: steps.image.outputs.exists != 'true'
+        with:
+          context: cloud
+          file: cloud/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.name }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
