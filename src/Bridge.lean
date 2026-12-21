@@ -1,5 +1,5 @@
-/- Read an Arena export and work in its environment. Only the parser and the
-   formatter use Init.Notation. Never splice model output into this module. -/
+/- Read an Arena export and work in Init plus the export's declarations before
+   each target. Never splice model output into this module. -/
 module
 import Lean
 import all LeanExport.Parse
@@ -20,6 +20,7 @@ structure Request where
 structure Seed where
   grammar : Environment
   env : Environment
+  declared : Std.HashSet Name
   rows : LeanExport.Parse.State
   params : List Name
 
@@ -80,15 +81,23 @@ partial def encode (e : Expr) (depth : Nat := 0) : Encode Unit := do
   | .mdata _ v => child v
   | _ => throw "open expression"
 
--- Permit data terms only. In particular no tactics, quotations, commands,
--- arbitrary elaborators or synthetic holes. A hole `_` names an unused binder
+-- Permit data terms only: core syntax and Init notation that expands to
+-- ordinary terms. In particular no tactics, quotations, commands, auxiliary
+-- declarations (`match`, `let rec`), arbitrary elaborators or synthetic
+-- holes. A hole `_` names an unused binder
 -- or must be solved by unification, since `readTerm` rejects an incomplete
 -- term. Inspect the parsed tree before elaboration.
 partial def permitted : Syntax → Bool
   | .missing => false
   | .ident .. | .atom .. => true
   | .node _ k args =>
-    let allowed := [`null, `hygieneInfo, `num, `str, `rawNatLit, `fieldIdx,
+    let allowed := [`null, `hygieneInfo, `num, `scientific, `char, `str, `rawNatLit, `fieldIdx,
+      `«term_+_», `«term_-_», `«term_*_», `«term_/_», `«term_%_», `«term_^_», `«term_++_»,
+      `«term_=_», `«term_≠_», `«term_==_», `«term_<_», `«term_>_», `«term_≤_», `«term_≥_»,
+      `«term_∧_», `«term_∨_», `«term¬_», `«term_↔_», `«term_∘_», `«term_×_», `«term-_»,
+      `«term_<|_», `«term_|>_», `«term_$__», `termIfThenElse, `termDepIfThenElse,
+      `Lean.binderIdent, `Lean.Parser.Term.anonymousCtor, `Lean.Parser.Term.show,
+      `Lean.Parser.Term.fromTerm,
       `Lean.Parser.Level.addLit, `Lean.Parser.Level.imax, `Lean.Parser.Level.max,
       `Lean.Parser.Level.paren, `Lean.Parser.Term.app, `Lean.Parser.Term.arrow,
       `Lean.Parser.Term.basicFun, `Lean.Parser.Term.depArrow, `Lean.Parser.Term.explicit,
@@ -103,6 +112,21 @@ partial def permitted : Syntax → Bool
       `Lean.Parser.Term.typeSpec]
     allowed.contains k && args.all permitted
 
+/-- If the export declares a structure before the target but not one of its
+projection functions, an application of that function becomes the primitive
+projection that defines it. Lean elaborates `x.1` the same way for a structure
+without projection functions. -/
+def primitiveProjections (seed : Seed) (e : Expr) : CoreM Expr :=
+  Core.transform e (post := fun e => do
+    let .const name _ := e.getAppFn | return .done e
+    if seed.declared.contains name then return .done e
+    let some info := seed.env.getProjectionFnInfo? name | return .done e
+    let args := e.getAppArgs
+    let some s := args[info.numParams]? | return .done e
+    let some (.ctorInfo ctor) := seed.env.find? info.ctorName | return .done e
+    unless seed.declared.contains ctor.induct do return .done e
+    return .done (mkAppRange (.proj ctor.induct info.i s) (info.numParams + 1) args.size args))
+
 def readTerm (seed : Seed) (xs : Array Expr) (src : String) : TermElabM Json := do
   let .ok stx := Parser.runParserCategory seed.grammar `term src | throwError "expected one Lean term"
   unless permitted stx do throwError "unsupported Lean syntax"
@@ -112,7 +136,7 @@ def readTerm (seed : Seed) (xs : Array Expr) (src : String) : TermElabM Json := 
   let closed := e.abstract xs
   if closed.hasFVar || (collectLevelParams {} e).params.any (!seed.params.contains ·) then
     throwError "out of scope"
-  match (encode closed).run #[] with
+  match (encode (← primitiveProjections seed closed)).run #[] with
   | .ok (_, nodes) => return .arr nodes
   | .error msg => throwError msg
 
@@ -195,10 +219,36 @@ def handle (seed : Seed) (req : Request) : IO Json := do
     return r
   catch e => return tag "error" (toJson (e.toString.take 300).toString)
 
+-- Exports keep borrow annotations and other metadata differently from Init.
+partial def strip (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ b => some (strip b)
+    | _ => none
+
+/-- The declaration that adds `info` once its dependencies are present, or
+`none` for constructors and recursors, which their inductive generates. -/
+def declaration (consts : Std.HashMap Name ConstantInfo) : ConstantInfo → Option Declaration
+  | .defnInfo v => some (.defnDecl v)
+  | .thmInfo v => some (.thmDecl v)
+  | .opaqueInfo v => some (.opaqueDecl v)
+  | .axiomInfo v => some (.axiomDecl v)
+  | .quotInfo _ => some .quotDecl
+  | .inductInfo v => do
+    -- A mutual block is added once, at its first type.
+    guard (v.all.head? == some v.name)
+    let types ← v.all.mapM fun n => do
+      let .inductInfo t ← consts[n]? | none
+      let ctors ← t.ctors.mapM fun c => do
+        let .ctorInfo k ← consts[c]? | none
+        pure ({name := c, type := k.type} : Constructor)
+      pure ({name := n, type := t.type, ctors} : InductiveType)
+    some (.inductDecl v.levelParams v.numParams types v.isUnsafe)
+  | .ctorInfo _ | .recInfo _ => none
+
 public def run : IO Unit := do
   initSearchPath (← findSysroot)
   unsafe enableInitializersExecution
-  let grammar ← importModules #[{module := `Init.Notation}] {} (loadExts := true)
+  let init ← importModules #[{module := `Init}] {} (loadExts := true)
   let (_,rows) ← IO.FS.withFile "parent.ndjson" .read fun h =>
     LeanExport.Parse.M.run LeanExport.Parse.parseFile (.ofHandle h)
   let data ← IO.FS.readFile "request.json"
@@ -208,24 +258,49 @@ public def run : IO Unit := do
     let some name := rows.nameMap[req.target]? | throw (IO.userError "missing target name")
     groups := groups.insert name ((groups.getD name #[]).push (i, req))
 
-  -- Replay each prefix once. A target joins the next prefix only after its requests.
+  -- Extend Init with the export's declarations in order; each target sees only
+  -- those before it. Init supplies the constants it shares with the export, and
+  -- Rust's scope check rejects any constant the export does not declare before
+  -- the target. Declarations are not rechecked: the official kernel accepted
+  -- the export. If the export redefines an Init constant with another type,
+  -- Init cannot represent it, so the export's constants are replayed alone
+  -- from then on, as without Init.
   let mut results := Array.replicate requests.size Json.null
+  let mut env := init
+  let mut declared : Std.HashSet Name := {}
+  let mut useInit := true
   let mut kernel := (← mkEmptyEnvironment).toKernelEnv
+  -- Constants not yet in `kernel`: all of them while Init is in use.
   let mut pending : Std.HashMap Name ConstantInfo := {}
   for name in rows.constOrder do
     let info := rows.constMap[name]!
     if let some group := groups[name]? then
-      kernel ← kernel.replay pending
-      pending := {}
-      let env := Environment.ofKernelEnv kernel
-      if env.contains name then throw (IO.userError s!"target visible: {name}")
-      let seed : Seed := {grammar, env, rows, params := info.levelParams}
+      if !useInit then
+        kernel ← kernel.replay pending
+        pending := {}
+        env := Environment.ofKernelEnv kernel
+      if env.contains name && !(useInit && init.contains name) then
+        throw (IO.userError s!"target visible: {name}")
+      let seed : Seed := {grammar := init, env, declared, rows, params := info.levelParams}
       for (i, req) in group do
         results := results.set! i (← handle seed req)
       groups := groups.erase name
       if groups.isEmpty then break
-    unless [`Quot.mk, `Quot.lift, `Quot.ind].contains name do
-      pending := pending.insert name info
+    declared := declared.insert name
+    if [`Quot.mk, `Quot.lift, `Quot.ind].contains name then continue
+    pending := pending.insert name info
+    unless useInit do continue
+    match init.find? name with
+    | some original =>
+      if original.levelParams != info.levelParams || strip original.type != strip info.type then
+        useInit := false
+    | none =>
+      -- Like `Kernel.Environment.replay`, leave out unsafe and partial constants.
+      if info.isUnsafe || info.isPartial then continue
+      let some decl := declaration rows.constMap info | continue
+      match env.addDeclCore 0 0 decl none (doCheck := false) with
+      | .ok next => env := next
+      | .error e => throw (IO.userError s!"cannot add {name}: {← (e.toMessageData {}).toString}")
   unless groups.isEmpty do throw (IO.userError "missing target declaration")
   IO.FS.writeFile "result.json" (toJson results).compress
 
