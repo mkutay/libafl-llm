@@ -13,13 +13,11 @@ use std::{
 use libafl_llm::{
     arms::{Arm, Intent},
     checkers::{Comparison, Verdict},
-    export::{Expr, Graph},
     fuzz::{self, Config},
     mutator::{Attempt, Disposition},
     ollama::{Reply, Sampling},
     sha256,
     summary::Summary,
-    term::Name,
 };
 use serde_json::{Value, json};
 
@@ -52,12 +50,51 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 --version) echo 'Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)' ;;
 -o) test "$2" = Bridge.olean ;;
 -s) test "$2 $3 $4" = "131072 --run Main.lean" || exit 3
-exec python3 -u "$0.py"
+exec python3 -u "$0.py" "$0.json"
 ;;
 *) exit 1 ;;
 esac"#,
     );
-    fs::write(bin.join("lean.py"), include_str!("fixtures/frontend.py")).unwrap();
+    // Route JSON commands to the supplied fixtures. No term or export parsing.
+    fs::write(
+        bin.join("lean.py"),
+        r#"
+import json
+import sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text())
+with Path(sys.argv[1]).with_name("starts").open("a") as starts:
+    print("worker", file=starts)
+retained = {}
+current = None
+for line in sys.stdin:
+    operation, argument = next(iter(json.loads(line).items()))
+    if operation == "source":
+        current = data.get(argument["text"])
+        if current is None:
+            print(json.dumps({"error": "invalid source"}), flush=True)
+            continue
+        Path("input.ndjson").write_text(current["bytes"])
+        answer = {"exported": None}
+    elif operation == "inspect":
+        answer = {"sites": current["sites"]}
+    elif operation == "remember":
+        retained[argument] = current
+        answer = {"remembered": None}
+    elif operation == "edit":
+        parent = retained[argument["parent"]]
+        answer = parent["replies"].get(argument["reply"], {"invalid": "invalid term"})
+        if "bytes" in answer:
+            current = dict(parent, bytes=answer["bytes"])
+            Path("input.ndjson").write_text(current["bytes"])
+            answer = {"exported": None}
+    else:
+        raise ValueError(operation)
+    print(json.dumps(answer), flush=True)
+"#,
+    )
+    .unwrap();
     script(
         &bin.join("leanchecker"),
         &format!(
@@ -92,68 +129,73 @@ echo 'Checked 1 declarations with no errors'"#,
     )
 }
 
-// `def f : Type := Prop`
-const ONE_SITE: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
-{"il":1,"succ":0}
-{"ie":0,"sort":1}
-{"ie":1,"sort":0}
-{"def":{"name":0,"type":0,"value":1}}
-"#;
-// `axiom ax : Prop` before `def f : Type := Prop`
-const AXIOM: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
-{"in":1,"str":{"pre":0,"str":"ax"}}
-{"il":1,"succ":0}
-{"ie":0,"sort":1}
-{"ie":1,"sort":0}
-{"axiom":{"name":1,"type":1}}
-{"def":{"name":0,"type":0,"value":1}}
-"#;
-// Only the first value prints in the stub. The second depends on it.
-const TWO: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
-{"in":1,"str":{"pre":0,"str":"first"}}
-{"il":1,"succ":0}
-{"ie":0,"sort":1}
-{"ie":1,"sort":0}
-{"def":{"name":1,"type":0,"value":1}}
-{"in":2,"str":{"pre":0,"str":"second"}}
-{"ie":2,"const":{"name":1,"us":[]}}
-{"def":{"name":2,"type":0,"value":2}}
-"#;
-// A universe-polymorphic identity and a constant followed by an inductive.
-const INDUCTIVE: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
-{"in":1,"str":{"pre":0,"str":"u"}}
-{"in":2,"str":{"pre":0,"str":"constant"}}
-{"in":3,"str":{"pre":0,"str":"EmptyType"}}
-{"il":1,"param":1}
-{"il":2,"succ":0}
-{"ie":0,"sort":1}
-{"ie":1,"bvar":0}
-{"ie":2,"bvar":1}
-{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
-{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
-{"ie":5,"lam":{"name":0,"type":1,"body":1,"binderInfo":"default"}}
-{"ie":6,"lam":{"name":0,"type":0,"body":5,"binderInfo":"default"}}
-{"def":{"name":0,"levelParams":[1],"type":4,"value":6}}
-{"ie":7,"sort":2}
-{"ie":8,"sort":0}
-{"def":{"name":2,"type":7,"value":8}}
-{"inductive":{"types":[{"name":3,"type":7,"ctors":[],"numParams":0,"numIndices":0}],"ctors":[],"recs":[]}}
-"#;
-const IDENTITY: &str = r#"{"meta": {"format": {"version": "3.1.0"}}}
-{"in": 1, "str": {"pre": 0, "str": "α"}}
-{"in": 2, "str": {"pre": 0, "str": "a"}}
-{"il": 1, "succ": 0}
-{"ie": 0, "sort": 1}
-{"ie": 1, "bvar": 0}
-{"ie": 2, "bvar": 1}
-{"ie": 3, "forallE": {"name": 2, "type": 1, "body": 2, "binderInfo": "default"}}
-{"ie": 4, "forallE": {"name": 1, "type": 0, "body": 3, "binderInfo": "default"}}
-{"ie": 5, "lam": {"name": 2, "type": 1, "body": 1, "binderInfo": "default"}}
-{"ie": 6, "lam": {"name": 1, "type": 0, "body": 5, "binderInfo": "default"}}
-{"def": {"name": 0, "type": 4, "value": 6}}
-"#;
+// Fixtures name the worker's canned answers for one source. Their export
+// bytes are opaque to the stub worker and the Rust campaign.
+const HEADER: &str = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
+/// One declaration with one site.
+const ONE_SITE: &str = "Prop";
+/// As `ONE_SITE`, but the con-leche stub declines exports that mention axioms.
+const AXIOM: &str = "axiom";
+/// Two declarations, of which only the first has an eligible site.
+const ONE_OF_TWO: &str = "two";
+/// Two declarations with eligible sites, two of them under binders.
+const TWO_TARGETS: &str = "two targets";
+/// One declaration with five sites, two of them eligible.
+const IDENTITY: &str = "id";
+/// One declaration with a site but no eligible one.
+const NO_ELIGIBLE: &str = "no eligible site";
 const BETA: &str = "(fun (x : Type) => x) Prop";
 const LET: &str = "let x : Type := Prop; x";
+const NESTED: &str = "(fun (x : Type) => (fun (y : Type) => y) x) Prop";
+
+fn export_bytes(fixture: &str) -> String {
+    format!("{HEADER}{}\n", json!({"fixture": fixture}))
+}
+
+fn prepared(
+    declaration: &str,
+    original: &str,
+    root: &str,
+    path: &[&str],
+    locals: &[&str],
+) -> Value {
+    json!({
+        "site": {"declaration": declaration, "root": root, "path": path, "depth": locals.len()},
+        "original": original, "universes": [], "locals": locals, "context": "#check (Type)\n\n",
+    })
+}
+
+fn fixture(name: &str) -> Value {
+    let prop = prepared("first", "Prop", "value", &[], &[]);
+    let id = prepared("id", "x2", "value", &["lamBody", "lamBody"], &["x1", "x2"]);
+    let domain = prepared("id", "x1", "type", &["forallBody", "forallType"], &["x1"]);
+    let (targets, sites, eligible) = match name {
+        ONE_SITE | AXIOM => (1, 1, json!([[prop]])),
+        ONE_OF_TWO => (2, 2, json!([[prop]])),
+        TWO_TARGETS => (2, 4, json!([[id, domain], [prop]])),
+        IDENTITY => (1, 5, json!([[id, domain]])),
+        NO_ELIGIBLE => (1, 1, json!([])),
+        "reject" => (0, 0, json!([])),
+        _ => panic!("unknown fixture {name}"),
+    };
+    let bytes = export_bytes(name);
+    let app = json!({"bytes": format!("{bytes}{{\"app\":true}}\n")});
+    let floor = json!({"bytes": format!("{bytes}{{\"app\":\"floor\"}}\n")});
+    json!({
+        "bytes": bytes,
+        "sites": {"targets": targets, "sites": sites, "eligible": eligible},
+        "replies": {
+            "Prop": {"unchanged": null},
+            "List.nil": {"out_of_scope": "Unknown identifier `List.nil`"},
+            "fail frontend": {"error": "worker error"},
+            BETA: app,
+            "(fun (y : Type) => y) Prop": app,
+            LET: {"bytes": format!("{bytes}{{\"letE\":true}}\n")},
+            NESTED: {"bytes": format!("{bytes}{{\"app\":\"nested\"}}\n")},
+            "let y := (Prop); @y": floor,
+        },
+    })
+}
 
 fn reply(text: &str) -> Reply {
     Reply {
@@ -173,7 +215,7 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
     for (i, bytes) in seeds.iter().enumerate() {
         let text = format!("def seed{i} : Type := Prop\n");
         fs::write(candidates.join(format!("seed-{i:04}.lean")), &text).unwrap();
-        exports.insert(text, *bytes);
+        exports.insert(text, fixture(bytes));
     }
     let controls = root.join("controls");
     fs::create_dir(&controls).unwrap();
@@ -182,9 +224,11 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
 "#;
     let bad = "def bad : Prop := Type\n";
     fs::write(controls.join("bad.lean"), bad).unwrap();
-    exports.insert(bad.to_owned(), reject);
+    let mut control = fixture("reject");
+    control["bytes"] = json!(reject);
+    exports.insert(bad.to_owned(), control);
     fs::write(
-        root.join("bin/exports.json"),
+        root.join("bin/lean.json"),
         serde_json::to_vec(&exports).unwrap(),
     )
     .unwrap();
@@ -277,7 +321,7 @@ fn run_records_the_configuration_and_toolchain() {
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 3);
+    assert_eq!(run["schema_version"], 4);
     assert_eq!(run["seeds"], json!(config.seeds));
     assert_eq!(run["group"], config.group);
     assert_eq!(run["controls"], json!(config.controls));
@@ -362,7 +406,7 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(calibration["controls"][1]["name"], "malformed");
     assert_eq!(
         calibration["seeds"][0]["sha256"],
-        sha256(ONE_SITE.as_bytes())
+        sha256(export_bytes(ONE_SITE).as_bytes())
     );
     assert!(!config.output.join("work").exists());
 }
@@ -510,10 +554,10 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
     assert_eq!(sites.len(), visited.len());
     assert!(visited.len() < log.len());
     // The root `Prop` of ONE_SITE wraps into an accepted export that reaches
-    // region 2, as BETA does; the identity's variables do not elaborate.
+    // region 2, as BETA does. The stub reads the identity's wrappers as invalid.
     let root_site = sites
         .iter()
-        .find(|s| s["parent"] == sha256(ONE_SITE.as_bytes()))
+        .find(|s| s["parent"] == sha256(export_bytes(ONE_SITE).as_bytes()))
         .unwrap();
     assert_eq!(root_site["reply"], "let y := (Prop); @y");
     assert_eq!(root_site["disposition"], "checked");
@@ -711,104 +755,35 @@ fn only_configured_comparisons_participate() {
 #[test]
 fn calibration_explains_skips_and_schedules_each_export_once() {
     let root = tempfile::tempdir().unwrap();
-    let seeds = [
-        ONE_SITE,
-        ONE_SITE,
-        "{",
-        r#"{"axiom":{"name":0,"type":0}}"#,
-        r#"{"def":{"name":0,"type":7,"value":0}}"#,
-        IDENTITY,
-    ];
-    let config = config(root.path(), &seeds, Arm::Minimal, 6, false);
+    let config = config(
+        root.path(),
+        &[ONE_SITE, ONE_SITE, NO_ELIGIBLE, IDENTITY],
+        Arm::Minimal,
+        6,
+        false,
+    );
     let summary = replay(&config, &["Prop"; 6]).unwrap();
     assert_eq!(summary.corpus, 2);
     let log = attempts(&config);
-    let first = sha256(seeds[0].as_bytes());
+    let first = sha256(export_bytes(ONE_SITE).as_bytes());
     assert_eq!(log.iter().filter(|a| a.parent == first).count(), 3);
-
     let report = output(&config, "calibration.json");
     let rows = report["seeds"].as_array().unwrap();
-    assert_eq!(rows.len(), seeds.len());
     assert_eq!(rows[0]["admitted"], true);
-    assert_eq!(rows[0]["sites"], 1);
-    assert_eq!(rows[0]["eligible_sites"], 1);
-    for (row, reason) in rows[1..5].iter().zip([
-        "duplicate",
-        "parse_error",
-        "no_value_declaration",
-        "traversal_error",
-    ]) {
-        assert_eq!(row["skipped"]["reason"], reason);
-        assert_eq!(row["checked"], Value::Null);
-        assert_eq!(row["admitted"], false);
-    }
-    assert_eq!(rows[4]["skipped"]["detail"], "missing expression 7");
-    // Only the two variable occurrences in the identity survive the stub frontend.
-    assert_eq!(rows[5]["sites"], 5);
-    assert_eq!(rows[5]["eligible_sites"], 2);
-    // Inference needs a fresh level for the type of Type, but the edit to Prop does not.
-    let edit = log
-        .iter()
-        .find(|a| a.disposition == Disposition::Checked)
-        .unwrap();
-    assert_eq!(edit.parent, rows[5]["sha256"]);
-    let hash = edit.mutant.as_ref().unwrap();
-    let export = fs::read_to_string(config.output.join(format!("inputs/{hash}.ndjson"))).unwrap();
-    let rows = export
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap());
-    assert_eq!(rows.filter(|row| row.get("il").is_some()).count(), 1);
-}
-
-#[test]
-fn campaign_edits_an_earlier_value_and_admits_an_export_ending_in_an_inductive() {
-    let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[TWO, INDUCTIVE], Arm::Typed, 2, false);
-    let summary = replay(&config, &[BETA, "Prop"]).unwrap();
-    assert_eq!(summary.corpus, 2);
-    let report = output(&config, "calibration.json");
-    let seeds = report["seeds"].as_array().unwrap();
-    for seed in seeds {
-        assert_eq!(seed["admitted"], true);
-        assert_eq!(seed["value_declarations"], 2);
-        assert_eq!(seed["targets"], 2);
-    }
-    assert_eq!(seeds[0]["sites"], 2);
-    assert_eq!(seeds[0]["eligible_sites"], 1);
-    assert_eq!(seeds[0]["eligible_targets"], 1);
-    assert_eq!(seeds[1]["eligible_targets"], 2);
-    // Sort u can round-trip only under the first declaration's universe parameters.
-    assert_eq!(seeds[1]["eligible_sites"], 4);
-
-    let log = attempts(&config);
-    let edit = &log[0];
-    assert_eq!(edit.parent, sha256(TWO.as_bytes()));
-    assert_eq!(edit.site.declaration, Name::new(&["first"]));
-    assert_eq!(edit.disposition, Disposition::Checked);
-    let hash = edit.mutant.as_ref().unwrap();
-    let bytes = fs::read(config.output.join(format!("inputs/{hash}.ndjson"))).unwrap();
-    assert!(bytes.ends_with(format!("{}\n", TWO.lines().last().unwrap()).as_bytes()));
-    let mut graph = Graph::parse(&bytes).unwrap();
-    assert_eq!(graph.value(), 2);
-    graph.select(&edit.site.declaration).unwrap();
-    assert!(matches!(
-        graph.expr(graph.value()).unwrap(),
-        Expr::App { .. }
-    ));
-
-    let floor = output(&config, "floor.json");
-    let wrapped = &floor["sites"][0];
-    assert_eq!(wrapped["site"], json!(edit.site));
-    assert_eq!(wrapped["mutant"], hash.as_str());
+    assert_eq!(rows[1]["skipped"]["reason"], "duplicate");
+    assert_eq!(rows[1]["checked"], Value::Null);
+    assert_eq!(rows[2]["skipped"]["reason"], "no_eligible_sites");
+    assert_eq!(rows[2]["checked"]["official"]["verdict"], "accepted");
+    assert_eq!(rows[3]["sites"], 5);
+    assert_eq!(rows[3]["eligible_sites"], 2);
 }
 
 #[test]
 fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[TWO], Arm::Typed, 3, true);
+    let config = config(root.path(), &[ONE_OF_TWO], Arm::Typed, 3, true);
     // Both applications are accepted, but only the first reaches a new region.
-    let nested = "(fun (x : Type) => (fun (y : Type) => y) x) Prop";
-    let summary = replay(&config, &[LET, BETA, nested]).unwrap();
+    let summary = replay(&config, &[LET, BETA, NESTED]).unwrap();
     assert_eq!(
         summary.totals.verdicts["official=Accepted/nanoda=Accepted/con-leche=Accepted"],
         2
@@ -817,7 +792,7 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let log = attempts(&config);
     assert!(log[1].admitted);
     assert_eq!(Some(&log[2].parent), log[1].mutant.as_ref());
-    assert_eq!(log[2].site.declaration, Name::new(&["first"]));
+    assert_eq!(log[2].site.declaration, "first");
 }
 
 #[test]
@@ -910,14 +885,14 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
 fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     let visits = |arm| {
         let root = tempfile::tempdir().unwrap();
-        let seeds = [ONE_SITE, INDUCTIVE];
+        let seeds = [ONE_SITE, TWO_TARGETS];
         let mut config = config(root.path(), &seeds, arm, 8, false);
         config.intents = vec![Intent::Same, Intent::Cost, Intent::Cost];
         // A different number of checker calls must not shift the next random draw.
         let text = if arm == Arm::Minimal {
             "List.nil"
         } else {
-            "Prop"
+            BETA
         };
         let summary = replay(&config, &[text; 8]).unwrap();
         assert_eq!(summary.totals.verdicts.is_empty(), arm == Arm::Minimal);
@@ -940,27 +915,14 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
 }
 
 #[test]
-fn an_out_of_scope_round_trip_excludes_only_that_site() {
+fn a_run_without_eligible_sites_stops_before_any_request() {
     let root = tempfile::tempdir().unwrap();
-    let seed = IDENTITY.replace(r#""meta": {"#, r#""meta": {"outOfScope":true,"#);
-    let config = config(root.path(), &[&seed], Arm::Typed, 1, false);
-    replay(&config, &["Prop"]).unwrap();
-    let seed = &output(&config, "calibration.json")["seeds"][0];
-    assert_eq!(seed["admitted"], true);
-    assert_eq!(seed["eligible_sites"], 1);
-    assert_eq!(attempts(&config)[0].site.depth, 2);
-}
-
-#[test]
-fn simplified_originals_never_reach_the_model() {
-    let root = tempfile::tempdir().unwrap();
-    let seed = ONE_SITE.replace(r#""meta":{"#, r#""meta":{"simplified":true,"#);
-    let config = config(root.path(), &[&seed], Arm::Typed, 1, false);
+    let config = config(root.path(), &[NO_ELIGIBLE], Arm::Typed, 1, false);
     let err = replay(&config, &[]).unwrap_err();
     assert!(err.to_string().contains("no seed"));
     let log = output(&config, "calibration.json");
     assert_eq!(log["seeds"][0]["eligible_sites"], 0);
-    assert_eq!(log["seeds"][0]["skipped"]["reason"], "no_faithful_sites");
+    assert_eq!(log["seeds"][0]["skipped"]["reason"], "no_eligible_sites");
 }
 
 #[test]

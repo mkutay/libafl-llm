@@ -1,303 +1,42 @@
-/- Persistent frontend for independent Lean source files and term requests. -/
+/- A persistent worker that keeps elaborated programs. It finds typed sites in
+declaration types and values, elaborates replies at a site, edits expressions in
+place and writes checker exports. -/
 module
 import Lean
+-- `Environment.setCheckedSync` is private. Only it can drop local constants
+-- from an environment and keep the import state that elaboration needs.
+import all Lean.Environment
 import LeanExport.Basic
-import all LeanExport.Parse
 
-open Lean Elab Term
+open Lean Elab Term Meta
 
 namespace Bridge
 
-structure Request where
-  target : Nat
-  binders : Array Nat
-  original : Nat
-  expected : Nat
-  dependencies : Array Nat
-  reply : Option String
-  deriving FromJson
+def tag (key : String) (value : Json) := Json.mkObj [(key, value)]
 
-structure Seed where
-  grammar : Environment
-  env : Environment
-  declared : Std.HashSet Name
-  rows : LeanExport.Parse.State
-  params : List Name
+/-- An elaborated source file or a mutant of one. -/
+structure Program where
+  /-- The environment after the source's imports. -/
+  header : Environment
+  env : Kernel.Environment
+  /-- Local constants in declaration order. -/
+  locals : Array Name
+  /-- The safe, non-internal local constants. They are the export's roots. -/
+  roots : Array Name
 
-def tag (k : String) (v : Json) := Json.mkObj [(k,v)]
+/-- The environment at the start of `name`: the imports and the local constants
+before it. Lean keeps the state of some extensions, such as instances and
+notation, outside the kernel environment, so that state ends at the imports. -/
+def Program.scope (p : Program) (name : Name) : Environment := Id.run do
+  let mut constants := p.env.constants
+  for n in p.locals[p.locals.findIdx (· == name):] do
+    constants := {constants with map₂ := constants.map₂.erase n}
+  return p.header.setCheckedSync {p.env with constants}
 
-def parts : Name → Array Json
-  | .anonymous => #[]
-  | .str p s => (parts p).push (tag "Str" (toJson s))
-  | .num p n => (parts p).push (tag "Num" (toJson n))
-
--- Emit postorder nodes so that a long application spine does not require
--- deeply nested JSON. Binder names are immaterial to the export writer.
-abbrev Encode := StateT (Array Json) (Except String)
-
-def emit (node : Json) : Encode Unit := do
-  if (← get).size >= 16384 then throw "expression too large"
-  modify (·.push node)
-
-partial def level (u : Level) (depth : Nat := 0) : Encode Unit := do
-  if depth >= 64 then throw "universe too deep"
-  match u with
-  | .zero => emit (toJson "zero")
-  | .param n => emit (tag "param" (toJson (parts n)))
-  | .succ v => level v (depth+1); emit (toJson "succ")
-  | .max a b | .imax a b =>
-    level a (depth+1)
-    level b (depth+1)
-    emit (toJson (if u.isMax then "max" else "imax"))
-  | .mvar _ => throw "unresolved universe"
-
-partial def encode (e : Expr) (depth : Nat := 0) : Encode Unit := do
-  if depth >= 256 then throw "expression too deep"
-  let child := fun x => encode x (depth+1)
-  match e with
-  | .bvar i => emit (tag "bvar" (toJson i))
-  | .sort u => level u; emit (toJson "sort")
-  | .const n us =>
-    for u in us do level u
-    emit (tag "const" (toJson (parts n, us.length)))
-  | .app f a => child f; child a; emit (toJson "app")
-  | .lam _ t b bi | .forallE _ t b bi =>
-    child t
-    child b
-    let info := match bi with
-      | .default => "default"
-      | .implicit => "implicit"
-      | .strictImplicit => "strictImplicit"
-      | .instImplicit => "instImplicit"
-    emit (tag (if e.isLambda then "lam" else "pi") (toJson info))
-  | .letE _ t v b nd =>
-    child t
-    child v
-    child b
-    emit (tag "let" (toJson nd))
-  | .lit (.natVal v) => emit (tag "nat" (toJson (toString v)))
-  | .lit (.strVal v) => emit (tag "str" (toJson v))
-  | .proj n i v => child v; emit (tag "proj" (toJson (parts n,i)))
-  | .mdata _ v => child v
-  | _ => throw "open expression"
-
--- Permit data terms only: core syntax and Init notation that expands to
--- ordinary terms. In particular no tactics, quotations, commands, auxiliary
--- declarations (`match`, `let rec`), arbitrary elaborators or synthetic
--- holes. A hole `_` names an unused binder
--- or must be solved by unification, since `readTerm` rejects an incomplete
--- term. Inspect the parsed tree before elaboration.
-partial def permitted : Syntax → Bool
-  | .missing => false
-  | .ident .. | .atom .. => true
-  | .node _ k args =>
-    let allowed := [`null, `hygieneInfo, `num, `scientific, `char, `str, `rawNatLit, `fieldIdx,
-      `«term_+_», `«term_-_», `«term_*_», `«term_/_», `«term_%_», `«term_^_», `«term_++_»,
-      `«term_=_», `«term_≠_», `«term_==_», `«term_<_», `«term_>_», `«term_≤_», `«term_≥_»,
-      `«term_∧_», `«term_∨_», `«term¬_», `«term_↔_», `«term_∘_», `«term_×_», `«term-_»,
-      `«term_<|_», `«term_|>_», `«term_$__», `termIfThenElse, `termDepIfThenElse,
-      `Lean.binderIdent, `Lean.Parser.Term.anonymousCtor, `Lean.Parser.Term.show,
-      `Lean.Parser.Term.fromTerm,
-      `Lean.Parser.Level.addLit, `Lean.Parser.Level.imax, `Lean.Parser.Level.max,
-      `Lean.Parser.Level.paren, `Lean.Parser.Term.app, `Lean.Parser.Term.arrow,
-      `Lean.Parser.Term.basicFun, `Lean.Parser.Term.depArrow, `Lean.Parser.Term.explicit,
-      `Lean.Parser.Term.explicitBinder, `Lean.Parser.Term.explicitUniv, `Lean.Parser.Term.forall,
-      `Lean.Parser.Term.fun, `Lean.Parser.Term.hole, `Lean.Parser.Term.hygienicLParen,
-      `Lean.Parser.Term.implicitBinder,
-      `Lean.Parser.Term.instBinder, `Lean.Parser.Term.strictImplicitBinder,
-      `Lean.Parser.Term.let, `Lean.Parser.Term.have, `Lean.Parser.Term.letConfig,
-      `Lean.Parser.Term.letDecl, `Lean.Parser.Term.letId, `Lean.Parser.Term.letIdDecl,
-      `Lean.Parser.Term.paren, `Lean.Parser.Term.proj, `Lean.Parser.Term.prop,
-      `Lean.Parser.Term.sort, `Lean.Parser.Term.type, `Lean.Parser.Term.typeAscription,
-      `Lean.Parser.Term.typeSpec]
-    allowed.contains k && args.all permitted
-
-/-- If the export declares a structure before the target but not one of its
-projection functions, an application of that function becomes the primitive
-projection that defines it. Lean elaborates `x.1` the same way for a structure
-without projection functions. -/
-def primitiveProjections (seed : Seed) (e : Expr) : CoreM Expr :=
-  Core.transform e (post := fun e => do
-    let .const name _ := e.getAppFn | return .done e
-    if seed.declared.contains name then return .done e
-    let some info := seed.env.getProjectionFnInfo? name | return .done e
-    let args := e.getAppArgs
-    let some s := args[info.numParams]? | return .done e
-    let some (.ctorInfo ctor) := seed.env.find? info.ctorName | return .done e
-    unless seed.declared.contains ctor.induct do return .done e
-    return .done (mkAppRange (.proj ctor.induct info.i s) (info.numParams + 1) args.size args))
-
-def readTerm (seed : Seed) (xs : Array Expr) (src : String) : TermElabM Json := do
-  let .ok stx := Parser.runParserCategory seed.grammar `term src | throwError "expected one Lean term"
-  unless permitted stx do throwError "unsupported Lean syntax"
-  -- Supply no expected type. The checker judges the edited declaration.
-  let e ← instantiateMVars (← elabTermAndSynthesize stx none)
-  if e.hasSorry || e.hasMVar || e.hasLooseBVars then throwError "incomplete term"
-  let closed := e.abstract xs
-  if closed.hasFVar || (collectLevelParams {} e).params.any (!seed.params.contains ·) then
-    throwError "out of scope"
-  match (encode (← primitiveProjections seed closed)).run #[] with
-  | .ok (_, nodes) => return .arr nodes
-  | .error msg => throwError msg
-
--- Delaborate with a fresh name supply distinct from the local variables.
-def printExpr (seed : Seed) (ctx : LocalContext) (e : Expr) (limit : Nat) : IO String := do
-  let opts := ({} : Options).setBool `pp.all true
-  let delab : MetaM Term := do
-    let clean := ctx.sanitizeNames.run' {options := opts}
-    Meta.withLCtx' clean do Meta.withReducible <| PrettyPrinter.delab e
-  let (t, _) ← ((withOptions (fun _ => opts) delab).run' {lctx := ctx} {}).toIO
-    {fileName := "term", fileMap := default} {env := seed.env, ngen := {namePrefix := `_pp_uniq}}
-  let (fmt, _) ← (withOptions (fun _ => opts) (PrettyPrinter.ppTerm t)).toIO
-    {fileName := "format", fileMap := default} {env := seed.grammar}
-  let s := fmt.pretty 1000000
-  if s.utf8ByteSize > limit then throw (IO.userError "field too long")
-  return s
-
-def universes (ps : List Name) (indent := "") : String :=
-  if ps.isEmpty then "" else indent ++ "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
-
-def signature (seed : Seed) (index : Nat) : IO String := do
-  let some name := seed.rows.nameMap[index]? | throw (IO.userError "missing name")
-  let some info := seed.rows.constMap[name]? | throw (IO.userError "missing dependency")
-  unless seed.env.contains name do throw (IO.userError "dependency unavailable")
-  let ty ← printExpr seed {} info.type 400
-  let ps := info.levelParams
-  let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
-  return "section\n" ++ universes ps "  " ++ s!"  #check (@{name}{levels} : {ty})\nend\n\n"
-
-def binderText (n : Name) (bi : BinderInfo) (t : String) : String :=
-  let (l,r) := match bi with
-    | .default => ("(", ")")
-    | .implicit => ("{", "}")
-    | .strictImplicit => ("⦃", "⦄")
-    | .instImplicit => ("[", "]")
-  " " ++ l ++ n.toString ++ " : " ++ t ++ r
-
-def atSite (seed : Seed) (req : Request) : TermElabM Json := do
-  let row := fun (i : Nat) => do
-    let some e := seed.rows.exprMap[i]? | throwError "missing expression"
-    pure e
-  let rec loop (i : Nat) (xs : Array Expr) (locals : String) : TermElabM Json := do
-    if h : i < req.binders.size then
-      let n := Name.mkSimple s!"x{i+1}"
-      if seed.env.contains n || seed.params.contains n then throwError "ambiguous local"
-      let (ty,bi,value) ← match ← row req.binders[i] with
-        | .lam _ t _ bi | .forallE _ t _ bi => pure (t,bi,none)
-        | .letE _ t v _ nd => pure (t,.default,some (v,nd))
-        | _ => throwError "not a binder"
-      let t := ty.instantiateRev xs
-      let decl ← if req.reply.isSome then pure "" else
-        binderText n bi <$> printExpr seed (← getLCtx) t 400
-      let k := fun x => loop (i+1) (xs.push x) (locals ++ decl)
-      if let some (v,nd) := value then
-        return ← Meta.withLetDecl n t (v.instantiateRev xs) k (nondep := nd)
-      return ← Meta.withLocalDecl n bi t k
-    if let some src := req.reply then return tag "term" (← readTerm seed xs src)
-    let ctx ← getLCtx
-    let raw ← printExpr seed ctx ((← row req.original).instantiateRev xs) 1200
-    let expected ← printExpr seed ctx ((← row req.expected).instantiateRev xs) 600
-    let rhs := if raw.startsWith "fun " then "@(" ++ raw ++ ")" else raw
-    let term ← readTerm seed xs rhs
-    let mut context := ""
-    for index in req.dependencies do
-      context := context ++ (← signature seed index)
-    let decls := universes seed.params ++ (if locals.isEmpty then "" else "variable" ++ locals ++ "\n")
-    if !decls.isEmpty then context := context ++ decls ++ "\n"
-    context := context ++ "-- Expected type of the replacement\n#check (" ++ expected ++ ")\n\n"
-    return Json.mkObj [("original", toJson rhs), ("context", toJson context), ("term", term)]
-  loop 0 #[] ""
-
-def handle (seed : Seed) (req : Request) : IO Json := do
-  let opts := (({} : Options).setBool `autoImplicit false).setBool `Elab.async false
-    |>.setBool `checkBinderAnnotations false
-  let task := withoutErrToSorry <| withoutAutoBoundImplicit <| withLevelNames seed.params <| atSite seed req
-  try
-    let (r,s,_,_) ← task.toIO {fileName := "term", fileMap := default, options := opts}
-      {env := seed.env} {} {} {} {}
-    if s.messages.hasErrors then return tag "error" (toJson "elaboration failed")
-    return r
-  catch e => return tag "error" (toJson (e.toString.take 300).toString)
-
--- Exports keep borrow annotations and other metadata differently from Init.
-partial def strip (e : Expr) : Expr :=
-  e.replace fun
-    | .mdata _ b => some (strip b)
-    | _ => none
-
-/-- The declaration that adds `info` once its dependencies are present, or
-`none` for constructors and recursors, which their inductive generates. -/
-def declaration (consts : Std.HashMap Name ConstantInfo) : ConstantInfo → Option Declaration
-  | .defnInfo v => some (.defnDecl v)
-  | .thmInfo v => some (.thmDecl v)
-  | .opaqueInfo v => some (.opaqueDecl v)
-  | .axiomInfo v => some (.axiomDecl v)
-  | .quotInfo _ => some .quotDecl
-  | .inductInfo v => do
-    -- A mutual block is added once, at its first type.
-    guard (v.all.head? == some v.name)
-    let types ← v.all.mapM fun n => do
-      let .inductInfo t ← consts[n]? | none
-      let ctors ← t.ctors.mapM fun c => do
-        let .ctorInfo k ← consts[c]? | none
-        pure ({name := c, type := k.type} : Constructor)
-      pure ({name := n, type := t.type, ctors} : InductiveType)
-    some (.inductDecl v.levelParams v.numParams types v.isUnsafe)
-  | .ctorInfo _ | .recInfo _ => none
-
-def sites (init : Environment) (requests : Array Request) : IO Json := do
-  let (_,rows) ← IO.FS.withFile "parent.ndjson" .read fun h =>
-    LeanExport.Parse.M.run LeanExport.Parse.parseFile (.ofHandle h)
-  let mut groups : Std.HashMap Name (Array (Nat × Request)) := {}
-  for req in requests, i in [:requests.size] do
-    let some name := rows.nameMap[req.target]? | throw (IO.userError "missing target name")
-    groups := groups.insert name ((groups.getD name #[]).push (i, req))
-
-  -- Extend Init with the export's declarations in order; each target sees only
-  -- those before it. Init supplies the constants it shares with the export, and
-  -- Rust's scope check rejects any constant the export does not declare before
-  -- the target. A prelude file can define its own version of an Init constant,
-  -- even with the same type. In that case replay only the export prefix.
-  let mut results := Array.replicate requests.size Json.null
-  let mut env := init
-  let mut declared : Std.HashSet Name := {}
-  let mut useInit := true
-  let mut kernel := (← mkEmptyEnvironment).toKernelEnv
-  -- Constants not yet in `kernel`: all of them while Init is in use.
-  let mut pending : Std.HashMap Name ConstantInfo := {}
-  for name in rows.constOrder do
-    let info := rows.constMap[name]!
-    if let some group := groups[name]? then
-      if init.contains name then useInit := false
-      if !useInit then
-        kernel ← kernel.replay pending
-        pending := {}
-        env := Environment.ofKernelEnv kernel
-      if env.contains name then
-        throw (IO.userError s!"target visible: {name}")
-      let seed : Seed := {grammar := init, env, declared, rows, params := info.levelParams}
-      for (i, req) in group do
-        results := results.set! i (← handle seed req)
-      groups := groups.erase name
-      if groups.isEmpty then break
-    declared := declared.insert name
-    if [`Quot.mk, `Quot.lift, `Quot.ind].contains name then continue
-    pending := pending.insert name info
-    unless useInit do continue
-    match init.find? name with
-    | some original =>
-      if original.levelParams != info.levelParams || strip original.type != strip info.type ||
-          original.value?.map strip != info.value?.map strip then
-        useInit := false
-    | none =>
-      -- Like `Kernel.Environment.replay`, leave out unsafe and partial constants.
-      if info.isUnsafe || info.isPartial then continue
-      let some decl := declaration rows.constMap info | continue
-      match env.addDeclCore 0 0 decl none (doCheck := false) with
-      | .ok next => env := next
-      | .error e => throw (IO.userError s!"cannot add {name}: {← (e.toMessageData {}).toString}")
-  unless groups.isEmpty do throw (IO.userError "missing target declaration")
-  return tag "results" (toJson results)
+def Program.export (p : Program) : IO Unit :=
+  IO.FS.withFile "input.ndjson" .write fun h =>
+    IO.withStdout (.ofHandle h)
+      (LeanExport.dumpEnv (Environment.ofKernelEnv p.env) (some p.roots.toList))
 
 structure Source where
   name : String
@@ -313,7 +52,7 @@ def checkMessages (messages : MessageLog) : IO Unit := do
     let errors ← (messages.toList.filter (·.severity == .error)).mapM (·.toString)
     throw (IO.userError (String.intercalate "\n" errors))
 
-def exportSource (headers : Headers) (src : Source) : IO Json := do
+def load (headers : Headers) (src : Source) : IO Program := do
   let ctx := Parser.mkInputContext src.text (src.name ++ ".lean")
   let (header, parser, messages) ← Parser.parseHeader ctx
   checkMessages messages
@@ -331,34 +70,354 @@ def exportSource (headers : Headers) (src : Source) : IO Json := do
   let state ← IO.processCommands ctx parser (Command.mkState base {} opts)
   checkMessages state.commandState.messages
   let env := state.commandState.env
-  -- Use elaboration order, not the hash table order of env.constants.
-  let roots := (← env.getLocalConstantInfos).filterMap fun info =>
-    if info.name.isInternal || info.isUnsafe then none else some info.name
+  let locals := (← env.getLocalConstantInfos).map (·.name)
+  let roots := locals.filter fun n => !n.isInternal && (env.find? n).any (!·.isUnsafe)
   if roots.isEmpty then throw (IO.userError "no exportable declarations")
-  IO.FS.withFile "seed.ndjson" .write fun h =>
-    IO.withStdout (.ofHandle h) (LeanExport.dumpEnv env (some roots.toList))
-  return tag "roots" (toJson (roots.map parts))
+  return {header := base, env := env.toKernelEnv, locals, roots}
 
-def dispatch (init : Environment) (headers : Headers) (line : String) : IO Json := do
-  let msg ← IO.ofExcept (Json.parse line)
-  if let .ok src := msg.getObjVal? "source" then
-    return ← exportSource headers (← IO.ofExcept (fromJson? src))
-  sites init (← IO.ofExcept (msg.getObjValAs? (Array Request) "sites"))
+/-- Declarations whose type or value an edit replaces. An inductive type or a
+constructor also determines a recursor in the export, which an edit would leave
+stale. -/
+def editable : ConstantInfo → Bool
+  | .defnInfo d => d.safety == .safe
+  | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ => true
+  | _ => false
+
+inductive Root where
+  | type | value
+  deriving BEq, FromJson, ToJson
+
+inductive Step where
+  | function | argument | lamType | lamBody | forallType | forallBody
+  | letType | letValue | letBody | projStruct | mdataExpr
+  deriving BEq, FromJson, ToJson
+
+/-- A path from a declaration's type or value to one subterm under `depth` binders. -/
+structure Site where
+  declaration : Name
+  root : Root
+  path : Array Step
+  depth : Nat
+  deriving FromJson, ToJson
+
+/-- A site whose original reads back unchanged, with what each arm shows of it. -/
+structure Prepared where
+  site : Site
+  original : String
+  universes : List Name
+  locals : Array Name
+  context : String
+  deriving ToJson
+
+structure Branch where
+  step : Step
+  expr : Expr
+  replace : Expr → Expr
+  binder : Option (Expr × BinderInfo × Option (Expr × Bool)) := none
+  expected : Option Expr := none
+
+-- A branch supplies both the traversal and its inverse. The inverse always
+-- starts from the original node, so shared occurrences outside this path stay intact.
+def branches (e : Expr) : Array Branch :=
+  match e with
+  | .app f a =>
+    #[⟨.function, f, (e.updateApp! · a), none, none⟩,
+      ⟨.argument, a, e.updateApp! f, none, none⟩]
+  | .lam _ t b bi =>
+    #[⟨.lamType, t, (e.updateLambdaE! · b), none, none⟩,
+      ⟨.lamBody, b, e.updateLambdaE! t, some (t, bi, none), none⟩]
+  | .forallE _ t b bi =>
+    #[⟨.forallType, t, (e.updateForallE! · b), none, none⟩,
+      ⟨.forallBody, b, e.updateForallE! t, some (t, bi, none), none⟩]
+  | .letE _ t v b nd =>
+    #[⟨.letType, t, (e.updateLetE! · v b), none, none⟩,
+      ⟨.letValue, v, (e.updateLetE! t · b), none, some t⟩,
+      ⟨.letBody, b, e.updateLetE! t v, some (t, .default, some (v, nd)), none⟩]
+  | .proj _ _ s => #[⟨.projStruct, s, e.updateProj!, none, none⟩]
+  | .mdata _ b => #[⟨.mdataExpr, b, e.updateMData!, none, none⟩]
+  | _ => #[]
+
+/-- Enters the branch's binder, if any, as a local named `x<i>` that no
+constant, local or universe in scope already uses. -/
+def Branch.enter (b : Branch) (xs : Array Expr) (k : Array Expr → TermElabM α) :
+    TermElabM α := do
+  let some (ty, bi, val) := b.binder | return ← k xs
+  let mut i := xs.size + 1
+  let mut n := Name.mkSimple s!"x{i}"
+  while (← getEnv).contains n || ((← getLCtx).findFromUserName? n).isSome ||
+      (← getLevelNames).contains n do
+    i := i + 1
+    n := Name.mkSimple s!"x{i}"
+  let t := ty.instantiateRev xs
+  if let some (v, nd) := val then
+    withLetDecl n t (v.instantiateRev xs) (k ∘ xs.push) (nondep := nd)
+  else
+    withLocalDecl n bi t (k ∘ xs.push)
+
+def binderText (n : Name) (bi : BinderInfo) (ty : String) : String :=
+  let (l, r) := match bi with
+    | .default => ("(", ")")
+    | .implicit => ("{", "}")
+    | .strictImplicit => ("⦃", "⦄")
+    | .instImplicit => ("[", "]")
+  s!" {l}{n} : {ty}{r}"
+
+def universes (ps : List Name) (indent := "") : String :=
+  if ps.isEmpty then "" else indent ++ "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
+
+def printExpr (e : Expr) (limit : Nat) : TermElabM String :=
+  withOptions (·.setBool `pp.all true) do
+    let t ← withReducible (PrettyPrinter.delab e)
+    let s := (← PrettyPrinter.ppTerm t).pretty 1000000
+    if s.utf8ByteSize > limit then throwError "field too long"
+    return s
+
+inductive Refusal where
+  | invalid (message : String)
+  | outOfScope (message : String)
+  | unchanged
+
+def Refusal.json : Refusal → Json
+  | .invalid msg => tag "invalid" (toJson msg)
+  | .outOfScope msg => tag "out_of_scope" (toJson msg)
+  | .unchanged => tag "unchanged" Json.null
+
+/-- Lean tags the errors for unknown identifiers and constants. -/
+def classify (msg : MessageData) : TermElabM Refusal := do
+  let text := (← (← addMessageContext msg).toString).take 300 |>.toString
+  return if msg.hasTag (· == unknownIdentifierMessageTag) then .outOfScope text else .invalid text
+
+/-- Elaborates `src` under the locals `xs` with no expected type: the checkers
+decide whether it fits the site. Lean binds an undeclared universe name as it
+would an auto-bound one, but no undeclared local, so the scope check below
+refuses both. Exceeding a limit makes the term invalid. -/
+def readTerm (xs : Array Expr) (src : String) : TermElabM (Except Refusal Expr) := do
+  let .ok stx := Parser.runParserCategory (← getEnv) `term src
+    | return .error (.invalid "expected one Lean term")
+  let params ← getLevelNames
+  let elaborate : TermElabM (Except Refusal Expr) := withReader (fun ctx => {ctx with
+      autoBoundImplicitContext := some {autoImplicitEnabled := true}
+      autoBoundImplicitForbidden := fun _ => true}) do
+    let e ← instantiateMVars (← elabTermAndSynthesize stx none)
+    if let some msg := (← Core.getMessageLog).toList.find? (·.severity == .error) then
+      return .error (← classify msg.data)
+    return .ok e
+  let e ← match ← tryCatchRuntimeEx elaborate (fun ex => .error <$> classify ex.toMessageData) with
+    | .ok e => pure e
+    | .error refusal => return .error refusal
+  if e.hasSorry || e.hasMVar || e.hasLooseBVars then
+    return .error (.invalid "incomplete term")
+  let closed := e.abstract xs
+  if closed.hasFVar || (collectLevelParams {} closed).params.any (!params.contains ·) then
+    return .error (.outOfScope "free variable or universe outside the site")
+  let env ← getEnv
+  if closed.getUsedConstants.any (fun n => (env.find? n).all (·.isUnsafe)) then
+    return .error (.outOfScope "constant unavailable to a safe declaration")
+  return .ok closed
+
+partial def stripMetadata (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ b => some (stripMetadata b)
+    | _ => none
+
+/-- Equal up to binder names, binder annotations and metadata. -/
+def same (a b : Expr) : Bool :=
+  (stripMetadata a).eqv (stripMetadata b)
+
+/-- The signatures of the first 12 constants that `es` use, in order of use. -/
+def signatures (es : Array Expr) : TermElabM String := do
+  let mut seen : NameSet := {}
+  let mut out := ""
+  for n in es.flatMap (·.getUsedConstants) do
+    if seen.size == 12 || seen.contains n then continue
+    seen := seen.insert n
+    let some info := (← getEnv).find? n | continue
+    let some ty ← observing? (withLCtx {} #[] (printExpr info.type 400)) | continue
+    let ps := info.levelParams
+    let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
+    out := out ++ "section\n" ++ universes ps "  " ++ s!"  #check (@{n}{levels} : {ty})\nend\n\n"
+  return out
+
+def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
+  let raw ← printExpr (e.instantiateRev xs) 1200
+  let original := if e.isLambda then "@(" ++ raw ++ ")" else raw
+  let .ok recovered ← readTerm xs original | throwError "term failed to round trip"
+  unless same recovered e do throwError "round trip changed expression"
+  let ps ← getLevelNames
+  let mut binders := ""
+  let mut names := #[]
+  for x in xs do
+    let decl ← x.fvarId!.getDecl
+    names := names.push decl.userName
+    binders := binders ++ binderText decl.userName decl.binderInfo (← printExpr decl.type 400)
+  let context ← signatures #[e, expected]
+  let declarations := universes ps ++ (if binders.isEmpty then "" else "variable" ++ binders ++ "\n")
+  let ty ← printExpr expected 600
+  let context := context ++ declarations ++ "\n-- Expected type of the replacement\n#check (" ++ ty ++ ")\n\n"
+  return {site, original, universes := ps, locals := names, context}
+
+/-- `x` with its own heartbeat budget, or `none` with the state restored if it
+fails or exceeds a limit. -/
+def bounded (x : TermElabM α) : TermElabM (Option α) := do
+  let s ← saveState
+  withCurrHeartbeats <| tryCatchRuntimeEx (some <$> x) fun _ => do
+    s.restore
+    return none
+
+structure Walk where
+  visits : Nat := 0
+  sites : Nat := 0
+  eligible : Array Prepared := #[]
+
+/-- Visits the subterms of a root in preorder. A subterm whose type is known is a
+site, and it is eligible if its original reads back unchanged. -/
+partial def walk (site : Site) (xs : Array Expr) (e : Expr) (expected : Option Expr)
+    (stats : Walk) : TermElabM Walk := do
+  if stats.visits >= 2048 || stats.eligible.size >= 128 || site.path.size >= 256 || xs.size > 64 then
+    return stats
+  let mut stats := {stats with visits := stats.visits + 1}
+  -- Metadata describes the source location or annotation, not a separate term.
+  unless e.isMData do
+    let ty ← match expected with
+      | some t => pure (some t)
+      | none => bounded (inferType (e.instantiateRev xs))
+    if let some t := ty then
+      stats := {stats with sites := stats.sites + 1}
+      if let some prepared ← bounded (withoutModifyingState (prepare site xs e t)) then
+        stats := {stats with eligible := stats.eligible.push prepared}
+  for b in branches e do
+    let ty ← if b.step == .argument then
+      bounded do
+        let .forallE _ domain _ _ ← whnf (← inferType (e.appFn!.instantiateRev xs))
+          | throwError "expected a function type"
+        pure domain
+      else pure (b.expected.map (·.instantiateRev xs))
+    stats ← b.enter xs fun ys =>
+      walk {site with path := site.path.push b.step, depth := ys.size} ys b.expr ty stats
+  return stats
+
+def runTerm (env : Environment) (name : Name) (params : List Name) (task : TermElabM α) :
+    IO (α × Environment) := do
+  let opts := (({} : Options).setBool `autoImplicit false).setBool `Elab.async false
+    |>.setBool `checkBinderAnnotations false |>.set `maxRecDepth (1024 : Nat)
+  let (result, state, _, _) ← (withoutErrToSorry <| withoutAutoBoundImplicit <|
+    withDeclName name <| withLevelNames params task).toIO
+    {fileName := "<replacement>", fileMap := default, options := opts} {env} {} {} {} {}
+  return (result, state.env)
+
+def inspect (p : Program) : IO Json := do
+  let mut groups := #[]
+  let mut targets := 0
+  let mut sites := 0
+  for n in p.roots do
+    let some info := p.env.find? n | continue
+    unless editable info do continue
+    let env := p.scope n
+    let walkRoot (root : Root) (e : Expr) (expected : Option Expr) : IO Walk := do
+      let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
+      return (← runTerm env n info.levelParams task).1
+    let typeSites ← walkRoot .type info.type none
+    let valueSites ← match info.value? (allowOpaque := true) with
+      | none => pure {}
+      | some v => walkRoot .value v (some info.type)
+    let eligible := typeSites.eligible ++ valueSites.eligible
+    if !eligible.isEmpty then groups := groups.push eligible
+    targets := targets + 1
+    sites := sites + typeSites.sites + valueSites.sites
+  return tag "sites" (Json.mkObj [
+    ("targets", toJson targets), ("sites", toJson sites), ("eligible", toJson groups)])
+
+partial def replace (site : Site) (src : String) (e : Expr) (xs : Array Expr := #[])
+    (i : Nat := 0) : TermElabM (Except Refusal Expr) := do
+  if let some step := site.path[i]? then
+    let some b := (branches e).find? (·.step == step) | throwError "invalid site path"
+    return ← b.enter xs fun ys => (·.map b.replace) <$> replace site src b.expr ys (i+1)
+  if xs.size != site.depth then throwError "invalid site depth"
+  match ← readTerm xs src with
+  | .ok r => return if same e r then .error .unchanged else .ok r
+  | .error error => return .error error
+
+def setRoot : ConstantInfo → Root → Expr → ConstantInfo
+  | .defnInfo d, .type, e => .defnInfo {d with type := e}
+  | .defnInfo d, .value, e => .defnInfo {d with value := e}
+  | .thmInfo d, .type, e => .thmInfo {d with type := e}
+  | .thmInfo d, .value, e => .thmInfo {d with value := e}
+  | .opaqueInfo d, .type, e => .opaqueInfo {d with type := e}
+  | .opaqueInfo d, .value, e => .opaqueInfo {d with value := e}
+  | .axiomInfo d, .type, e => .axiomInfo {d with type := e}
+  | info, _, _ => info
+
+structure Edit where
+  parent : String
+  site : Site
+  reply : String
+  deriving FromJson
+
+def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
+  let n := change.site.declaration
+  unless p.roots.contains n do throw (IO.userError "missing target")
+  let some info := p.env.find? n | throw (IO.userError "missing declaration")
+  unless editable info do throw (IO.userError "uneditable declaration")
+  let some root := if change.site.root == .type then some info.type else info.value? (allowOpaque := true)
+    | throw (IO.userError "missing value")
+  let scope := p.scope n
+  let (result, replyEnv) ← runTerm scope n info.levelParams (replace change.site change.reply root)
+  let .ok replacement := result | return result.map fun _ => p
+  -- Elaborating a term can generate helper declarations, e.g. matchers.
+  -- Insert them before the target and retain the original declaration order.
+  let mut env := p.env
+  let mut added := #[]
+  for aux in ← replyEnv.getLocalConstantInfos do
+    let some declaration := replyEnv.find? aux.name | continue
+    if (scope.find? aux.name).isSome then continue
+    if (env.find? aux.name).isSome then return .error (.outOfScope "auxiliary declaration name collision")
+    if declaration.isUnsafe || declaration.type.hasSorry ||
+        (declaration.value? (allowOpaque := true)).any Expr.hasSorry then
+      return .error (.invalid "incomplete or unsafe auxiliary declaration")
+    env := env.add declaration
+    added := added.push aux.name
+  let index := p.locals.findIdx (· == n)
+  let locals := p.locals[:index].toArray ++ added ++ p.locals[index:].toArray
+  return .ok {p with env := env.add (setRoot info change.site.root replacement), locals}
+
+structure State where
+  current : Option Program := none
+  retained : Std.HashMap String Program := {}
+
+def dispatch (headers : Headers) (state : IO.Ref State) (msg : Json) : IO Json := do
+  if let .ok src := msg.getObjValAs? Source "source" then
+    let program ← load headers src
+    program.export
+    state.modify fun s => {s with current := some program}
+    return tag "exported" Json.null
+  if let .ok change := msg.getObjValAs? Edit "edit" then
+    let some p := (← state.get).retained[change.parent]? | throw (IO.userError "missing parent")
+    match ← edit p change with
+    | .error refused => return refused.json
+    | .ok program =>
+      program.export
+      state.modify fun s => {s with current := some program}
+      return tag "exported" Json.null
+  let some p := (← state.get).current | throw (IO.userError "no current export")
+  if let .ok _ := msg.getObjVal? "inspect" then
+    return ← inspect p
+  let name ← IO.ofExcept (msg.getObjValAs? String "remember")
+  state.modify fun s => {s with retained := s.retained.insert name p}
+  return tag "remembered" Json.null
 
 public def run : IO Unit := do
   initSearchPath (← findSysroot)
-  unsafe enableInitializersExecution
-  let init ← importModules #[{module := `Init}] {} (loadExts := true)
   let headers ← IO.mkRef {}
+  let state ← IO.mkRef {}
   let input ← IO.getStdin
   let output ← IO.getStdout
-  -- Commands must neither consume requests nor write to the protocol stream.
+  -- Seed commands and term elaborators share neither the protocol input nor output.
   let empty ← IO.mkRef { : IO.FS.Stream.Buffer }
   IO.withStdin (.ofBuffer empty) <| IO.withStdout (← IO.getStderr) do
     repeat
       let line ← input.getLine
       if line.isEmpty then break
-      let result ← try dispatch init headers line
+      let result ← try dispatch headers state (← IO.ofExcept (Json.parse line))
                    catch e => pure (tag "error" (toJson e.toString))
       output.putStrLn result.compress
       output.flush

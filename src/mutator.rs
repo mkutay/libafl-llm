@@ -26,14 +26,11 @@ use crate::{
     Result,
     arms::{Arm, Intent},
     checkers::Checked,
-    export::{Graph, OutOfScope},
     fuzz::failure,
-    lean::{Frontend, Invalid},
+    lean::{Edited, Frontend, Site},
     model::{self, Parents},
     ollama::Reply,
     sha256,
-    term::Term,
-    typing::Site,
 };
 
 /// What became of one request.
@@ -55,16 +52,18 @@ pub enum Disposition {
     Checked,
 }
 
-impl Disposition {
-    /// The disposition of a reply that the frontend could not read.
-    pub(crate) fn unread(error: &(dyn std::error::Error + 'static)) -> Self {
-        if error.is::<OutOfScope>() {
-            Self::OutOfScope
-        } else if error.is::<Invalid>() {
-            Self::Invalid
-        } else {
-            Self::Failed
-        }
+pub(crate) fn edit(
+    frontend: &mut Frontend,
+    parent: &str,
+    site: &Site,
+    reply: &str,
+) -> std::result::Result<Vec<u8>, (Disposition, Option<String>)> {
+    match frontend.edit(parent, site, model::term_text(reply)) {
+        Ok(Edited::Export(bytes)) => Ok(bytes),
+        Ok(Edited::Invalid(error)) => Err((Disposition::Invalid, Some(error))),
+        Ok(Edited::OutOfScope(error)) => Err((Disposition::OutOfScope, Some(error))),
+        Ok(Edited::Unchanged) => Err((Disposition::Unchanged, None)),
+        Err(error) => Err((Disposition::Failed, Some(error.to_string()))),
     }
 }
 
@@ -95,12 +94,7 @@ pub struct Attempt {
 
 impl Attempt {
     /// Record the model response before parsing so failed replies count too.
-    fn record_reply(
-        &mut self,
-        reply: Result<Reply>,
-        frontend: &mut Frontend,
-        parent: &[u8],
-    ) -> Option<(Graph, Term)> {
+    fn record_reply(&mut self, reply: Result<Reply>, frontend: &mut Frontend) -> Option<Vec<u8>> {
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => return self.refuse(Disposition::Failed, error),
@@ -117,9 +111,13 @@ impl Attempt {
         if truncated {
             return self.refuse(Disposition::Failed, "the reply reached the token limit");
         }
-        match frontend.read_for_edit(parent, &self.site, model::term_text(text)) {
-            Ok(edit) => Some(edit),
-            Err(error) => self.refuse(Disposition::unread(&*error), error),
+        match edit(frontend, &self.parent, &self.site, text) {
+            Ok(bytes) => Some(bytes),
+            Err((disposition, error)) => {
+                self.disposition = disposition;
+                self.error = error;
+                None
+            }
         }
     }
 
@@ -197,48 +195,6 @@ pub(crate) struct Local<'a> {
     pub(crate) intents: &'a [Intent],
 }
 
-/// Why a term leaves no export to check.
-pub(crate) struct Refused {
-    pub(crate) disposition: Disposition,
-    pub(crate) error: Option<String>,
-}
-
-/// Adds `term` at `site`: the edited export, or why there is none.
-pub(crate) fn write_back(
-    mut graph: Graph,
-    term: &Term,
-    site: &Site,
-) -> Result<std::result::Result<Vec<u8>, Refused>> {
-    graph.select(&site.declaration)?;
-    let new = match graph.insert(term, site.depth.into()) {
-        Ok(new) => new,
-        Err(error) if error.is::<OutOfScope>() => {
-            return Ok(Err(Refused {
-                disposition: Disposition::OutOfScope,
-                error: Some(error.to_string()),
-            }));
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(graph.replace(&site.path, new)?.ok_or(Refused {
-        disposition: Disposition::Unchanged,
-        error: None,
-    }))
-}
-
-/// Adds `term` at the attempt's site: the edited export, or `None` with the
-/// disposition recorded.
-fn edit(graph: Graph, term: &Term, attempt: &mut Attempt) -> Result<Option<Vec<u8>>> {
-    Ok(match write_back(graph, term, &attempt.site)? {
-        Ok(bytes) => Some(bytes),
-        Err(refused) => {
-            attempt.disposition = refused.disposition;
-            attempt.error = refused.error;
-            None
-        }
-    })
-}
-
 impl Named for Local<'_> {
     fn name(&self) -> &Cow<'static, str> {
         static NAME: Cow<'static, str> = Cow::Borrowed("local");
@@ -254,11 +210,10 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
     ) -> std::result::Result<MutationResult, Error> {
         let parent = sha256(input.as_ref());
         let mut parents = self.parents.borrow_mut();
-        let targets = &parents
+        let targets = parents
             .entries
             .get(&parent)
-            .ok_or_else(|| Error::illegal_state("missing prepared sites"))?
-            .targets;
+            .ok_or_else(|| Error::illegal_state("missing prepared sites"))?;
         let sites = &targets[state.rand_mut().below_or_zero(targets.len())];
         let prepared = &sites[state.rand_mut().below_or_zero(sites.len())];
         let seed = (state.rand_mut().next() >> 32) as u32;
@@ -286,17 +241,12 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             checked: None,
             admitted: false,
         };
-        let replacement = attempt.record_reply(
-            (self.generate)(&prompt, seed),
-            &mut parents.frontend,
-            input.as_ref(),
-        );
+        let replacement =
+            attempt.record_reply((self.generate)(&prompt, seed), &mut parents.frontend);
         attempt.seconds = started.elapsed().as_secs_f64();
         let mut journal = self.journal.borrow_mut();
         let attempt = journal.pending.insert(attempt);
-        if let Some((graph, term)) = replacement
-            && let Some(bytes) = edit(graph, &term, attempt).map_err(failure)?
-        {
+        if let Some(bytes) = replacement {
             let hash = sha256(&bytes);
             let new = self.seen.insert(hash.clone());
             if new {

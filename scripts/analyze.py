@@ -30,7 +30,7 @@ def diagnostics(samples: list[tuple[float, int | None, str | None]]) -> dict:
 def analyze(directory: Path) -> dict:
     run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
     version = run.get("schema_version")
-    if version not in (2, 3):
+    if version not in (2, 3, 4):
         raise ValueError(f"unsupported run schema version {version}")
 
     samples, intents = [], defaultdict(list)

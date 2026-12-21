@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, canonical, sha256};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Source {
     pub name: String,
     pub text: String,

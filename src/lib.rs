@@ -1,4 +1,4 @@
-//! Local, context-aware mutation of exported Lean terms.
+//! Local, context-aware mutation of Lean terms.
 //!
 //! [`fuzz::run`] uses Ollama. [`fuzz::run_with_model`] accepts a model callback
 //! for replay. Both use the same [`lean`] frontend, [`checkers`] and [`coverage`].
@@ -8,7 +8,6 @@
 pub mod arms;
 pub mod checkers;
 pub mod coverage;
-pub mod export;
 pub mod fuzz;
 pub mod lean;
 pub mod model;
@@ -17,8 +16,6 @@ pub mod ollama;
 mod process;
 pub mod seed;
 pub mod summary;
-pub mod term;
-pub mod typing;
 
 use std::{
     fs,

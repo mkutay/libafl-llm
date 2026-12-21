@@ -1,11 +1,9 @@
-//! One Lean process per campaign. Trusted source files and term requests
-//! use a line-delimited JSON protocol. Large exports stay in a private directory.
+//! The persistent Lean frontend owns the expressions and their scopes.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, BufRead, BufReader, Write},
-    ops::Range,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
@@ -16,102 +14,87 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::{
-    Result, canonical,
-    checkers::Binary,
-    export::{Graph, OutOfScope},
-    process,
-    seed::Source,
-    sha256,
-    term::{Binder, BinderInfo, Let, Level, Name, Term},
-    typing::Site,
-};
+use crate::{Result, canonical, checkers::Binary, process, seed::Source, sha256};
 
 const SOURCE: &str = include_str!("Bridge.lean");
 const MAIN: &str = "import Bridge\ndef main : IO Unit := Bridge.run\n";
 
-/// Both arms sample from the same list. Only typed receives `context`.
+/// A path from a declaration's type or value to one occurrence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Site {
+    pub declaration: String,
+    pub root: Root,
+    pub path: Vec<String>,
+    pub depth: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Root {
+    Type,
+    Value,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prepared {
     pub site: Site,
     pub original: String,
-    /// The declaration's universe parameters, in scope at every site.
     pub universes: Vec<String>,
+    pub locals: Vec<String>,
     pub context: String,
 }
 
-#[derive(Serialize)]
-struct Request<'a> {
-    target: u64,
-    binders: Vec<u64>,
-    original: u64,
-    expected: u64,
-    dependencies: Vec<u64>,
-    reply: Option<&'a str>,
+#[derive(Clone, Serialize)]
+struct Edit {
+    parent: String,
+    site: Site,
+    reply: String,
 }
 
-/// Each target contributes at most 128 sites. Pack whole targets into each call.
-fn batches(sizes: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
-    const LIMIT: usize = 512;
-    let mut batches = Vec::new();
-    let mut batch = 0..0;
-    for size in sizes {
-        assert!(size <= LIMIT);
-        if batch.len() + size > LIMIT {
-            let end = batch.end;
-            batches.push(batch);
-            batch = end..end;
-        }
-        batch.end += size;
-    }
-    if !batch.is_empty() {
-        batches.push(batch);
-    }
-    batches
-}
-
-fn location(graph: &Graph, site: &Site) -> Result<(Vec<u64>, u64)> {
-    let mut binders = Vec::new();
-    let row = graph.follow(&site.path, |id, _| binders.push(id))?;
-    if binders.len() != site.depth as usize {
-        return Err("invalid site depth".into());
-    }
-    Ok((binders, row))
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Response {
-    Error {
-        error: String,
-    },
-    Parsed {
-        term: Vec<Node>,
-        original: Option<String>,
-        context: Option<String>,
-    },
+/// Enough information to restore a retained parent after the worker dies.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Recipe {
+    Source(Source),
+    Edit(Edit),
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Query<'a> {
-    Source(&'a Source),
-    Sites(&'a [Request<'a>]),
+    Inspect(()),
+    Remember(&'a str),
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Answer {
-    Roots(HashSet<Name>),
-    Results(Vec<Response>),
+    Exported(()),
+    Remembered(()),
+    Sites(Sites),
+    Invalid(String),
+    OutOfScope(String),
+    Unchanged(()),
     Error(String),
 }
 
-/// The export includes dependencies. Only roots belong to the source file.
+#[derive(Deserialize)]
+pub(crate) struct Sites {
+    pub(crate) targets: usize,
+    pub(crate) sites: usize,
+    pub(crate) eligible: Vec<Vec<Prepared>>,
+}
+
 pub struct Export {
     pub bytes: Vec<u8>,
     pub sha256: String,
-    pub roots: HashSet<Name>,
+}
+
+pub(crate) enum Edited {
+    Export(Vec<u8>),
+    Invalid(String),
+    OutOfScope(String),
+    Unchanged,
 }
 
 struct Worker {
@@ -161,7 +144,7 @@ impl Worker {
         })
     }
 
-    fn exchange(&self, query: Query<'_>, timeout: Duration) -> Result<Answer> {
+    fn exchange(&self, query: impl Serialize, timeout: Duration) -> Result<Answer> {
         let mut bytes = serde_json::to_vec(&query)?;
         bytes.push(b'\n');
         self.requests
@@ -184,6 +167,9 @@ impl Drop for Worker {
 
 pub struct Frontend {
     worker: Option<Worker>,
+    recipes: HashMap<String, Recipe>,
+    loaded: HashSet<String>,
+    pending: Option<Recipe>,
     lean: PathBuf,
     dir: TempDir,
     timeout: Duration,
@@ -193,6 +179,9 @@ impl Frontend {
     pub fn new(lean: &Path, timeout: Duration) -> Result<Self> {
         let this = Self {
             worker: None,
+            recipes: HashMap::new(),
+            loaded: HashSet::new(),
+            pending: None,
             lean: canonical(lean)?,
             dir: tempfile::tempdir()?,
             timeout,
@@ -238,7 +227,7 @@ impl Frontend {
         ])
     }
 
-    fn query(&mut self, query: Query<'_>) -> Result<Answer> {
+    fn query(&mut self, query: impl Serialize) -> Result<Answer> {
         if self.worker.is_none() {
             self.worker = Some(Worker::start(&self.lean, &self.env()?, self.dir.path())?);
         }
@@ -246,292 +235,111 @@ impl Frontend {
             Ok(Answer::Error(error)) => Err(error.into()),
             Ok(answer) => Ok(answer),
             Err(e) => {
-                // Discard the stream on any transport error, including timeout.
-                // Never interpret a late response as the next request's result.
                 self.worker = None;
+                self.loaded.clear();
+                self.pending = None;
                 Err(e)
             }
         }
     }
 
-    pub fn export(&mut self, source: &Source) -> Result<Export> {
-        let path = self.dir.path().join("seed.ndjson");
+    fn produce(&mut self, recipe: Recipe) -> Result<Edited> {
+        self.pending = None;
+        let path = self.dir.path().join("input.ndjson");
         fs::write(&path, [])?;
-        let Answer::Roots(roots) = self
-            .query(Query::Source(source))
-            .map_err(|e| format!("{}.lean: {e}", source.name))?
-        else {
-            return Err("expected Lean source declarations".into());
-        };
-        let bytes = fs::read(path)?;
-        if bytes.is_empty() || roots.is_empty() {
-            return Err(format!("{}.lean: empty export", source.name).into());
-        }
-        Ok(Export {
-            sha256: sha256(&bytes),
-            bytes,
-            roots,
-        })
-    }
-
-    fn call(&mut self, parent: &[u8], requests: &[Request<'_>]) -> Result<Vec<Response>> {
-        fs::write(self.dir.path().join("parent.ndjson"), parent)?;
-        let Answer::Results(responses) = self.query(Query::Sites(requests))? else {
-            return Err("expected Lean site results".into());
-        };
-        if requests.len() != responses.len() {
-            return Err("Lean frontend returned the wrong number of results".into());
-        }
-        Ok(responses)
-    }
-
-    /// Print and read back the sites, keeping faithful sites grouped by declaration.
-    pub(crate) fn prepare(
-        &mut self,
-        mut graph: Graph,
-        targets: Vec<Vec<Site>>,
-    ) -> Result<Vec<Vec<Prepared>>> {
-        let targets: Vec<_> = targets.into_iter().filter(|s| !s.is_empty()).collect();
-        let mut requests = Vec::new();
-        for sites in &targets {
-            graph.select(&sites[0].declaration)?;
-            for site in sites {
-                let (binders, original) = location(&graph, site)?;
-                let expected = graph.insert(&site.ty, site.depth.into())?;
-                let dependencies = graph
-                    .used_constants(&[original, expected], 160)?
-                    .into_iter()
-                    .filter(|id| graph.constant_named(*id).is_some())
-                    .take(12)
-                    .collect();
-                requests.push(Request {
-                    target: graph.target_id(),
-                    binders,
-                    original,
-                    expected,
-                    dependencies,
-                    reply: None,
-                });
-            }
-        }
-        let parent = graph.with_added_rows();
-        let mut responses = Vec::with_capacity(requests.len());
-        for batch in batches(targets.iter().map(Vec::len)) {
-            responses.extend(self.call(&parent, &requests[batch])?);
-        }
-        let mut results = requests.into_iter().zip(responses);
-        let mut prepared = Vec::new();
-        for sites in targets {
-            graph.select(&sites[0].declaration)?;
-            let universes: Vec<String> =
-                graph.universes().iter().map(ToString::to_string).collect();
-            let mut faithful = Vec::new();
-            for (site, (req, response)) in sites.into_iter().zip(&mut results) {
-                let Response::Parsed {
-                    term,
-                    original,
-                    context,
-                } = response
-                else {
-                    continue;
-                };
-                let recovered = match graph.insert(&decode(term)?, site.depth.into()) {
-                    Ok(id) => id,
-                    Err(error) if error.is::<OutOfScope>() => continue,
-                    Err(error) => return Err(error),
-                };
-                if graph.alpha_equal(req.original, recovered)? {
-                    faithful.push(Prepared {
-                        site,
-                        original: original.ok_or("missing original term")?,
-                        universes: universes.clone(),
-                        context: context.ok_or("missing typed context")?,
-                    });
+        match self.query(&recipe)? {
+            Answer::Exported(()) => {
+                let bytes = fs::read(path)?;
+                if bytes.is_empty() {
+                    return Err("Lean returned an empty export".into());
                 }
+                self.pending = Some(recipe);
+                Ok(Edited::Export(bytes))
             }
-            if !faithful.is_empty() {
-                prepared.push(faithful);
-            }
-        }
-        Ok(prepared)
-    }
-
-    /// Read one term in the original scope. No expected type or equality
-    /// check here: acceptance is measured on the mutated export.
-    pub fn read(&mut self, parent: &[u8], site: &Site, text: &str) -> Result<Term> {
-        self.read_for_edit(parent, site, text).map(|(_, term)| term)
-    }
-
-    /// Keep the graph that supplied the binders for the subsequent edit.
-    pub(crate) fn read_for_edit(
-        &mut self,
-        parent: &[u8],
-        site: &Site,
-        text: &str,
-    ) -> Result<(Graph, Term)> {
-        let mut graph = Graph::parse(parent)?;
-        graph.select(&site.declaration)?;
-        let (binders, original) = location(&graph, site)?;
-        let request = Request {
-            target: graph.target_id(),
-            binders,
-            original,
-            expected: original,
-            dependencies: vec![],
-            reply: Some(text),
-        };
-        match self.call(parent, &[request])?.remove(0) {
-            Response::Parsed { term, .. } => Ok((graph, decode(term)?)),
-            Response::Error { error } if scope_error(&error, text) => Err(OutOfScope(error).into()),
-            Response::Error { error } => Err(Invalid(error).into()),
+            Answer::Invalid(error) => Ok(Edited::Invalid(error)),
+            Answer::OutOfScope(error) => Ok(Edited::OutOfScope(error)),
+            Answer::Unchanged(()) => Ok(Edited::Unchanged),
+            _ => Err("expected Lean export".into()),
         }
     }
-}
 
-/// An unknown name is out of scope, including one a literal needs. A missing
-/// coercion class that the reply did not write, such as `CoeFun` for an
-/// applied non-function, means that the reply is ill-typed instead.
-fn scope_error(message: &str, reply: &str) -> bool {
-    let text = message.to_ascii_lowercase();
-    let unknown = [
-        "unknown identifier",
-        "unknown constant",
-        "unknown universe",
-        "out of scope",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix));
-    let name = message
-        .lines()
-        .next()
-        .and_then(|line| line.split('`').skip(1).find(|part| !part.is_empty()));
-    unknown && !name.is_some_and(|name| name.starts_with("Coe") && !reply.contains(name))
-}
-
-/// A reply that did not elaborate to a supported expression.
-#[derive(Debug)]
-pub struct Invalid(pub String);
-
-impl std::fmt::Display for Invalid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for Invalid {}
-
-// Both stacks are local to one reply. There is no instruction for referring
-// to an export row or for sharing subtrees across scope boundaries.
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Node {
-    Zero,
-    Succ,
-    Max,
-    IMax,
-    Param(Name),
-    Bvar(u64),
-    Sort,
-    Const(Name, usize),
-    App,
-    Lam(BinderInfo),
-    Pi(BinderInfo),
-    Let(bool),
-    Nat(String),
-    Str(String),
-    Proj(Name, u64),
-}
-
-fn pop<T>(stack: &mut Vec<T>) -> Result<T> {
-    stack
-        .pop()
-        .ok_or_else(|| "incomplete Lean expression".into())
-}
-
-fn decode(nodes: Vec<Node>) -> Result<Term> {
-    let mut terms = Vec::new();
-    let mut levels = Vec::new();
-    for node in nodes {
-        let term = match node {
-            Node::Zero => {
-                levels.push(Level::Zero);
-                continue;
-            }
-            Node::Param(n) => {
-                levels.push(Level::Param(n));
-                continue;
-            }
-            Node::Succ => {
-                let u = pop(&mut levels)?;
-                levels.push(u.succ());
-                continue;
-            }
-            Node::Max | Node::IMax => {
-                let b = Box::new(pop(&mut levels)?);
-                let a = Box::new(pop(&mut levels)?);
-                levels.push(if matches!(node, Node::Max) {
-                    Level::Max(a, b)
-                } else {
-                    Level::IMax(a, b)
-                });
-                continue;
-            }
-            Node::Bvar(i) => Term::Bvar(i),
-            Node::Sort => Term::Sort(pop(&mut levels)?),
-            Node::Const(n, k) => {
-                let at = levels
-                    .len()
-                    .checked_sub(k)
-                    .ok_or("missing universe levels")?;
-                Term::Const(n, levels.split_off(at))
-            }
-            Node::App => {
-                let a = pop(&mut terms)?;
-                Term::app(pop(&mut terms)?, a)
-            }
-            Node::Lam(info) | Node::Pi(info) => {
-                let binder = Binder {
-                    name: Name::default(),
-                    info,
-                    body: Box::new(pop(&mut terms)?),
-                    ty: Box::new(pop(&mut terms)?),
-                };
-                if matches!(node, Node::Lam(_)) {
-                    Term::Lam(binder)
-                } else {
-                    Term::Pi(binder)
-                }
-            }
-            Node::Let(nondep) => Term::Let(Let {
-                name: Name::default(),
-                nondep,
-                body: Box::new(pop(&mut terms)?),
-                value: Box::new(pop(&mut terms)?),
-                ty: Box::new(pop(&mut terms)?),
+    pub fn export(&mut self, source: &Source) -> Result<Export> {
+        match self.produce(Recipe::Source(source.clone())) {
+            Ok(Edited::Export(bytes)) => Ok(Export {
+                sha256: sha256(&bytes),
+                bytes,
             }),
-            Node::Nat(n) => Term::Nat(n),
-            Node::Str(s) => Term::Str(s),
-            Node::Proj(n, i) => Term::Proj(n, i, Box::new(pop(&mut terms)?)),
+            Err(error) => Err(format!("{}.lean: {error}", source.name).into()),
+            Ok(_) => Err(format!("{}.lean: expected a source export", source.name).into()),
+        }
+    }
+
+    pub(crate) fn inspect(&mut self) -> Result<Sites> {
+        let Answer::Sites(sites) = self.query(Query::Inspect(()))? else {
+            return Err("expected Lean sites".into());
         };
-        terms.push(term);
+        Ok(sites)
     }
-    if !levels.is_empty() || terms.len() != 1 {
-        return Err("invalid Lean expression".into());
+
+    pub(crate) fn remember(&mut self, hash: &str) -> Result<()> {
+        let recipe = self.pending.take().ok_or("no pending Lean export")?;
+        let Answer::Remembered(()) = self.query(Query::Remember(hash))? else {
+            return Err("expected Lean to retain the export".into());
+        };
+        self.recipes.insert(hash.to_owned(), recipe);
+        self.loaded.insert(hash.to_owned());
+        Ok(())
     }
-    pop(&mut terms)
+
+    fn restore(&mut self, hash: &str) -> Result<()> {
+        let mut missing = Vec::new();
+        let mut parent = hash;
+        while !self.loaded.contains(parent) {
+            missing.push(parent.to_owned());
+            match self.recipes.get(parent).ok_or("unknown Lean parent")? {
+                Recipe::Source(_) => break,
+                Recipe::Edit(edit) => parent = &edit.parent,
+            }
+        }
+        for id in missing.into_iter().rev() {
+            let Edited::Export(bytes) = self.produce(self.recipes[&id].clone())? else {
+                return Err(format!("could not restore Lean parent {id}").into());
+            };
+            if sha256(&bytes) != id {
+                return Err(format!("restored Lean parent {id} differs from the original").into());
+            }
+            self.remember(&id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn edit(&mut self, parent: &str, site: &Site, reply: &str) -> Result<Edited> {
+        self.restore(parent)?;
+        self.produce(Recipe::Edit(Edit {
+            parent: parent.to_owned(),
+            site: site.clone(),
+            reply: reply.to_owned(),
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
-    use crate::export::{Step, tests::identity};
+
+    fn stub(body: &str) -> (TempDir, PathBuf) {
+        let tools = tempfile::tempdir().unwrap();
+        let lean = tools.path().join("lean");
+        fs::write(&lean, body).unwrap();
+        fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
+        (tools, lean)
+    }
 
     #[test]
     fn timed_out_worker_is_reaped_before_another_query() {
-        use std::os::unix::fs::PermissionsExt;
-        let tools = tempfile::tempdir().unwrap();
-        let lean = tools.path().join("lean");
-        fs::write(
-            &lean,
+        let (_tools, lean) = stub(
             r#"#!/bin/sh
 if [ "$1" = -o ]; then exit 0; fi
 read -r request
@@ -539,140 +347,88 @@ if [ ! -f started ]; then
     touch started
     exec sleep 10
 fi
-echo '{"results":[]}'
+echo '{"sites":{"targets":0,"sites":0,"eligible":[]}}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let mut frontend = Frontend::new(&lean, Duration::from_secs(3)).unwrap();
         frontend.timeout = Duration::from_millis(500);
-        let err = frontend.query(Query::Sites(&[])).err().unwrap();
+        let err = frontend.query(Query::Inspect(())).err().unwrap();
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(frontend.worker.is_none());
         frontend.timeout = Duration::from_secs(3);
         assert!(
-            matches!(frontend.query(Query::Sites(&[])).unwrap(), Answer::Results(r) if r.is_empty())
+            matches!(frontend.query(Query::Inspect(())).unwrap(), Answer::Sites(s) if s.eligible.is_empty())
         );
     }
 
-    #[test]
-    fn requests_fill_batches_without_splitting_a_target() {
-        assert_eq!(batches([128; 9]), [0..512, 512..1024, 1024..1152]);
-        assert_eq!(batches([128, 127, 128, 120, 10, 128]), [0..503, 503..641]);
-        assert!(batches([]).is_empty());
+    /// Exports are the source text followed by each reply. The reply `crash`
+    /// ends the worker, and a `salt` file changes later source exports.
+    const REPLAYING: &str = r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+if sys.argv[1] == "-o":
+    sys.exit(0)
+log = Path("requests").open("a")
+print("start", file=log, flush=True)
+current, retained = None, {}
+for line in sys.stdin:
+    (operation, argument), = json.loads(line).items()
+    print(operation, argument.get("reply", "") if operation == "edit" else "", file=log, flush=True)
+    if operation == "source":
+        salt = Path("salt")
+        current = argument["text"] + (salt.read_text() if salt.exists() else "")
+    elif operation == "edit":
+        if argument["reply"] == "crash":
+            sys.exit(1)
+        current = retained[argument["parent"]] + " " + argument["reply"]
+    if operation == "remember":
+        retained[argument] = current
+        print(json.dumps({"remembered": None}), flush=True)
+    else:
+        Path("input.ndjson").write_text(current)
+        print(json.dumps({"exported": None}), flush=True)
+"#;
+
+    fn exported(edited: Edited) -> Vec<u8> {
+        let Edited::Export(bytes) = edited else {
+            panic!("expected an export");
+        };
+        bytes
     }
 
     #[test]
-    fn unknown_names_are_out_of_scope_unless_lean_inserted_a_coercion() {
-        for (message, reply) in [
-            ("Unknown constant `Nat`", "@Quot.mk.{u} (nat_lit 0)"),
-            ("unknown universe level ``u`", "@Bool.true.{u}"),
-            (
-                "Unknown identifier `«Prop».impredicative.elim`",
-                "@Prop.impredicative.elim",
-            ),
-            ("Unknown constant `CoeFun.coe`", "@CoeFun.coe x1"),
-            ("out of scope", "x1"),
-        ] {
-            assert!(scope_error(message, reply), "{message}");
-        }
-        for (message, reply) in [
-            ("Unknown constant `CoeFun`", "x1 x2"),
-            ("Unknown constant `CoeSort`", "fun (y : x1) => y"),
-            ("Application type mismatch: The argument", "x1 x1"),
-        ] {
-            assert!(!scope_error(message, reply), "{message}");
-        }
-    }
-
-    #[test]
-    fn a_path_supplies_only_binders_around_the_selected_child() {
-        let graph = identity();
+    fn a_restarted_worker_replays_and_verifies_the_parents_of_an_edit() {
+        let (_tools, lean) = stub(REPLAYING);
+        let mut frontend = Frontend::new(&lean, Duration::from_secs(5)).unwrap();
+        let source = Source {
+            name: "a".into(),
+            text: "def a := 1".into(),
+            sha256: String::new(),
+        };
+        let seed = frontend.export(&source).unwrap().sha256;
+        frontend.remember(&seed).unwrap();
         let site = Site {
-            declaration: Name::default(),
-            path: vec![Step::LamBody, Step::LamType],
-            depth: 1,
-            ty: Term::Row(0),
+            declaration: "a".into(),
+            root: Root::Value,
+            path: vec![],
+            depth: 0,
         };
-        assert_eq!(location(&graph, &site).unwrap(), (vec![6], 1));
-        assert!(location(&graph, &Site { depth: 2, ..site }).is_err());
-    }
+        let child = sha256(&exported(frontend.edit(&seed, &site, "b").unwrap()));
+        frontend.remember(&child).unwrap();
+        assert!(frontend.edit(&child, &site, "crash").is_err());
+        let grandchild = exported(frontend.edit(&child, &site, "c").unwrap());
+        assert_eq!(grandchild, b"def a := 1 b c");
+        let requests = fs::read_to_string(frontend.dir.path().join("requests")).unwrap();
+        let replay = "start\nsource \nremember \nedit b\nremember \n";
+        assert_eq!(requests, format!("{replay}edit crash\n{replay}edit c\n"));
 
-    #[test]
-    fn decode_eta_expansion_orders_universes_and_binders() {
-        let input = r#"[{"param":[{"Str":"u"}]},{"param":[{"Str":"v"}]},
-        {"const":[[{"Str":"PSigma"}],2]},{"bvar":1},"app",
-        {"bvar":1},{"bvar":1},{"bvar":0},"app",{"lam":"default"},"app"]"#;
-        let levels = ["u", "v"].map(|n| Level::Param(Name::new(&[n])));
-        let head = Term::Const(Name::new(&["PSigma"]), levels.into());
-        let lambda = Term::Lam(Binder {
-            name: Name::default(),
-            info: BinderInfo::Default,
-            ty: Box::new(Term::Bvar(1)),
-            body: Box::new(Term::app(Term::Bvar(1), Term::Bvar(0))),
-        });
-        assert_eq!(
-            decode(serde_json::from_str(input).unwrap()).unwrap(),
-            Term::app(Term::app(head, Term::Bvar(1)), lambda)
+        // A parent that no longer reproduces its bytes is an error.
+        assert!(frontend.edit(&child, &site, "crash").is_err());
+        fs::write(frontend.dir.path().join("salt"), "!").unwrap();
+        let error = frontend.edit(&child, &site, "c").err().unwrap();
+        assert!(
+            error.to_string().contains("differs from the original"),
+            "{error}"
         );
-    }
-
-    #[test]
-    fn decode_keeps_let_order_flags_and_unreduced_levels() {
-        use Node::*;
-        let t = decode(vec![
-            Zero,
-            Succ,
-            Zero,
-            IMax,
-            Sort,
-            Nat("42".into()),
-            Bvar(0),
-            Let(true),
-        ])
-        .unwrap();
-        let Term::Let(l) = t else {
-            panic!("expected let")
-        };
-        assert!(l.nondep);
-        assert_eq!(
-            *l.ty,
-            Term::Sort(Level::IMax(Box::new(Level::one()), Box::new(Level::Zero)))
-        );
-        assert_eq!(*l.value, Term::Nat("42".into()));
-        assert_eq!(*l.body, Term::Bvar(0));
-    }
-
-    #[test]
-    fn decode_rejects_missing_or_extra_children_and_row_references() {
-        use Node::*;
-        for nodes in [
-            vec![],
-            vec![Zero, Bvar(0)],
-            vec![App],
-            vec![Bvar(1), Bvar(2)],
-            vec![Zero, Const(Name::new(&["PSigma"]), 2)],
-        ] {
-            assert!(decode(nodes).is_err());
-        }
-        assert!(serde_json::from_str::<Node>("1").is_err());
-    }
-
-    #[test]
-    fn long_application_spines_do_not_nest_the_wire_format() {
-        let mut nodes = vec![Node::Bvar(0)];
-        for _ in 0..200 {
-            nodes.extend([Node::Bvar(1), Node::App]);
-        }
-        let t = decode(nodes).unwrap();
-        let mut f = &t;
-        for _ in 0..200 {
-            let Term::App(fun, arg) = f else {
-                panic!("missing application")
-            };
-            assert_eq!(**arg, Term::Bvar(1));
-            f = fun;
-        }
-        assert_eq!(*f, Term::Bvar(0));
     }
 }

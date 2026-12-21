@@ -39,15 +39,13 @@ use crate::{
     arms::{Arm, Intent},
     checkers::{Checked, Checkers, Comparison, Verdict},
     coverage::Tools,
-    export::Graph,
-    lean::{Export, Frontend},
-    model::{Counts, Parents},
-    mutator::{Attempt, Disposition, Journal, Local, write_back},
+    lean::{Export, Frontend, Site},
+    model::Parents,
+    mutator::{Attempt, Disposition, Journal, Local, edit},
     ollama::{Ollama, Reply, Sampling},
     seed::{self, Source},
     sha256,
     summary::{Known, Lead, Summary},
-    typing::{Site, targets},
 };
 
 /// Campaign settings serialized into `run.json`. The run directory is implicit
@@ -155,7 +153,7 @@ pub fn run_with_model(
     };
     let output = &config.output;
     let record = RunRecord {
-        schema_version: 3,
+        schema_version: 4,
         config,
         seed_revision: candidates.revision.as_deref(),
         control_revision: controls.revision.as_deref(),
@@ -205,7 +203,6 @@ pub fn run_with_model(
     let journal = Rc::new(RefCell::new(Journal::create(
         &output.join("attempts.jsonl"),
     )?));
-    let current = journal.clone();
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
         test: Box::new(move |checked, input| {
@@ -218,21 +215,10 @@ pub fn run_with_model(
             {
                 return Ok(false);
             }
-            let mut graph = Graph::parse(input.as_ref())?;
             let mut parents = admission.borrow_mut();
-            let journal = current.borrow();
-            let parent = journal
-                .pending_parent()
-                .ok_or("missing parent for admission")?;
-            let roots = parents
-                .entries
-                .get(parent)
-                .ok_or("unknown parent for admission")?
-                .roots
-                .clone();
-            let targets = targets(&mut graph, &roots)?;
             let hash = sha256(input.as_ref());
-            let eligible = parents.prepare(hash.clone(), roots, graph, targets)?;
+            let sites = parents.frontend.inspect()?;
+            let eligible = parents.admit(&hash, sites.eligible)?;
             if eligible.sites == 0 {
                 return Ok(false);
             }
@@ -305,15 +291,9 @@ pub fn run_with_model(
     });
     write_json(&output.join("leads.json"), &leads)?;
     rechecks?;
-    let mut exports = HashMap::new();
-    for id in state.corpus().ids() {
-        let input = state.corpus().cloned_input_for_id(id)?;
-        exports.insert(sha256(input.as_ref()), input.as_ref().to_vec());
-    }
     let floor = trivial_floor(
         journal.attempts(),
         &mut prepared.borrow_mut(),
-        &exports,
         &executor,
         output,
         &baseline,
@@ -373,7 +353,6 @@ struct FloorSite<'a> {
 fn trivial_floor(
     attempts: &[Attempt],
     parents: &mut Parents,
-    exports: &HashMap<String, Vec<u8>>,
     executor: &Kernels,
     output: &Path,
     baseline: &BTreeSet<u32>,
@@ -387,19 +366,10 @@ fn trivial_floor(
         {
             continue;
         }
-        let parent = exports
-            .get(&attempt.parent)
-            .ok_or("a visited parent is missing from the corpus")?;
         let original = &parents
             .entries
             .get(&attempt.parent)
-            .and_then(|parent| {
-                parent
-                    .targets
-                    .iter()
-                    .find(|sites| sites[0].site.declaration == attempt.site.declaration)
-            })
-            .and_then(|sites| sites.iter().find(|p| p.site == attempt.site))
+            .and_then(|targets| targets.iter().flatten().find(|p| p.site == attempt.site))
             .ok_or("a visited site was not prepared")?
             .original;
         let mut site = FloorSite {
@@ -411,33 +381,29 @@ fn trivial_floor(
             mutant: None,
             checked: None,
         };
-        match parents
-            .frontend
-            .read_for_edit(parent, &attempt.site, &site.reply)
-        {
-            Err(error) => {
-                site.disposition = Disposition::unread(&*error);
-                site.error = Some(error.to_string());
+        match edit(
+            &mut parents.frontend,
+            &attempt.parent,
+            &attempt.site,
+            &site.reply,
+        ) {
+            Err((disposition, error)) => {
+                site.disposition = disposition;
+                site.error = error;
             }
-            Ok((graph, term)) => match write_back(graph, &term, &attempt.site)? {
-                Err(refused) => {
-                    site.disposition = refused.disposition;
-                    site.error = refused.error;
+            Ok(bytes) => {
+                let hash = sha256(&bytes);
+                fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
+                let checked = executor.check(&bytes, &attempt.parent)?;
+                require_checker_setup(&checked, "while checking the trivial floor")?;
+                if checked.official.verdict == Verdict::Accepted
+                    && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
+                {
+                    regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
                 }
-                Ok(bytes) => {
-                    let hash = sha256(&bytes);
-                    fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
-                    let checked = executor.check(&bytes, &attempt.parent)?;
-                    require_checker_setup(&checked, "while checking the trivial floor")?;
-                    if checked.official.verdict == Verdict::Accepted
-                        && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
-                    {
-                        regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
-                    }
-                    site.mutant = Some(hash);
-                    site.checked = Some(checked);
-                }
-            },
+                site.mutant = Some(hash);
+                site.checked = Some(checked);
+            }
         }
         sites.push(site);
     }
@@ -561,35 +527,6 @@ fn validate_checkers(
     Ok(())
 }
 
-/// Why a candidate was skipped before or after checking.
-#[derive(Serialize)]
-#[serde(tag = "reason", content = "detail", rename_all = "snake_case")]
-enum Skipped {
-    Duplicate,
-    ParseError(String),
-    NoValueDeclaration,
-    TraversalError(String),
-    NoFaithfulSites,
-}
-
-fn inspect_seed(
-    seed: &Export,
-    seen: &mut HashSet<String>,
-) -> std::result::Result<(Graph, Vec<Vec<Site>>), Skipped> {
-    if !seen.insert(seed.sha256.clone()) {
-        return Err(Skipped::Duplicate);
-    }
-    let mut graph = Graph::editable(&seed.bytes)
-        .map_err(|e| Skipped::ParseError(e.to_string()))?
-        .ok_or(Skipped::NoValueDeclaration)?;
-    let targets =
-        targets(&mut graph, &seed.roots).map_err(|e| Skipped::TraversalError(e.to_string()))?;
-    if targets.is_empty() {
-        return Err(Skipped::NoValueDeclaration);
-    }
-    Ok((graph, targets))
-}
-
 /// The comparison checkers that accepted each corpus entry, by SHA-256: the
 /// ones that check the entry's mutants.
 type Compared = HashMap<String, BTreeSet<Comparison>>;
@@ -611,45 +548,36 @@ fn calibrate_seeds(
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
     for source in candidates {
         let seed = export_source(&mut parents.frontend, &source, log)?;
-        let mut eligible = None;
-        let (declarations, walked, checked, skipped) = match inspect_seed(&seed, &mut seen) {
-            Ok((graph, targets)) => {
-                let declarations = targets.len();
-                let counts = Counts::of(&targets);
-                let checked = checkers.check(&seed.bytes, &work, &all)?;
-                // A setup error stops the run below, so it admits nothing.
-                let set_up = checked.verdicts().all(|(_, v)| v != Verdict::SetupError);
-                if set_up && checked.official.verdict == Verdict::Accepted {
-                    eligible = Some(parents.prepare(
-                        seed.sha256.clone(),
-                        Rc::new(seed.roots.clone()),
-                        graph,
-                        targets,
-                    )?);
-                }
-                let skipped = eligible
-                    .is_some_and(|n| n.sites == 0)
-                    .then_some(Skipped::NoFaithfulSites);
-                (Some(declarations), counts, Some(checked), skipped)
-            }
-            Err(reason) => (None, Counts::default(), None, Some(reason)),
-        };
-        let admitted = eligible.is_some_and(|n| n.sites > 0);
-        log.push(json!({
-            "name": source.name,
-            "source_sha256": source.sha256,
-            "sha256": seed.sha256,
-            "value_declarations": declarations,
-            "targets": walked.targets,
-            "eligible_targets": eligible.map(|n| n.targets),
-            "sites": walked.sites,
-            "eligible_sites": eligible.map(|n| n.sites),
-            "skipped": skipped,
-            "checked": checked,
-            "admitted": admitted,
-        }));
-        let Some(checked) = checked else { continue };
-        require_checker_setup(&checked, format_args!("on seed {}", source.name))?;
+        if !seen.insert(seed.sha256.clone()) {
+            log.push(json!({
+                "name": source.name, "source_sha256": source.sha256, "sha256": seed.sha256,
+                "skipped": {"reason": "duplicate"}, "admitted": false, "checked": null,
+            }));
+            continue;
+        }
+        let checked = checkers.check(&seed.bytes, &work, &all)?;
+        let mut row = json!({
+            "name": source.name, "source_sha256": source.sha256, "sha256": seed.sha256,
+            "checked": checked, "admitted": false,
+        });
+        let setup = require_checker_setup(&checked, format_args!("on seed {}", source.name));
+        if setup.is_err() || checked.official.verdict != Verdict::Accepted {
+            log.push(row);
+            setup?;
+            continue;
+        }
+        let sites = parents.frontend.inspect()?;
+        let eligible = parents.admit(&seed.sha256, sites.eligible)?;
+        let admitted = eligible.sites > 0;
+        row["targets"] = json!(sites.targets);
+        row["sites"] = json!(sites.sites);
+        row["eligible_targets"] = json!(eligible.targets);
+        row["eligible_sites"] = json!(eligible.sites);
+        row["admitted"] = json!(admitted);
+        if !admitted {
+            row["skipped"] = json!({"reason": "no_eligible_sites"});
+        }
+        log.push(row);
         if admitted {
             compared.insert(seed.sha256.clone(), checked.accepted_by());
             if let Some(coverage) = checked.coverage {

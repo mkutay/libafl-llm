@@ -4,15 +4,9 @@
 use crate::{
     Result,
     arms::{Arm, Intent},
-    export::Graph,
     lean::{Frontend, Prepared},
-    term::Name,
-    typing::Site,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Counts {
@@ -29,35 +23,18 @@ impl Counts {
     }
 }
 
-pub(crate) struct Parent {
-    pub(crate) roots: Rc<HashSet<Name>>,
-    pub(crate) targets: Vec<Vec<Prepared>>,
-}
-
 /// Prepare each parent once, before admitting it to the scheduler.
 pub(crate) struct Parents {
     pub(crate) frontend: Frontend,
-    pub(crate) entries: HashMap<String, Parent>,
+    pub(crate) entries: HashMap<String, Vec<Vec<Prepared>>>,
 }
 
 impl Parents {
-    pub(crate) fn prepare(
-        &mut self,
-        hash: String,
-        roots: Rc<HashSet<Name>>,
-        graph: Graph,
-        targets: Vec<Vec<Site>>,
-    ) -> Result<Counts> {
-        let eligible = self.frontend.prepare(graph, targets)?;
+    pub(crate) fn admit(&mut self, hash: &str, eligible: Vec<Vec<Prepared>>) -> Result<Counts> {
         let counts = Counts::of(&eligible);
-        if !eligible.is_empty() {
-            self.entries.insert(
-                hash,
-                Parent {
-                    roots,
-                    targets: eligible,
-                },
-            );
+        if counts.sites > 0 {
+            self.frontend.remember(hash)?;
+            self.entries.insert(hash.to_owned(), eligible);
         }
         Ok(counts)
     }
@@ -88,11 +65,9 @@ fn goal(intent: Intent) -> &'static str {
     }
 }
 
-/// The environment holds only the export's declarations, so notation and
-/// numerals that need other declarations do not elaborate. Replies copy the
-/// examples, so these name no universe variable and no constant but `Eq`.
-/// Lean infers a `let`'s type from its value, so `minimal`, which sees no
-/// types, can still write one.
+/// Replies copy the examples, so these name no universe variable and no
+/// constant but `Eq`. Lean infers a `let`'s type from its value, so `minimal`,
+/// which sees no types, can still write one.
 const SYNTAX: &str = "\
     -- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, constants with their universe levels such as `@Eq.refl.{1}` and projections such as `p.1`.\n\
     -- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.\n\
@@ -100,18 +75,15 @@ const SYNTAX: &str = "\
 
 /// The universe and local variables in scope, declared as typed declares
 /// them but without types.
-fn names(universes: &[String], depth: u32) -> String {
+fn names(universes: &[String], locals: &[String]) -> String {
     let declared = match universes {
         [] => String::new(),
         names => format!("universe {}\n", names.join(" ")),
     };
-    let locals = match depth {
-        0 => String::new(),
-        1 => "-- x1 is in scope.\n".into(),
-        n => {
-            let locals = (1..n).map(|i| format!("x{i}")).collect::<Vec<_>>();
-            format!("-- {} and x{n} are in scope.\n", locals.join(", "))
-        }
+    let locals = match locals {
+        [] => String::new(),
+        [local] => format!("-- {local} is in scope.\n"),
+        [init @ .., last] => format!("-- {} and {last} are in scope.\n", init.join(", ")),
     };
     declared + &locals
 }
@@ -139,7 +111,7 @@ pub fn term_text(reply: &str) -> &str {
 
 pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
     let scope = match arm {
-        Arm::Minimal => names(&prepared.universes, prepared.site.depth),
+        Arm::Minimal => names(&prepared.universes, &prepared.locals),
         Arm::Typed => prepared.context.clone(),
     };
     let rhs = prepared.original.replace('\n', "\n  ");
@@ -152,12 +124,13 @@ pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{term::Term, typing::Site};
+    use crate::lean::{Root, Site};
 
     #[test]
     fn paired_fragments_share_only_the_task_and_original() {
         let prepared = Prepared {
-            site: Site { declaration: Default::default(), depth: 2, path: vec![], ty: Term::Row(0) },
+            site: Site { declaration: "example".into(), root: Root::Value, depth: 2, path: vec![] },
+            locals: vec!["x1".into(), "x2".into()],
             original: "@PSigma.{u, v} x1 x2".into(),
             universes: vec!["u".into(), "v".into()],
             context: "universe u v\nvariable (x1 : Sort u) (x2 : x1 → Sort v)\n\n-- Expected type of the replacement\n#check (Sort (max (max 1 u) v))\n\n".into(),
@@ -209,12 +182,16 @@ mod tests {
 
     #[test]
     fn minimal_discloses_only_the_names_in_scope() {
-        assert_eq!(names(&[], 0), "");
-        assert_eq!(names(&[], 1), "-- x1 is in scope.\n");
-        assert_eq!(names(&[], 3), "-- x1, x2 and x3 are in scope.\n");
-        assert_eq!(names(&["u_1".into()], 0), "universe u_1\n");
+        let locals = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&[], &[]), "");
+        assert_eq!(names(&[], &locals(&["x1"])), "-- x1 is in scope.\n");
         assert_eq!(
-            names(&["u".into(), "v".into()], 1),
+            names(&[], &locals(&["x1", "x2", "x4"])),
+            "-- x1, x2 and x4 are in scope.\n"
+        );
+        assert_eq!(names(&["u_1".into()], &[]), "universe u_1\n");
+        assert_eq!(
+            names(&["u".into(), "v".into()], &locals(&["x1"])),
             "universe u v\n-- x1 is in scope.\n"
         );
     }

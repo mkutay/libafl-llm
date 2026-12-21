@@ -16,13 +16,13 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 ## How it works
 
 1. **Load and check the sources.** A persistent Lean worker elaborates each file independently. It reuses imported environments across files with the same header. `LeanExport.Basic` exports local declarations with their transitive dependencies. Negative controls and a malformed export test the checkers. A seed joins the corpus only if the official kernel accepts the export and at least one site survives a Lean round trip. Comparison checkers can decline a seed.
-2. **Choose a declaration and a site.** The worker reports the names defined in the file. Imported dependencies are excluded from selection, including after corpus growth. For each local value declaration, we replay preceding declarations, print candidate subterms in scope and read them back. Both arms draw a declaration uniformly from those with at least one faithful site, then a site uniformly from that declaration.
-3. **Ask and apply.** The model sees a Lean example with the edit goal in a comment, then returns one term. We elaborate it in the original scope, including local definitions, without giving Lean an expected type hint. Lean's `Init` library is loaded, so numerals, operators and `if` elaborate as in ordinary Lean. The result must use only variables, constants and universes in scope: the constants declared before the edited declaration, its universe parameters and the binders around the site. A reply whose notation needs an `Init` constant that the export lacks, such as `ite` for `if`, is out of scope. Invalid, out-of-scope, unchanged and duplicate replies are recorded but not checked. We copy the branch leading to the chosen site so other uses of shared terms stay unchanged. The edited declaration keeps its place among the declarations, so the checkers also check every later declaration against its new value. Rows keep their ids: the new rows and the edited declaration follow every existing row, and the later declarations follow them.
+2. **Choose a declaration and a site.** The worker walks the type and value of each declaration that the file defines, under the binders in scope. A subterm is a site if Lean knows or can infer its type, and it is eligible if Lean prints it and reads it back unchanged. Imported declarations are never edited, including after corpus growth. Both arms draw a declaration uniformly from those with at least one eligible site, then a site uniformly from that declaration.
+3. **Ask and apply.** The model sees a Lean example with the edit goal in a comment, then returns one term. The worker elaborates it at the site, without the site's expected type, in the environment where the edited declaration starts: the file's imports, the declarations before it, its universe parameters and the binders around the site. Any Lean term can work, including `Init`'s notation and `match`. A tactic block needs a type ascription, because the reply has no expected type. A reply that names anything outside that scope is out of scope. Invalid, out-of-scope, unchanged and duplicate replies are recorded but not checked. The worker replaces the subterm in place and copies the nodes on the path to it, so other uses of shared terms stay unchanged. Auxiliary declarations that elaboration creates, such as a matcher, go before the edited declaration. The edited declaration keeps its place, so the checkers also check every later declaration against the edit.
 4. **Check and record.** The official kernel and every comparison checker that accepted the parent check identical bytes. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. Disagreements, timeouts, signals, parse panics and unexplained outcomes become leads, which we check twice more.
 
 ### What the model sees
 
-For example, this is the complete `minimal` prompt for the `same` intent at a site in `PSigma.snd`.
+For example, this is the complete `minimal` prompt for the `same` intent at the site `motive N.zero` in the type of `nRec` from [070_nRec](seeds/tutorial/070_nRec.lean). The worker names the binders around a site `x1`, `x2` and so on. The syntax comment asks for core Lean, although replies can also use `Init`'s notation.
 
 ```lean
 -- You are testing the Lean 4 kernel's type checker.
@@ -33,25 +33,24 @@ For example, this is the complete `minimal` prompt for the `same` intent at a si
 -- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.
 -- Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.
 
-universe u v
--- x1 and x2 are in scope.
+universe u
+-- x1 is in scope.
 example :=
-  @PSigma.{u, v} x1 x2
+  x1 N.zero
 ```
 
 The `typed` prompt replaces the two scope lines with the following Lean declarations and checks.
 
 ```lean
 section
-  universe u v
-  #check (@PSigma.{u, v} : {α : Sort u} → (β : α → Sort v) → Sort (max (max 1 u) v))
+  #check (@N.zero : N)
 end
 
-universe u v
-variable (x1 : Sort u) (x2 : x1 → Sort v)
+universe u
+variable {x1 : N → Sort u}
 
 -- Expected type of the replacement
-#check (Sort (max (max 1 u) v))
+#check (Sort u)
 ```
 
 ### Measures
@@ -168,8 +167,8 @@ Keep the local `runs/.vast/` directory until `down` confirms removal. If creatio
 
 ## Limits
 
-- **Where edits can go.** We edit values of safe, non-internal `def`, `thm` and `opaque` declarations from the source, including generated declarations. We inspect at most 128 sites per declaration. Types come from annotations, visible function domains and limited inference. Definitions are not unfolded, so some subterms have no site. We skip terms that are too large or that Lean cannot print and read back unchanged. The limits are 1,200 bytes per term, 600 per expected type and 400 per binder or dependency type.
-- **What Lean accepts.** The helper supports core terms such as applications, lambdas, dependent functions, lets, projections, sorts and literals, and `Init`'s operators, `if`, anonymous constructors, `show` and type ascriptions. A numeric projection such as `x.1` on a structure is the projection function if the export declares it before the edited declaration, and otherwise the primitive projection. It does not support commands, tactics, `do`, `match` or `let rec`. Elaboration may insert instances or coercions that the reply does not name; if the export does not declare one before the edited declaration, the reply is out of scope. If a file shadows an `Init` target or changes an `Init` definition, the worker falls back to replaying the export prefix alone. Unsolved `_` holes are invalid. Prompts do not list every available constant, and binder names are omitted.
+- **Where edits can go.** We edit the types and values of the safe, non-internal definitions, theorems, opaque constants and axioms that the file declares, including generated ones such as `casesOn` and `brecOn`. We do not edit inductive types or constructors, because each also determines a recursor that an edit would leave stale. A site's type comes from its context, such as the declaration's type, a `let`'s type or a function's domain, or else from Lean's type inference. In each type and value, we visit at most 2,048 subterms and keep at most 128 eligible sites. The limits are 1,200 bytes per term, 600 per expected type and 400 per binder or dependency type. The `typed` prompt lists at most 12 constants.
+- **What Lean accepts.** Replies elaborate as ordinary Lean terms. Unsolved `_` holes, `sorry`, elaboration errors, running out of Lean's default heartbeats and recursion deeper than 1,024 levels make a reply invalid. Unknown identifiers, constants and universes are out of scope. Replies cannot use instances or notation that the file declares: Lean keeps their state outside the kernel environment, and the worker keeps only the kernel environment, which does hold structures and their projections.
 - **What coverage means.** We measure only the official kernel. Coverage includes kernel code reached while reading exports; a rejected run stops at the rejected declaration. Timed-out runs have no complete profile and do not count.
-- **Process limits.** Checkers have a 10-second deadline by default (`--timeout-ms`). Lean's helper has a 60-second deadline. Output size and child processes are not bounded.
+- **Process limits.** Checkers have a 10-second deadline by default (`--timeout-ms`). The Lean worker has a 60-second deadline for each request, such as loading a file or finding its sites. Output size and child processes are not bounded.
 - **How to read results.** Acceptance, rejection, setup or parse errors, unsupported input, panics, signals, timeouts and unknown outcomes are recorded separately. A lead does not prove a kernel bug, and agreement does not prove soundness. Lean 4.36.0 has a known universe-normalisation gap around `imax 1 (u+1)`; con-leche also treats theorem bodies as opaque. Arena’s verdicts describe the original inputs. Mutants have no expected verdict.
