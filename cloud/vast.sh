@@ -66,7 +66,12 @@ listed() {
   vastai show instances --raw 2> /dev/null | py '
 import json, sys
 try:
-    ids = {str(d["id"]) for d in json.load(sys.stdin)}
+    rows = json.load(sys.stdin)
+    if not isinstance(rows, list):
+        sys.exit()
+    ids = {str(d["id"]) for d in rows}
+    if not all(i.isdecimal() for i in ids):
+        sys.exit()
 except (ValueError, KeyError, TypeError):
     sys.exit()
 print("yes" if sys.argv[1] in ids else "no")' "$1"
@@ -76,8 +81,9 @@ print("yes" if sys.argv[1] in ids else "no")' "$1"
 # port 22 to a public port; otherwise Vast's proxy forwards ssh_port.
 address() {
   if [ ! -s "$STATE/address" ]; then
-    local found
-    found=$(vastai show instance "$(instance)" --raw 2> /dev/null | py '
+    local found id
+    id=$(instance) || return 1
+    found=$(vastai show instance "$id" --raw 2> /dev/null | py '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -89,37 +95,38 @@ if mapped and d.get("public_ipaddr"):
     print(d["public_ipaddr"].strip(), mapped[0]["HostPort"])
 elif d.get("ssh_host") and d.get("ssh_port"):
     print(d["ssh_host"], d["ssh_port"])')
-    [ -n "$found" ] || { echo "instance $(instance) has no SSH address yet" >&2; return 1; }
+    [ -n "$found" ] || { echo "instance $id has no SSH address yet" >&2; return 1; }
     echo "$found" > "$STATE/address"
   fi
   cat "$STATE/address"
 }
 
-# The ssh command line for the instance, without the remote command.
+# Keep ssh arguments separate. rsync -e needs a string and doubles embedded quotes.
 rsh() {
   local host port
   read -r host port <<< "$(address)"
   [ -n "$port" ] || return 1
-  echo "ssh -i $KEY -p $port -o UserKnownHostsFile=$STATE/known_hosts -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=20 root@$host"
+  SSH=(ssh -i "$KEY" -p "$port" -o "UserKnownHostsFile=$STATE/known_hosts" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=20)
+  DEST=root@$host
+  printf -v RSH '"%s" ' "${SSH[@]//\"/\"\"}"
 }
 
 # Run one shell command there, in /opt/libafl-llm, in a login shell.
 remote() {
-  local ssh
-  ssh=$(rsh) || return 1
-  $ssh "cd $REMOTE && bash -lc $(printf '%q' "$1")"
+  rsh || return 1
+  "${SSH[@]}" "$DEST" "cd $REMOTE && bash -lc $(printf '%q' "$1")"
 }
 
 copy() { # copy DIRECTION PATH: rsync PATH, relative to libafl-llm/, "up" or "down"
-  local ssh target
-  ssh=$(rsh) || return 1
+  local target
+  rsh || return 1
   target=$(dirname "$2")
   if [ "$1" = up ]; then
-    remote "mkdir -p $(printf '%q' "$target")"
-    rsync -az -e "${ssh% *}" "$2" "${ssh##* }:$REMOTE/$target/"
+    remote "mkdir -p -- $(printf '%q' "$target")"
+    rsync -az -e "$RSH" -- "$2" "$DEST:$REMOTE/$target/"
   else
-    mkdir -p "$target"
-    rsync -az -e "${ssh% *}" "${ssh##* }:$REMOTE/$2" "$target/"
+    mkdir -p -- "$target"
+    rsync -az -e "$RSH" -- "$DEST:$REMOTE/$2" "$target/"
   fi
 }
 
@@ -127,14 +134,14 @@ copy() { # copy DIRECTION PATH: rsync PATH, relative to libafl-llm/, "up" or "do
 # SOURCE, which names the commit and lists uncommitted changes. runs/ and target/
 # there are kept.
 send() {
-  local tree=$STATE/tree ssh
+  local tree=$STATE/tree
+  rsh || return 1
   rm -rf "$tree"
   mkdir -p "$tree"
   git ls-files -z -co --exclude-standard \
     | rsync -a --from0 --files-from=- --ignore-missing-args ./ "$tree/"
   { echo "commit $(git rev-parse HEAD)"; git status --short; git diff HEAD; } > "$tree/SOURCE"
-  ssh=$(rsh) || return 1
-  rsync -az --delete --exclude=/runs/ --exclude=/target/ -e "${ssh% *}" "$tree/" "${ssh##* }:$REMOTE/"
+  rsync -az --delete --exclude=/runs/ --exclude=/target/ -e "$RSH" "$tree/" "$DEST:$REMOTE/"
 }
 
 # Build the copied tree there, with the build's output in runs/build.log there.
@@ -142,9 +149,23 @@ build() {
   echo "instance $(instance): building $(remote 'head -n 1 SOURCE')" >&2
   if ! remote 'mkdir -p runs && cargo build --release --locked > runs/build.log 2>&1'; then
     remote 'tail -n 30 runs/build.log' >&2 || true
-    echo "the build failed; fix it and run cloud/vast.sh sync, or cloud/vast.sh down" >&2
+    echo "the build failed" >&2
+    if [ "$command" = sync ]; then echo "fix it and run cloud/vast.sh sync, or cloud/vast.sh down" >&2; fi
     exit 1
   fi
+}
+
+rollback() {
+  trap '' INT TERM HUP
+  if [ -z "$rented" ]; then
+    echo "no instance ID returned; check https://cloud.vast.ai/instances/ for a possible rental" >&2
+    rmdir "$STATE" 2> /dev/null || true
+    return
+  fi
+  # A signal can arrive between receiving the ID and saving it for a retry.
+  [ -s "$STATE/id" ] || echo "$rented" > "$STATE/id" || true
+  echo "start-up did not finish; destroying instance $rented" >&2
+  down "$rented"
 }
 
 up() {
@@ -152,13 +173,12 @@ up() {
     echo "instance $(cat "$STATE/id") exists; run cloud/vast.sh down first" >&2
     exit 1
   fi
-  local image offer id status
+  local image offer status
   image=$(image)
   if [[ $image == ghcr.io/* && -z ${VAST_LOGIN:-} ]] && ! published "$image"; then
     echo "$image is not public: wait for the tools image workflow, make its package public, or set VAST_LOGIN" >&2
     exit 1
   fi
-  mkdir -p "$STATE"
   offer=$(vastai search offers "$QUERY" -o dph --raw | py '
 import json, sys
 offers = json.load(sys.stdin)
@@ -169,23 +189,33 @@ if offers:
              o.get("cpu_name"), o.get("cpu_cores_effective"), o.get("reliability", 0)), file=sys.stderr)
     print(o["id"])')
   [ -n "$offer" ] || { echo "no offer matches: $QUERY" >&2; exit 1; }
-  id=$(vastai create instance "$offer" --image "$image" --disk "$DISK" --ssh --direct \
+  # Reserve the directory before renting so two starts cannot overwrite one ID.
+  mkdir -p runs
+  mkdir "$STATE" || { echo "check $STATE and https://cloud.vast.ai/instances/ before retrying" >&2; exit 1; }
+  rented=
+  trap rollback EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  # Let create finish reporting the ID even if Ctrl-C reaches the whole group.
+  rented=$(trap '' INT TERM HUP
+    vastai create instance "$offer" --image "$image" --disk "$DISK" --ssh --direct \
     --label libafl-llm ${VAST_LOGIN:+--login "$VAST_LOGIN"} --raw | py '
 import json, sys
 try:
-    print(json.load(sys.stdin).get("new_contract") or "")
-except ValueError:
+    ident = str(json.load(sys.stdin).get("new_contract") or "")
+    if ident.isdecimal():
+        print(ident)
+except (ValueError, AttributeError):
     pass')
-  [ -n "$id" ] || { echo "could not rent offer $offer" >&2; exit 1; }
-  echo "$id" > "$STATE/id"
-  # Billing has started: destroy the instance if this stops before it is ready.
-  trap 'echo "start-up did not finish; destroying instance $id" >&2; down' EXIT
-  echo "instance $id: waiting until it runs" >&2
+  [ -n "$rented" ] || exit 1
+  echo "$rented" > "$STATE/id"
+  echo "instance $rented: waiting until it runs" >&2
   for _ in $(seq 180); do
     status=$(field actual_status)
     case "$status" in
       running) break ;;
-      exited | unknown | offline) echo "instance $id is $status: $(field status_msg)" >&2; exit 1 ;;
+      exited | unknown | offline) echo "instance $rented is $status: $(field status_msg)" >&2; exit 1 ;;
     esac
     sleep 10
   done
@@ -195,8 +225,8 @@ except ValueError:
     sleep 10
   done
   send
-  remote "mkdir -p runs; setsid nohup bash -l cloud/start.sh $(printf '%q' "$image") > runs/start.log 2>&1 < /dev/null &"
-  echo "instance $id: serving Ollama and pulling the model" >&2
+  remote "mkdir -p runs || exit 1; setsid nohup bash -l cloud/start.sh $(printf '%q' "$image") > runs/start.log 2>&1 < /dev/null &"
+  echo "instance $rented: serving Ollama and pulling the model" >&2
   for _ in $(seq 120); do
     remote 'test -f runs/start.done' 2> /dev/null && break
     if remote 'test -f runs/start.failed' 2> /dev/null; then
@@ -206,9 +236,9 @@ except ValueError:
     sleep 10
   done
   remote 'test -f runs/start.done'
-  trap - EXIT
   remote 'cat runs/host.txt'
   build
+  trap - EXIT INT TERM HUP
 }
 
 run() {
@@ -222,7 +252,7 @@ run() {
   mkdir -p runs
   printf '%s\n' "cd $REMOTE" "$*" > "runs/$name.sh"
   copy up "runs/$name.sh"
-  remote "cp SOURCE runs/$name.source && cp runs/host.txt runs/$name.host.txt
+  remote "cp SOURCE runs/$name.source && cp runs/host.txt runs/$name.host.txt || exit 1
 setsid nohup bash -c 'bash -l runs/$name.sh > runs/$name.log 2>&1; echo \$? > runs/$name.exit' > /dev/null 2>&1 < /dev/null &"
   echo "$name: started on instance $(instance); if this stops, resume with cloud/vast.sh wait $name" >&2
   wait_job "$name"
@@ -240,25 +270,31 @@ wait_job() {
   return "$(cat "runs/$name.exit")"
 }
 
+unconfirmed() {
+  echo "instance $1 may still exist and bill: check https://cloud.vast.ai/instances/ and run cloud/vast.sh down again" >&2
+  exit 1
+}
+
 down() {
-  local id
-  id=$(instance)
-  vastai destroy instance "$id" -y
+  local id=$1 present
+  [[ $id =~ ^[0-9]+$ ]] || { echo "invalid instance ID in $STATE/id; check https://cloud.vast.ai/instances/" >&2; exit 1; }
+  if [ "$command" = down ]; then trap 'unconfirmed "$id"' INT TERM HUP; fi
+  vastai destroy instance "$id" -y || true
   for _ in $(seq 30); do
-    if [ "$(listed "$id")" = no ]; then
+    if present=$(listed "$id") && [ "$present" = no ]; then
       rm -rf "$STATE"
       echo "instance $id destroyed" >&2
       return 0
     fi
     sleep 2
   done
-  echo "instance $id may still exist and bill: check https://cloud.vast.ai/instances/ and run cloud/vast.sh down again" >&2
-  exit 1
+  unconfirmed "$id"
 }
 
 # Job names become file names there and here. Functions that rely on set -e are
 # called on their own, since bash ignores set -e in a function called from && or if.
 job() {
+  case ${1:-} in . | .. | .vast) echo "reserved job name: $1" >&2; exit 2 ;; esac
   [[ ${1:-} =~ ^[A-Za-z0-9._-]+$ ]] || { echo "NAME may use only letters, digits, '.', '_' and '-'" >&2; exit 2; }
 }
 
@@ -284,11 +320,11 @@ case "$command" in
     if [ $# -gt 0 ]; then
       remote "$*"
     else
-      ssh=$(rsh)
-      ${ssh/ssh /ssh -t } "cd $REMOTE; exec bash -l"
+      rsh
+      "${SSH[@]}" -t "$DEST" "cd $REMOTE; exec bash -l"
     fi
     ;;
   status) vastai show instance "$(instance)" ;;
-  down) down ;;
+  down) id=$(instance); down "$id" ;;
   *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

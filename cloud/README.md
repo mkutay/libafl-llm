@@ -7,7 +7,7 @@
 
 The workflow `.github/workflows/tools.yml` builds the image whenever `Dockerfile` changes on `main` and pushes it to `ghcr.io/mkutay/libafl-llm-tools`. The tag is the first 16 hex digits of the file's SHA-256, and a tag is never rebuilt, so each tag names one build.
 
-libafl-llm itself is not in the image. `vast.sh` rents an instance of the image that matches this checkout's `Dockerfile`, copies the working tree there and builds it. It then runs `start.sh`, which serves Ollama, pulls `gemma4:12b-it-q4_K_M`, checks the model's digest and describes the host in `runs/host.txt`. Jobs run on the instance, and their outputs are copied back.
+libafl-llm itself is not in the image. `vast.sh` rents an instance of the image that matches this checkout's `Dockerfile`, copies the working tree there and runs `start.sh`, which serves Ollama, pulls `gemma4:12b-it-q4_K_M`, checks the model's digest and describes the host in `runs/host.txt`. It then builds libafl-llm. Jobs run on the instance, and their outputs are copied back.
 
 **Results from different platforms are not comparable.** A Linux build of the kernel has its own region catalog. A CUDA GPU gives different replies than Apple's GPU for the same prompt and seed, and the host's CPU affects the checker deadline. So run every arm of a comparison, and its references, on one instance, and compare them only with each other.
 
@@ -27,7 +27,7 @@ cloud/vast.sh run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$L
 cloud/vast.sh down      # destroys the instance; copy back anything you need first
 ```
 
-`up` refuses an image that ghcr.io does not serve yet. If the instance does not become ready, `up` destroys it.
+`up` refuses an image that ghcr.io does not serve yet. If startup fails or you interrupt it, even during the first build, `up` requests destruction and checks that the instance has left the account. If creation returns no ID or destruction cannot be confirmed, check the [Vast console](https://cloud.vast.ai/instances/) for a billable instance. A failed `sync` leaves the instance rented so you can retry.
 
 A job runs in a login shell in `/opt/libafl-llm` on the instance. There the tool paths are in `LIBAFL_LLM_LEAN`, `LIBAFL_LLM_NANODA`, `LIBAFL_LLM_CON_LECHE` and `LIBAFL_LLM_LLVM`, and Ollama serves one request at a time. `run NAME` waits for the job and copies back `runs/NAME`, with the job's log, exit status and host description. It also copies back `runs/NAME.source`, which names the commit and lists uncommitted changes. If `run` stops, the job goes on; `wait NAME` resumes waiting. After changing the code, `sync` copies and builds it again; `push` copies other local files, such as a run folder's driver.
 
