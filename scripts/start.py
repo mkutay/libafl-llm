@@ -328,7 +328,7 @@ def prepare(
         if hours and b"watch" not in process(RUNS / "watchdog.pid").split(b"\0"):
             (RUNS / ".active").touch()
             detached(
-                ["python3", "cloud/start.py", "watch", "--idle-hours", str(hours)],
+                ["python3", "scripts/start.py", "watch", "--idle-hours", str(hours)],
                 "watchdog",
                 ollama.spawn,
             )

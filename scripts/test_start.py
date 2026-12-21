@@ -173,7 +173,7 @@ class StartTests(unittest.TestCase):
         ):
             start.prepare("image-tag", 3, ollama, runner)
             Path("proc/55").mkdir()
-            Path("proc/55/cmdline").write_bytes(b"python3\0cloud/start.py\0watch\0")
+            Path("proc/55/cmdline").write_bytes(b"python3\0scripts/start.py\0watch\0")
             start.prepare("image-tag", 3, ollama, runner)
         self.spawn.assert_called_once()
         self.assertTrue(Path("runs/start.done").exists())

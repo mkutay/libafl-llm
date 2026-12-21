@@ -178,7 +178,7 @@ class Session:
 
     def load(self) -> Rental:
         if not INSTANCE.is_file():
-            raise Failure("no instance, run cloud/vast.py up")
+            raise Failure("no instance, run scripts/vast.py up")
         rental = Rental(**json.loads(INSTANCE.read_text()))
         if type(rental.id) is not int or rental.id <= 0:
             raise Failure(f"invalid instance ID, check {CONSOLE}")
@@ -442,7 +442,7 @@ class Session:
             setup = shlex.join(
                 [
                     "python3",
-                    "cloud/start.py",
+                    "scripts/start.py",
                     "prepare",
                     "--idle-hours",
                     str(rental.idle_hours),

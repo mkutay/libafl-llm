@@ -29,15 +29,15 @@ override the image or `VAST_LOGIN` for a private registry.
 ## Run a session
 
 ```sh
-cloud/vast.py up
-cloud/vast.py run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$LIBAFL_LLM_LEAN" \
+scripts/vast.py up
+scripts/vast.py run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$LIBAFL_LLM_LEAN" \
   --nanoda "$LIBAFL_LLM_NANODA" --con-leche "$LIBAFL_LLM_CON_LECHE" --llvm "$LIBAFL_LLM_LLVM" \
   --output runs/typed-1'
-cloud/vast.py sync       # after edits, copy the tree and rebuild
-cloud/vast.py status
-cloud/vast.py stop       # optional break
-cloud/vast.py start      # reuse the disk, check and warm the model again
-cloud/vast.py down       # permanently destroy the instance and disk
+scripts/vast.py sync       # after edits, copy the tree and rebuild
+scripts/vast.py status
+scripts/vast.py stop       # optional break
+scripts/vast.py start      # reuse the disk, check and warm the model again
+scripts/vast.py down       # permanently destroy the instance and disk
 ```
 
 `up` chooses the cheapest matching RTX 4090 with a 50 GB disk. Override the
@@ -55,7 +55,7 @@ Give each job a fresh name and write its outputs under `runs/NAME/`. Jobs run
 detached on the host. By default `run` waits, copies the outputs, log, script,
 PID, exit status, source changes and host record, then returns the job's exit
 status. Use `--detach` to return immediately and `--concurrent` to allow overlap.
-After a disconnect or failed copy, run `cloud/vast.py wait NAME` to resume.
+After a disconnect or failed copy, run `scripts/vast.py wait NAME` to resume.
 
 `status` shows a job as `finished` once it writes an exit status. Until then,
 the job is `running` while its PID still belongs to the job script and `lost`

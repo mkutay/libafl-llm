@@ -216,7 +216,7 @@ class SessionTests(unittest.TestCase):
             (vast.STATE / "tree/SOURCE").read_text(), "commit abc\n M file\npatch\n"
         )
         launch = next(s for s in self.runner.scripts if "setsid" in s)
-        self.assertIn("python3 cloud/start.py prepare --idle-hours 2", launch)
+        self.assertIn("python3 scripts/start.py prepare --idle-hours 2", launch)
         self.assertIn("cargo build --release --locked", launch)
         self.assertEqual(launch.count("setsid nohup"), 2)
         rsync = next(c for c in self.runner.calls if "--delete" in c)
@@ -302,7 +302,7 @@ class SessionTests(unittest.TestCase):
         self.sdk.destroy_instance.assert_not_called()
         self.runner.polls = ["built 0"]
         self.cli("sync")
-        self.assertEqual(sum("cloud/start.py" in s for s in self.runner.scripts), 1)
+        self.assertEqual(sum("scripts/start.py" in s for s in self.runner.scripts), 1)
 
     def test_refresh(self) -> None:
         self.saved()
