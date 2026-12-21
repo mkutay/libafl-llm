@@ -5,6 +5,8 @@
 //! inference on the checked parent. Nothing here reduces terms or decides
 //! definitional equality, so types hidden behind definitions stay unknown.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -12,9 +14,6 @@ use crate::{
     export::{Expr, Graph, Step},
     term::{Binder, Budget, Level, Name, Substitution, Term},
 };
-
-/// The number of value declarations walked per export: the last ones.
-const MAX_TARGETS: usize = 16;
 
 /// Limits on each declaration's walk. A shared row is visited separately at each
 /// occurrence, with the binders in scope along that path.
@@ -36,12 +35,13 @@ pub struct Site {
     pub ty: Term,
 }
 
-/// The sites of the last [`MAX_TARGETS`] value declarations, one group per
-/// declaration in export order, each walked with a fresh budget.
-pub(crate) fn targets(graph: &mut Graph) -> Result<Vec<Vec<Site>>> {
-    let names = graph.value_declarations();
-    let skip = names.len().saturating_sub(MAX_TARGETS);
-    let names: Vec<_> = names.skip(skip).collect();
+/// Only declarations defined by the source are eligible. Imported
+/// dependencies remain in the export for checking and type inference.
+pub(crate) fn targets(graph: &mut Graph, roots: &HashSet<Name>) -> Result<Vec<Vec<Site>>> {
+    let names: Vec<_> = graph
+        .value_declarations()
+        .filter(|n| roots.contains(n))
+        .collect();
     names
         .iter()
         .map(|name| {
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn targets_keep_the_last_sixteen_values_and_identify_every_site_by_name() {
+    fn targets_include_early_local_values_and_exclude_imports() {
         let mut lines = vec![
             json!({"ie":0,"sort":0}),
             json!({"ie":1,"bvar":0}),
@@ -361,9 +361,13 @@ mod tests {
         lines.push(json!({"axiom":{"name":0,"type":0}}));
         let mut graph = rows(&lines);
         assert_eq!(graph.value_declarations().len(), 18);
-        let groups = targets(&mut graph).unwrap();
-        assert_eq!(groups.len(), 16);
-        for (id, sites) in (3..=18).zip(groups) {
+        let roots = graph
+            .value_declarations()
+            .filter(|name| *name != Name::new(&["f17"]))
+            .collect();
+        let groups = targets(&mut graph, &roots).unwrap();
+        assert_eq!(groups.len(), 17);
+        for (id, sites) in (1..=18).filter(|id| *id != 17).zip(groups) {
             let name = Name::new(&[&format!("f{id}")]);
             assert_eq!(sites.len(), 3);
             assert!(sites.iter().all(|s| s.declaration == name));

@@ -12,6 +12,8 @@ fn help_describes_the_fuzz_command() {
         "--arm <ARM>",
         "minimal or typed",
         "--seeds <PATH>",
+        ".lean files",
+        "seeds/controls.json",
         "--controls <PATH>",
         "--intents <LIST>",
         "same,near,boundary,cost",

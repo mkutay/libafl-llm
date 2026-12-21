@@ -917,7 +917,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{seed::tests::bundled, term::tests::binder, typing};
+    use crate::{term::tests::binder, typing};
 
     pub(crate) fn rows(rows: &[Value]) -> Graph {
         let bytes: String = rows.iter().map(|row| format!("{row}\n")).collect();
@@ -926,7 +926,19 @@ pub(crate) mod tests {
 
     /// `def id : ∀ (α : Type), α → α := fun α a => a`.
     pub(crate) fn identity() -> Graph {
-        Graph::parse(include_bytes!("../tests/fixtures/identity.ndjson")).unwrap()
+        rows(&[
+            json!({"in": 1, "str": {"pre": 0, "str": "α"}}),
+            json!({"in": 2, "str": {"pre": 0, "str": "a"}}),
+            json!({"il": 1, "succ": 0}),
+            json!({"ie": 0, "sort": 1}),
+            json!({"ie": 1, "bvar": 0}),
+            json!({"ie": 2, "bvar": 1}),
+            json!({"ie": 3, "forallE": {"name": 2, "type": 1, "body": 2, "binderInfo": "default"}}),
+            json!({"ie": 4, "forallE": {"name": 1, "type": 0, "body": 3, "binderInfo": "default"}}),
+            json!({"ie": 5, "lam": {"name": 2, "type": 1, "body": 1, "binderInfo": "default"}}),
+            json!({"ie": 6, "lam": {"name": 1, "type": 0, "body": 5, "binderInfo": "default"}}),
+            json!({"def": {"name": 0, "type": 4, "value": 6}}),
+        ])
     }
 
     fn lambda(ty: Term, body: Term) -> Term {
@@ -1176,23 +1188,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn identity_wrappers_parse_back_on_tutorial_sites() {
-        let mut edited = 0;
-        for seed in bundled("tutorial/") {
-            let Ok(graph) = Graph::parse(&seed.bytes) else {
-                continue;
-            };
-            for site in typing::sites(&graph).unwrap().into_iter().take(4) {
-                let original = graph.subterm(&site.path).unwrap();
-                let wrapper = Term::app(lambda(site.ty, Term::Bvar(0)), Term::Row(original));
-                let bytes = edit(&graph, &site.path, site.depth.into(), &wrapper).unwrap();
-                let parsed = Graph::parse(&bytes.unwrap()).unwrap();
-                assert_eq!(parsed.ty(), graph.ty(), "{}", seed.name);
-                assert_eq!(parsed.constants.len(), graph.constants.len());
-                assert!(parsed.exprs.rows.len() > graph.exprs.rows.len());
-                edited += 1;
-            }
+    fn identity_wrappers_parse_back_at_every_site_under_binders() {
+        let graph = identity();
+        let sites = typing::sites(&graph).unwrap();
+        assert_eq!(sites.len(), 5);
+        for site in sites {
+            let original = graph.subterm(&site.path).unwrap();
+            let wrapper = Term::app(lambda(site.ty, Term::Bvar(0)), Term::Row(original));
+            let bytes = edit(&graph, &site.path, site.depth.into(), &wrapper).unwrap();
+            let parsed = Graph::parse(&bytes.unwrap()).unwrap();
+            assert_eq!(parsed.ty(), graph.ty());
+            assert_eq!(parsed.constants.len(), graph.constants.len());
+            assert!(parsed.exprs.rows.len() > graph.exprs.rows.len());
         }
-        assert!(edited > 100, "only {edited} edits");
     }
 }

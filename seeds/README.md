@@ -1,7 +1,8 @@
 # Standalone Lean inputs
 
 Each file is a separate Lean 4.36.0 program. Names can recur across files.
-The command line still reads the [Arena exports](../arena/README.md).
+The [command line](../README.md#run) loads these files through the manifests below.
+Lean generates the checker exports at run time.
 
 The sources are adapted from [Lean Kernel Arena at e38a7d3](https://github.com/leanprover/lean-kernel-arena/tree/e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b)
 under the [Apache 2.0 license](LICENSE). Each manifest records the upstream revision

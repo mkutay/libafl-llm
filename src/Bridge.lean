@@ -1,7 +1,7 @@
-/- Read an Arena export and work in Init plus the export's declarations before
-   each target. Never splice model output into this module. -/
+/- Persistent frontend for independent Lean source files and term requests. -/
 module
 import Lean
+import LeanExport.Basic
 import all LeanExport.Parse
 
 open Lean Elab Term
@@ -245,14 +245,9 @@ def declaration (consts : Std.HashMap Name ConstantInfo) : ConstantInfo → Opti
     some (.inductDecl v.levelParams v.numParams types v.isUnsafe)
   | .ctorInfo _ | .recInfo _ => none
 
-public def run : IO Unit := do
-  initSearchPath (← findSysroot)
-  unsafe enableInitializersExecution
-  let init ← importModules #[{module := `Init}] {} (loadExts := true)
+def sites (init : Environment) (requests : Array Request) : IO Json := do
   let (_,rows) ← IO.FS.withFile "parent.ndjson" .read fun h =>
     LeanExport.Parse.M.run LeanExport.Parse.parseFile (.ofHandle h)
-  let data ← IO.FS.readFile "request.json"
-  let requests : Array Request ← IO.ofExcept (Json.parse data >>= fromJson?)
   let mut groups : Std.HashMap Name (Array (Nat × Request)) := {}
   for req in requests, i in [:requests.size] do
     let some name := rows.nameMap[req.target]? | throw (IO.userError "missing target name")
@@ -261,10 +256,8 @@ public def run : IO Unit := do
   -- Extend Init with the export's declarations in order; each target sees only
   -- those before it. Init supplies the constants it shares with the export, and
   -- Rust's scope check rejects any constant the export does not declare before
-  -- the target. Declarations are not rechecked: the official kernel accepted
-  -- the export. If the export redefines an Init constant with another type,
-  -- Init cannot represent it, so the export's constants are replayed alone
-  -- from then on, as without Init.
+  -- the target. A prelude file can define its own version of an Init constant,
+  -- even with the same type. In that case replay only the export prefix.
   let mut results := Array.replicate requests.size Json.null
   let mut env := init
   let mut declared : Std.HashSet Name := {}
@@ -275,11 +268,12 @@ public def run : IO Unit := do
   for name in rows.constOrder do
     let info := rows.constMap[name]!
     if let some group := groups[name]? then
+      if init.contains name then useInit := false
       if !useInit then
         kernel ← kernel.replay pending
         pending := {}
         env := Environment.ofKernelEnv kernel
-      if env.contains name && !(useInit && init.contains name) then
+      if env.contains name then
         throw (IO.userError s!"target visible: {name}")
       let seed : Seed := {grammar := init, env, declared, rows, params := info.levelParams}
       for (i, req) in group do
@@ -292,7 +286,8 @@ public def run : IO Unit := do
     unless useInit do continue
     match init.find? name with
     | some original =>
-      if original.levelParams != info.levelParams || strip original.type != strip info.type then
+      if original.levelParams != info.levelParams || strip original.type != strip info.type ||
+          original.value?.map strip != info.value?.map strip then
         useInit := false
     | none =>
       -- Like `Kernel.Environment.replay`, leave out unsafe and partial constants.
@@ -302,6 +297,70 @@ public def run : IO Unit := do
       | .ok next => env := next
       | .error e => throw (IO.userError s!"cannot add {name}: {← (e.toMessageData {}).toString}")
   unless groups.isEmpty do throw (IO.userError "missing target declaration")
-  IO.FS.writeFile "result.json" (toJson results).compress
+  return tag "results" (toJson results)
+
+structure Source where
+  name : String
+  text : String
+  deriving FromJson
+
+-- Cache only the state before the first command. Even files with the same
+-- declarations must elaborate independently, with their own import headers.
+abbrev Headers := IO.Ref (Std.HashMap (Bool × Array Import) Environment)
+
+def checkMessages (messages : MessageLog) : IO Unit := do
+  if messages.hasErrors then
+    let errors ← (messages.toList.filter (·.severity == .error)).mapM (·.toString)
+    throw (IO.userError (String.intercalate "\n" errors))
+
+def exportSource (headers : Headers) (src : Source) : IO Json := do
+  let ctx := Parser.mkInputContext src.text (src.name ++ ".lean")
+  let (header, parser, messages) ← Parser.parseHeader ctx
+  checkMessages messages
+  let key := (HeaderSyntax.isModule header, HeaderSyntax.imports header)
+  let opts := ({} : Options).setBool `Elab.async false
+  let base ← match (← headers.get)[key]? with
+    | some env => pure env
+    | none => do
+      -- Lean resets this flag after each import. All headers load serially.
+      unsafe enableInitializersExecution
+      let (env, msgs) ← processHeader header opts messages ctx (mainModule := `Seed)
+      checkMessages msgs
+      headers.modify (·.insert key env)
+      pure env
+  let state ← IO.processCommands ctx parser (Command.mkState base {} opts)
+  checkMessages state.commandState.messages
+  let env := state.commandState.env
+  -- Use elaboration order, not the hash table order of env.constants.
+  let roots := (← env.getLocalConstantInfos).filterMap fun info =>
+    if info.name.isInternal || info.isUnsafe then none else some info.name
+  if roots.isEmpty then throw (IO.userError "no exportable declarations")
+  IO.FS.withFile "seed.ndjson" .write fun h =>
+    IO.withStdout (.ofHandle h) (LeanExport.dumpEnv env (some roots.toList))
+  return tag "roots" (toJson (roots.map parts))
+
+def dispatch (init : Environment) (headers : Headers) (line : String) : IO Json := do
+  let msg ← IO.ofExcept (Json.parse line)
+  if let .ok src := msg.getObjVal? "source" then
+    return ← exportSource headers (← IO.ofExcept (fromJson? src))
+  sites init (← IO.ofExcept (msg.getObjValAs? (Array Request) "sites"))
+
+public def run : IO Unit := do
+  initSearchPath (← findSysroot)
+  unsafe enableInitializersExecution
+  let init ← importModules #[{module := `Init}] {} (loadExts := true)
+  let headers ← IO.mkRef {}
+  let input ← IO.getStdin
+  let output ← IO.getStdout
+  -- Commands must neither consume requests nor write to the protocol stream.
+  let empty ← IO.mkRef { : IO.FS.Stream.Buffer }
+  IO.withStdin (.ofBuffer empty) <| IO.withStdout (← IO.getStderr) do
+    repeat
+      let line ← input.getLine
+      if line.isEmpty then break
+      let result ← try dispatch init headers line
+                   catch e => pure (tag "error" (toJson e.toString))
+      output.putStrLn result.compress
+      output.flush
 
 end Bridge

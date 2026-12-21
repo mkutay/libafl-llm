@@ -1,10 +1,15 @@
-//! Lean's parser, pretty printer and elaborator in a replayed export environment.
-//! Model text is data. Only the fixed helper is compiled or run as a Lean file.
+//! One Lean process per campaign. Trusted source files and term requests
+//! use a line-delimited JSON protocol. Large exports stay in a private directory.
 
 use std::{
+    collections::HashSet,
     fs,
+    io::{self, BufRead, BufReader, Write},
     ops::Range,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
     time::Duration,
 };
 
@@ -15,7 +20,9 @@ use crate::{
     Result, canonical,
     checkers::Binary,
     export::{Graph, OutOfScope},
-    process, sha256,
+    process,
+    seed::Source,
+    sha256,
     term::{Binder, BinderInfo, Let, Level, Name, Term},
     typing::Site,
 };
@@ -85,9 +92,98 @@ enum Response {
     },
 }
 
-/// A helper compiled once per run with the same toolchain as leanchecker.
-/// Per-invocation files are private to this instance.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Query<'a> {
+    Source(&'a Source),
+    Sites(&'a [Request<'a>]),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Answer {
+    Roots(HashSet<Name>),
+    Results(Vec<Response>),
+    Error(String),
+}
+
+/// The export includes dependencies. Only roots belong to the source file.
+pub struct Export {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub roots: HashSet<Name>,
+}
+
+struct Worker {
+    child: Child,
+    requests: Sender<Vec<u8>>,
+    replies: Receiver<io::Result<String>>,
+}
+
+impl Worker {
+    fn start(lean: &Path, env: &[(&str, &str)], dir: &Path) -> Result<Self> {
+        let mut child = Command::new(lean)
+            .args(["-s", "131072", "--run", "Main.lean"])
+            .envs(env.iter().copied())
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("piped stdin");
+        let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (requests, inbox) = mpsc::channel::<Vec<u8>>();
+        let (outbox, replies) = mpsc::channel();
+        // Both writing a large request and reading the answer must be covered
+        // by the deadline. Only one request is outstanding at a time.
+        thread::spawn(move || {
+            for bytes in inbox {
+                let result = (|| {
+                    input.write_all(&bytes)?;
+                    let mut line = String::new();
+                    if output.read_line(&mut line)? == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Lean worker exited",
+                        ));
+                    }
+                    Ok(line)
+                })();
+                let failed = result.is_err();
+                if outbox.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            requests,
+            replies,
+        })
+    }
+
+    fn exchange(&self, query: Query<'_>, timeout: Duration) -> Result<Answer> {
+        let mut bytes = serde_json::to_vec(&query)?;
+        bytes.push(b'\n');
+        self.requests
+            .send(bytes)
+            .map_err(|_| "Lean worker disconnected")?;
+        let line = self
+            .replies
+            .recv_timeout(timeout)
+            .map_err(|e| format!("Lean worker: {e}"))??;
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub struct Frontend {
+    worker: Option<Worker>,
     lean: PathBuf,
     dir: TempDir,
     timeout: Duration,
@@ -96,13 +192,27 @@ pub struct Frontend {
 impl Frontend {
     pub fn new(lean: &Path, timeout: Duration) -> Result<Self> {
         let this = Self {
+            worker: None,
             lean: canonical(lean)?,
             dir: tempfile::tempdir()?,
             timeout,
         };
         fs::write(this.dir.path().join("Bridge.lean"), SOURCE)?;
         fs::write(this.dir.path().join("Main.lean"), MAIN)?;
-        this.run(&["-o", "Bridge.olean", "Bridge.lean"])?;
+        let run = process::run(
+            &this.lean,
+            &["-o", "Bridge.olean", "Bridge.lean"],
+            &this.env()?,
+            this.dir.path(),
+            timeout,
+        )?;
+        if run.exit_code != Some(0) {
+            return Err(format!(
+                "Lean frontend {:?} ({:?}): {}{}",
+                run.outcome, run.exit_code, run.stdout, run.stderr
+            )
+            .into());
+        }
         Ok(this)
     }
 
@@ -114,42 +224,61 @@ impl Frontend {
         }))
     }
 
-    fn run(&self, args: &[&str]) -> Result<()> {
+    fn env(&self) -> Result<[(&str, &str); 3]> {
         let root = self
             .lean
             .parent()
             .and_then(Path::parent)
             .and_then(Path::to_str)
             .ok_or("expected a UTF-8 path to bin/lean")?;
-        let run = process::run(
-            &self.lean,
-            args,
-            &[
-                ("LEAN_SYSROOT", root),
-                ("LEAN_PATH", "."),
-                ("LLVM_PROFILE_FILE", "/dev/null"),
-            ],
-            self.dir.path(),
-            self.timeout,
-        )?;
-        if run.exit_code != Some(0) {
-            return Err(format!(
-                "Lean frontend {:?} ({:?}): {}{}",
-                run.outcome, run.exit_code, run.stdout, run.stderr
-            )
-            .into());
+        Ok([
+            ("LEAN_SYSROOT", root),
+            ("LEAN_PATH", "."),
+            ("LLVM_PROFILE_FILE", "/dev/null"),
+        ])
+    }
+
+    fn query(&mut self, query: Query<'_>) -> Result<Answer> {
+        if self.worker.is_none() {
+            self.worker = Some(Worker::start(&self.lean, &self.env()?, self.dir.path())?);
         }
-        Ok(())
+        match self.worker.as_ref().unwrap().exchange(query, self.timeout) {
+            Ok(Answer::Error(error)) => Err(error.into()),
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                // Discard the stream on any transport error, including timeout.
+                // Never interpret a late response as the next request's result.
+                self.worker = None;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn export(&mut self, source: &Source) -> Result<Export> {
+        let path = self.dir.path().join("seed.ndjson");
+        fs::write(&path, [])?;
+        let Answer::Roots(roots) = self
+            .query(Query::Source(source))
+            .map_err(|e| format!("{}.lean: {e}", source.name))?
+        else {
+            return Err("expected Lean source declarations".into());
+        };
+        let bytes = fs::read(path)?;
+        if bytes.is_empty() || roots.is_empty() {
+            return Err(format!("{}.lean: empty export", source.name).into());
+        }
+        Ok(Export {
+            sha256: sha256(&bytes),
+            bytes,
+            roots,
+        })
     }
 
     fn call(&mut self, parent: &[u8], requests: &[Request<'_>]) -> Result<Vec<Response>> {
-        let path = self.dir.path();
-        fs::write(path.join("parent.ndjson"), parent)?;
-        fs::write(path.join("request.json"), serde_json::to_vec(requests)?)?;
-        let result = path.join("result.json");
-        fs::write(&result, [])?;
-        self.run(&["--run", "Main.lean"])?;
-        let responses: Vec<Response> = serde_json::from_slice(&fs::read(result)?)?;
+        fs::write(self.dir.path().join("parent.ndjson"), parent)?;
+        let Answer::Results(responses) = self.query(Query::Sites(requests))? else {
+            return Err("expected Lean site results".into());
+        };
         if requests.len() != responses.len() {
             return Err("Lean frontend returned the wrong number of results".into());
         }
@@ -395,6 +524,36 @@ fn decode(nodes: Vec<Node>) -> Result<Term> {
 mod tests {
     use super::*;
     use crate::export::{Step, tests::identity};
+
+    #[test]
+    fn timed_out_worker_is_reaped_before_another_query() {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        let lean = tools.path().join("lean");
+        fs::write(
+            &lean,
+            r#"#!/bin/sh
+if [ "$1" = -o ]; then exit 0; fi
+read -r request
+if [ ! -f started ]; then
+    touch started
+    exec sleep 10
+fi
+echo '{"results":[]}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut frontend = Frontend::new(&lean, Duration::from_secs(3)).unwrap();
+        frontend.timeout = Duration::from_millis(500);
+        let err = frontend.query(Query::Sites(&[])).err().unwrap();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(frontend.worker.is_none());
+        frontend.timeout = Duration::from_secs(3);
+        assert!(
+            matches!(frontend.query(Query::Sites(&[])).unwrap(), Answer::Results(r) if r.is_empty())
+        );
+    }
 
     #[test]
     fn requests_fill_batches_without_splitting_a_target() {

@@ -42,7 +42,7 @@ struct FuzzArgs {
     /// New directory for the run.
     #[arg(long, value_name = "NEW_DIR")]
     output: PathBuf,
-    /// Directory of .ndjson exports or a JSON manifest. Defaults to the bundled seeds.
+    /// Lean source file, directory of .lean files or a pinned JSON manifest. Defaults to the bundled seeds.
     #[arg(long, value_name = "PATH")]
     seeds: Option<PathBuf>,
     /// Seed name prefix. Defaults to tutorial/ for bundled seeds and all names with --seeds.
@@ -54,12 +54,8 @@ struct FuzzArgs {
         default_value_if("seeds", ArgPredicate::IsPresent, "")
     )]
     group: String,
-    /// Separate directory or manifest of exports the checkers must reject.
-    #[arg(
-        long,
-        value_name = "PATH",
-        default_value = "arena/corpus/inputs/controls.json"
-    )]
+    /// Separate file, directory or manifest of Lean sources the checkers must reject.
+    #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
     controls: PathBuf,
     /// Comma-separated intents. Repeat an intent to give it more weight.
     #[arg(
@@ -129,9 +125,7 @@ fn run() -> Result<()> {
         .into(),
         llvm: args.llvm,
         output: args.output,
-        seeds: args
-            .seeds
-            .unwrap_or_else(|| "arena/corpus/inputs/seeds.json".into()),
+        seeds: args.seeds.unwrap_or_else(|| "seeds/seeds.json".into()),
         group: args.group,
         controls: args.controls,
         intents: args.intents,

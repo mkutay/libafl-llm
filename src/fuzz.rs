@@ -40,11 +40,11 @@ use crate::{
     checkers::{Checked, Checkers, Comparison, Verdict},
     coverage::Tools,
     export::Graph,
-    lean::Frontend,
+    lean::{Export, Frontend},
     model::{Counts, Parents},
     mutator::{Attempt, Disposition, Journal, Local, write_back},
     ollama::{Ollama, Reply, Sampling},
-    seed::{self, Seed},
+    seed::{self, Source},
     sha256,
     summary::{Known, Lead, Summary},
     typing::{Site, targets},
@@ -54,11 +54,11 @@ use crate::{
 /// and the tool paths are recorded with the corresponding binary hashes.
 #[derive(Serialize)]
 pub struct Config {
-    /// Directory or manifest of candidate exports.
+    /// Lean source file, directory or manifest of candidates.
     pub seeds: PathBuf,
     /// Select candidate names starting with this prefix.
     pub group: String,
-    /// Independent exports that every checker must refuse.
+    /// Independent Lean sources whose exports every checker must refuse.
     pub controls: PathBuf,
     /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
     #[serde(skip)]
@@ -151,7 +151,7 @@ pub fn run_with_model(
 
     let mut parents = Parents {
         frontend: Frontend::new(&config.lean, Duration::from_secs(60))?,
-        targets: Default::default(),
+        entries: Default::default(),
     };
     let output = &config.output;
     let record = RunRecord {
@@ -171,17 +171,23 @@ pub fn run_with_model(
     let work = output.join("work");
     let (mut seed_log, mut control_log) = (Vec::new(), Vec::new());
     let mut compared = Compared::new();
-    let calibration = validate_checkers(&controls.entries, &checkers, &work, &mut control_log)
-        .and_then(|()| {
-            calibrate_seeds(
-                candidates.entries,
-                &checkers,
-                output,
-                &mut seed_log,
-                &mut parents,
-                &mut compared,
-            )
-        });
+    let calibration = validate_checkers(
+        &controls.entries,
+        &mut parents.frontend,
+        &checkers,
+        &work,
+        &mut control_log,
+    )
+    .and_then(|()| {
+        calibrate_seeds(
+            candidates.entries,
+            &checkers,
+            output,
+            &mut seed_log,
+            &mut parents,
+            &mut compared,
+        )
+    });
     // Keep the diagnostics even when validation fails or no seeds qualify.
     write_json(
         &output.join("calibration.json"),
@@ -196,6 +202,10 @@ pub fn run_with_model(
     let prepared = parents.clone();
     let compared = Rc::new(RefCell::new(compared));
     let admitted = compared.clone();
+    let journal = Rc::new(RefCell::new(Journal::create(
+        &output.join("attempts.jsonl"),
+    )?));
+    let current = journal.clone();
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
         test: Box::new(move |checked, input| {
@@ -209,11 +219,20 @@ pub fn run_with_model(
                 return Ok(false);
             }
             let mut graph = Graph::parse(input.as_ref())?;
-            let targets = targets(&mut graph)?;
+            let mut parents = admission.borrow_mut();
+            let journal = current.borrow();
+            let parent = journal
+                .pending_parent()
+                .ok_or("missing parent for admission")?;
+            let roots = parents
+                .entries
+                .get(parent)
+                .ok_or("unknown parent for admission")?
+                .roots
+                .clone();
+            let targets = targets(&mut graph, &roots)?;
             let hash = sha256(input.as_ref());
-            let eligible = admission
-                .borrow_mut()
-                .prepare(hash.clone(), graph, targets)?;
+            let eligible = parents.prepare(hash.clone(), roots, graph, targets)?;
             if eligible.sites == 0 {
                 return Ok(false);
             }
@@ -244,9 +263,6 @@ pub fn run_with_model(
     }
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
-    let journal = Rc::new(RefCell::new(Journal::create(
-        &output.join("attempts.jsonl"),
-    )?));
     let mut executor = Kernels {
         checkers,
         work,
@@ -375,10 +391,11 @@ fn trivial_floor(
             .get(&attempt.parent)
             .ok_or("a visited parent is missing from the corpus")?;
         let original = &parents
-            .targets
+            .entries
             .get(&attempt.parent)
-            .and_then(|targets| {
-                targets
+            .and_then(|parent| {
+                parent
+                    .targets
                     .iter()
                     .find(|sites| sites[0].site.declaration == attempt.site.declaration)
             })
@@ -486,32 +503,54 @@ fn recheck<'a>(
     Ok(())
 }
 
+/// Include the source identity in the calibration log even when the frontend
+/// fails before there are any bytes to send to a checker.
+fn export_source(frontend: &mut Frontend, source: &Source, log: &mut Vec<Value>) -> Result<Export> {
+    frontend.export(source).inspect_err(|error| {
+        log.push(json!({
+            "name": source.name,
+            "source_sha256": source.sha256,
+            "frontend_error": error.to_string(),
+            "checked": null,
+        }));
+    })
+}
+
 /// Require rejection of the negative controls and a parse error on a broken row.
 fn validate_checkers(
-    fixtures: &[Seed],
+    fixtures: &[Source],
+    frontend: &mut Frontend,
     checkers: &Checkers,
     work: &Path,
     controls: &mut Vec<Value>,
 ) -> Result<()> {
     let mut sound = true;
     let all = checkers.comparisons();
+    let mut malformed = None;
     for fixture in fixtures {
-        let checked = checkers.check(&fixture.bytes, work, &all)?;
+        let export = export_source(frontend, fixture, controls)?;
+        let checked = checkers.check(&export.bytes, work, &all)?;
         sound &= checked
             .verdicts()
             .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
-        controls.push(json!({"name": fixture.name, "sha256": fixture.sha256, "checked": checked}));
+        controls.push(json!({
+            "name": fixture.name,
+            "source_sha256": fixture.sha256,
+            "sha256": export.sha256,
+            "checked": checked,
+        }));
         require_checker_setup(&checked, format_args!("on control {}", fixture.name))?;
+        // A valid header followed by a broken row must be a parse error everywhere.
+        if malformed.is_none() {
+            let header = export
+                .bytes
+                .split(|byte| *byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            malformed = Some([header, b"\n{\n".as_slice()].concat());
+        }
     }
-    // A valid header followed by a broken row must be a parse error everywhere.
-    let header = fixtures
-        .first()
-        .ok_or("missing rejection controls")?
-        .bytes
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let malformed = [header, b"\n{\n".as_slice()].concat();
+    let malformed = malformed.ok_or("missing rejection controls")?;
     let checked = checkers.check(&malformed, work, &all)?;
     sound &= checked.verdicts().all(|(_, v)| v == Verdict::ParseError);
     controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
@@ -534,7 +573,7 @@ enum Skipped {
 }
 
 fn inspect_seed(
-    seed: &Seed,
+    seed: &Export,
     seen: &mut HashSet<String>,
 ) -> std::result::Result<(Graph, Vec<Vec<Site>>), Skipped> {
     if !seen.insert(seed.sha256.clone()) {
@@ -543,7 +582,11 @@ fn inspect_seed(
     let mut graph = Graph::editable(&seed.bytes)
         .map_err(|e| Skipped::ParseError(e.to_string()))?
         .ok_or(Skipped::NoValueDeclaration)?;
-    let targets = targets(&mut graph).map_err(|e| Skipped::TraversalError(e.to_string()))?;
+    let targets =
+        targets(&mut graph, &seed.roots).map_err(|e| Skipped::TraversalError(e.to_string()))?;
+    if targets.is_empty() {
+        return Err(Skipped::NoValueDeclaration);
+    }
     Ok((graph, targets))
 }
 
@@ -555,28 +598,34 @@ type Compared = HashMap<String, BTreeSet<Comparison>>;
 /// accepts, whatever the comparison checkers say. Those that accept it too
 /// check its mutants.
 fn calibrate_seeds(
-    candidates: Vec<Seed>,
+    candidates: Vec<Source>,
     checkers: &Checkers,
     output: &Path,
     log: &mut Vec<Value>,
     parents: &mut Parents,
     compared: &mut Compared,
-) -> Result<(Vec<Seed>, BTreeSet<u32>)> {
+) -> Result<(Vec<Export>, BTreeSet<u32>)> {
     let work = output.join("work");
     let all = checkers.comparisons();
     let mut seen = HashSet::new();
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
-    for seed in candidates {
+    for source in candidates {
+        let seed = export_source(&mut parents.frontend, &source, log)?;
         let mut eligible = None;
         let (declarations, walked, checked, skipped) = match inspect_seed(&seed, &mut seen) {
             Ok((graph, targets)) => {
-                let declarations = graph.value_declarations().len();
+                let declarations = targets.len();
                 let counts = Counts::of(&targets);
                 let checked = checkers.check(&seed.bytes, &work, &all)?;
                 // A setup error stops the run below, so it admits nothing.
                 let set_up = checked.verdicts().all(|(_, v)| v != Verdict::SetupError);
                 if set_up && checked.official.verdict == Verdict::Accepted {
-                    eligible = Some(parents.prepare(seed.sha256.clone(), graph, targets)?);
+                    eligible = Some(parents.prepare(
+                        seed.sha256.clone(),
+                        Rc::new(seed.roots.clone()),
+                        graph,
+                        targets,
+                    )?);
                 }
                 let skipped = eligible
                     .is_some_and(|n| n.sites == 0)
@@ -587,7 +636,8 @@ fn calibrate_seeds(
         };
         let admitted = eligible.is_some_and(|n| n.sites > 0);
         log.push(json!({
-            "name": seed.name,
+            "name": source.name,
+            "source_sha256": source.sha256,
             "sha256": seed.sha256,
             "value_declarations": declarations,
             "targets": walked.targets,
@@ -599,7 +649,7 @@ fn calibrate_seeds(
             "admitted": admitted,
         }));
         let Some(checked) = checked else { continue };
-        require_checker_setup(&checked, format_args!("on seed {}", seed.name))?;
+        require_checker_setup(&checked, format_args!("on seed {}", source.name))?;
         if admitted {
             compared.insert(seed.sha256.clone(), checked.accepted_by());
             if let Some(coverage) = checked.coverage {

@@ -6,9 +6,13 @@ use crate::{
     arms::{Arm, Intent},
     export::Graph,
     lean::{Frontend, Prepared},
+    term::Name,
     typing::Site,
 };
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Counts {
@@ -25,23 +29,35 @@ impl Counts {
     }
 }
 
+pub(crate) struct Parent {
+    pub(crate) roots: Rc<HashSet<Name>>,
+    pub(crate) targets: Vec<Vec<Prepared>>,
+}
+
 /// Prepare each parent once, before admitting it to the scheduler.
 pub(crate) struct Parents {
     pub(crate) frontend: Frontend,
-    pub(crate) targets: HashMap<String, Vec<Vec<Prepared>>>,
+    pub(crate) entries: HashMap<String, Parent>,
 }
 
 impl Parents {
     pub(crate) fn prepare(
         &mut self,
         hash: String,
+        roots: Rc<HashSet<Name>>,
         graph: Graph,
         targets: Vec<Vec<Site>>,
     ) -> Result<Counts> {
         let eligible = self.frontend.prepare(graph, targets)?;
         let counts = Counts::of(&eligible);
         if !eligible.is_empty() {
-            self.targets.insert(hash, eligible);
+            self.entries.insert(
+                hash,
+                Parent {
+                    roots,
+                    targets: eligible,
+                },
+            );
         }
         Ok(counts)
     }

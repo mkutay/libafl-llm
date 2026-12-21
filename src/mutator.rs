@@ -254,10 +254,11 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
     ) -> std::result::Result<MutationResult, Error> {
         let parent = sha256(input.as_ref());
         let mut parents = self.parents.borrow_mut();
-        let targets = parents
-            .targets
+        let targets = &parents
+            .entries
             .get(&parent)
-            .ok_or_else(|| Error::illegal_state("missing prepared sites"))?;
+            .ok_or_else(|| Error::illegal_state("missing prepared sites"))?
+            .targets;
         let sites = &targets[state.rand_mut().below_or_zero(targets.len())];
         let prepared = &sites[state.rand_mut().below_or_zero(sites.len())];
         let seed = (state.rand_mut().next() >> 32) as u32;

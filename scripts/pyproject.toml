@@ -1,7 +1,7 @@
 [project]
 name = "libafl-llm-scripts"
 version = "0.1.0"
-description = "Refresh Lean Kernel Arena exports, analyze fuzzing runs and run on Vast.ai"
+description = "Analyze fuzzing runs and run on Vast.ai"
 requires-python = ">=3.12"
 dependencies = []
 

@@ -51,65 +51,13 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         r#"case "$1" in
 --version) echo 'Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)' ;;
 -o) test "$2" = Bridge.olean ;;
---run)
-python3 - <<'PYTHON'
-import json
-rows = [json.loads(line) for line in open('parent.ndjson')]
-exprs = {r['ie']:r for r in rows if 'ie' in r}
-names = {r['in']:r['str']['str'] for r in rows if 'in' in r and 'str' in r}
-params = {r['il']:names[r['param']] for r in rows if 'param' in r}
-values = {r[k]['name']:r[k]['value'] for r in rows for k in ('def','thm','opaque') if k in r}
-requests = json.load(open('request.json'))
-assert len(requests) <= 512
-prop = ['zero','sort']
-ty = ['zero','succ','sort']
-var = {'bvar':0}
-lam = {'lam':'default'}
-beta = ty+[var,lam]+prop+['app']
-def respond(req):
-    root = values[req['target']]
-    assert req['expected'] in exprs
-    if 'sort' in exprs[root] or 'const' in exprs[root]:
-        assert req['original'] == root
-    text = req['reply']
-    if text is None:
-        row = exprs[req['original']]
-        if 'bvar' in row:
-            node = [{'bvar':row['bvar']}]
-            rhs = 'x'+str(len(req['binders'])-row['bvar'])
-        elif row.get('sort')==0:
-            node, rhs = prop, 'Prop'
-        elif row.get('sort') in params:
-            name = params[row['sort']]
-            node, rhs = [{'param':[{'Str':name}]}, 'sort'], 'Sort '+name
-        else:
-            return {'error':'unavailable site'}
-        if 'simplified' in rows[0]['meta']:
-            node = ty
-        if 'outOfScope' in rows[0]['meta'] and rhs == 'x1':
-            node = [{'const':[[{'Str':'PProd'},{'Str':'fst'}],0]}]
-        return {'term':node,'original':rhs,'context':'#check (Type)\n\n'}
-    if text=='fail frontend':
-        raise SystemExit(1)
-    if text=='List.nil':
-        return {'error':'Unknown identifier `List.nil`'}
-    # The trivial floor's wrapper of `Prop` reads as a beta redex, so that the
-    # stub checkers accept it and it reaches region 2.
-    fixtures = {
-        'Prop':prop,
-        'let y := (Prop); @y':beta,
-        'let x : Type := Prop; x':ty+prop+[var,{'let':False}],
-        '(fun (x : Type) => x) Prop':beta,
-        '(fun (y : Type) => y) Prop':beta,
-        '(fun (x : Type) => (fun (y : Type) => y) x) Prop':ty+ty+[var,lam,var,'app',lam]+prop+['app'],
-    }
-    return {'term':fixtures[text]} if text in fixtures else {'error':'invalid term'}
-json.dump([respond(r) for r in requests],open('result.json','w'))
-PYTHON
+-s) test "$2 $3 $4" = "131072 --run Main.lean" || exit 3
+exec python3 -u "$0.py"
 ;;
 *) exit 1 ;;
 esac"#,
     );
+    fs::write(bin.join("lean.py"), include_str!("fixtures/frontend.py")).unwrap();
     script(
         &bin.join("leanchecker"),
         &format!(
@@ -171,9 +119,39 @@ const TWO: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
 {"ie":2,"const":{"name":1,"us":[]}}
 {"def":{"name":2,"type":0,"value":2}}
 "#;
-const INDUCTIVE: &str =
-    include_str!("../arena/corpus/inputs/tutorial/055_reduceCtorParam.mk.ndjson");
-const IDENTITY: &str = include_str!("fixtures/identity.ndjson");
+// A universe-polymorphic identity and a constant followed by an inductive.
+const INDUCTIVE: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"u"}}
+{"in":2,"str":{"pre":0,"str":"constant"}}
+{"in":3,"str":{"pre":0,"str":"EmptyType"}}
+{"il":1,"param":1}
+{"il":2,"succ":0}
+{"ie":0,"sort":1}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":0,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":0,"type":0,"body":5,"binderInfo":"default"}}
+{"def":{"name":0,"levelParams":[1],"type":4,"value":6}}
+{"ie":7,"sort":2}
+{"ie":8,"sort":0}
+{"def":{"name":2,"type":7,"value":8}}
+{"inductive":{"types":[{"name":3,"type":7,"ctors":[],"numParams":0,"numIndices":0}],"ctors":[],"recs":[]}}
+"#;
+const IDENTITY: &str = r#"{"meta": {"format": {"version": "3.1.0"}}}
+{"in": 1, "str": {"pre": 0, "str": "α"}}
+{"in": 2, "str": {"pre": 0, "str": "a"}}
+{"il": 1, "succ": 0}
+{"ie": 0, "sort": 1}
+{"ie": 1, "bvar": 0}
+{"ie": 2, "bvar": 1}
+{"ie": 3, "forallE": {"name": 2, "type": 1, "body": 2, "binderInfo": "default"}}
+{"ie": 4, "forallE": {"name": 1, "type": 0, "body": 3, "binderInfo": "default"}}
+{"ie": 5, "lam": {"name": 2, "type": 1, "body": 1, "binderInfo": "default"}}
+{"ie": 6, "lam": {"name": 1, "type": 0, "body": 5, "binderInfo": "default"}}
+{"def": {"name": 0, "type": 4, "value": 6}}
+"#;
 const BETA: &str = "(fun (x : Type) => x) Prop";
 const LET: &str = "let x : Type := Prop; x";
 
@@ -191,15 +169,25 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
     let (lean, nanoda, con_leche, llvm) = checkers(root);
     let candidates = root.join("seeds");
     fs::create_dir(&candidates).unwrap();
+    let mut exports = BTreeMap::new();
     for (i, bytes) in seeds.iter().enumerate() {
-        fs::write(candidates.join(format!("seed-{i:04}.ndjson")), bytes).unwrap();
+        let text = format!("def seed{i} : Type := Prop\n");
+        fs::write(candidates.join(format!("seed-{i:04}.lean")), &text).unwrap();
+        exports.insert(text, *bytes);
     }
     let controls = root.join("controls");
     fs::create_dir(&controls).unwrap();
     let reject = r#"{"meta":{"format":{"version":"3.1.0"}}}
 {"REJECT":true}
 "#;
-    fs::write(controls.join("bad.ndjson"), reject).unwrap();
+    let bad = "def bad : Prop := Type\n";
+    fs::write(controls.join("bad.lean"), bad).unwrap();
+    exports.insert(bad.to_owned(), reject);
+    fs::write(
+        root.join("bin/exports.json"),
+        serde_json::to_vec(&exports).unwrap(),
+    )
+    .unwrap();
     Config {
         seeds: candidates,
         group: "seed-".into(),
@@ -358,6 +346,18 @@ fn run_records_the_configuration_and_toolchain() {
     }
 
     let calibration = output(&config, "calibration.json");
+    assert_eq!(
+        fs::read_to_string(root.path().join("bin/starts")).unwrap(),
+        "worker\n"
+    );
+    assert_eq!(
+        calibration["seeds"][0]["source_sha256"],
+        sha256(b"def seed0 : Type := Prop\n")
+    );
+    assert_eq!(
+        calibration["controls"][0]["source_sha256"],
+        sha256(b"def bad : Prop := Type\n")
+    );
     assert_eq!(calibration["controls"][0]["name"], "bad");
     assert_eq!(calibration["controls"][1]["name"], "malformed");
     assert_eq!(
@@ -961,4 +961,18 @@ fn simplified_originals_never_reach_the_model() {
     let log = output(&config, "calibration.json");
     assert_eq!(log["seeds"][0]["eligible_sites"], 0);
     assert_eq!(log["seeds"][0]["skipped"]["reason"], "no_faithful_sites");
+}
+
+#[test]
+fn a_source_error_stops_before_any_model_request() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
+    fs::write(config.seeds.join("seed-0000.lean"), "def broken :=").unwrap();
+    let err = replay(&config, &[]).unwrap_err().to_string();
+    assert!(err.contains("seed-0000.lean: invalid source"), "{err}");
+    let row = &output(&config, "calibration.json")["seeds"][0];
+    assert_eq!(row["source_sha256"], sha256(b"def broken :="));
+    assert_eq!(row["frontend_error"], err);
+    assert_eq!(row["checked"], Value::Null);
+    assert!(!config.output.join("attempts.jsonl").exists());
 }
