@@ -1,38 +1,91 @@
-# Running on a rented GPU (Vast.ai)
+# A development session on Vast.ai
 
-`Dockerfile` describes a tools image for a Linux x86_64 GPU host:
-- the official Lean kernel with coverage, built from the fork as in the main README;
-- Nanoda, and con-leche from the Lean 4.36.0 release;
-- LLVM 18's profile tools, Ollama 0.40.16 and Rust.
+Rent one GPU, download Gemma once, and reuse the instance for a series of builds
+and jobs. Run the commands below from the repository root.
 
-The workflow `.github/workflows/tools.yml` builds the image whenever `Dockerfile` changes on `main` and pushes it to `ghcr.io/mkutay/libafl-llm-tools`. The tag is the first 16 hex digits of the file's SHA-256, and a tag is never rebuilt, so each tag names one build.
+## Setup
 
-libafl-llm itself is not in the image. `vast.sh` rents an instance of the image that matches this checkout's `Dockerfile`, copies the working tree there and runs `start.sh`, which serves Ollama, pulls `gemma4:12b-it-q4_K_M`, checks the model's digest and describes the host in `runs/host.txt`. It then builds libafl-llm. Jobs run on the instance, and their outputs are copied back.
-
-**Results from different platforms are not comparable.** A Linux build of the kernel has its own region catalog. A CUDA GPU gives different replies than Apple's GPU for the same prompt and seed, and the host's CPU affects the checker deadline. So run every arm of a comparison, and its references, on one instance, and compare them only with each other.
-
-## One-time setup
-
-1. Install the CLI (`uv tool install vastai` or `pip install vastai`). Save an API key from the console with `vastai set api-key KEY`, and register your SSH public key's contents, not its path: `vastai create ssh-key "$(awk '{print $1, $2}' ~/.ssh/id_ed25519.pub)"`. Check it with `vastai show ssh-keys`.
-2. Install rsync 3.1 or later; on a Mac, Homebrew's `rsync`.
-3. After the workflow first pushes the image, make the `libafl-llm-tools` package public in its GitHub settings. Otherwise set `VAST_LOGIN='-u USER -p TOKEN ghcr.io'`, with a token that can only read packages, so that Vast can pull it.
-
-SSH uses `~/.ssh/id_ed25519` by default. To use another key, set `VAST_KEY` to its private key path and register the corresponding public key with Vast. SSH authentication never prompts. If the key has a passphrase, keep its `.pub` file alongside it and load the key into your SSH agent before running `up`. For the default key, run `ssh-add --apple-use-keychain ~/.ssh/id_ed25519` on macOS or `ssh-add ~/.ssh/id_ed25519` elsewhere. A key without a passphrase works without an agent.
-
-## Running
+Install uv, OpenSSH, and rsync 3.1 or newer (on macOS, `brew install uv rsync`).
+The script uses uv to run the pinned Vast Python SDK. Install the Vast CLI for
+account setup, save your API key, and register the contents of your public key.
 
 ```sh
-cloud/vast.sh up        # rents the cheapest matching RTX 4090 offer (VAST_QUERY overrides)
-cloud/vast.sh run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$LIBAFL_LLM_LEAN" \
-  --nanoda "$LIBAFL_LLM_NANODA" --con-leche "$LIBAFL_LLM_CON_LECHE" --llvm "$LIBAFL_LLM_LLVM" \
-  --output runs/typed-1'
-cloud/vast.sh down      # destroys the instance; copy back anything you need first
+uv tool install vastai
+vastai set api-key KEY
+vastai create ssh-key "$(awk '{print $1, $2}' ~/.ssh/id_ed25519.pub)"
 ```
 
-Before contacting Vast, `up` checks that the key works without a prompt and refuses an image that ghcr.io does not serve yet. Once the instance is running, `up` tries SSH up to 30 times. If all attempts fail, it prints the last error and skips the copy.
+You can also set `VAST_API_KEY`. SSH uses `~/.ssh/id_ed25519` unless you set
+`VAST_KEY` to another private key path. For a passphrase-protected key, keep
+the matching `.pub` file beside it and run `ssh-add ~/.ssh/id_ed25519` or,
+on macOS, `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`.
 
-If startup fails or you interrupt it, even during the first build, `up` requests destruction and checks that the instance has left the account. If creation returns no ID or destruction cannot be confirmed, check the [Vast console](https://cloud.vast.ai/instances/) for a billable instance. A failed `sync` leaves the instance rented so you can retry.
+The [tools workflow](../.github/workflows/tools.yml) publishes
+`ghcr.io/mkutay/libafl-llm-tools` with the first 16 hex digits of the
+[Dockerfile](Dockerfile)'s SHA-256 as its tag. Make the GitHub package public
+after the first push. `up` checks the tag before renting. Use `VAST_IMAGE` to
+override the image or `VAST_LOGIN` for a private registry.
 
-A job runs in a login shell in `/opt/libafl-llm` on the instance. There the tool paths are in `LIBAFL_LLM_LEAN`, `LIBAFL_LLM_NANODA`, `LIBAFL_LLM_CON_LECHE` and `LIBAFL_LLM_LLVM`, and Ollama serves one request at a time. `run NAME` waits for the job and copies back `runs/NAME`, with the job's log, exit status and host description. It also copies back `runs/NAME.source`, which names the commit and lists uncommitted changes. If `run` stops, the job goes on; `wait NAME` resumes waiting. After changing the code, `sync` copies and builds it again; `push` copies other local files, such as a run folder's driver.
+## Run a session
 
-Billing runs until `down`: storage from creation, and the GPU while the instance runs. Stopping an instance does not end storage charges. `down` checks that the instance has left the account; if it reports otherwise, destroy it in the console.
+```sh
+cloud/vast.py up
+cloud/vast.py run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$LIBAFL_LLM_LEAN" \
+  --nanoda "$LIBAFL_LLM_NANODA" --con-leche "$LIBAFL_LLM_CON_LECHE" --llvm "$LIBAFL_LLM_LLVM" \
+  --output runs/typed-1'
+cloud/vast.py sync       # after edits, copy the tree and rebuild
+cloud/vast.py status
+cloud/vast.py stop       # optional break
+cloud/vast.py start      # reuse the disk, check and warm the model again
+cloud/vast.py down       # permanently destroy the instance and disk
+```
+
+`up` chooses the cheapest matching RTX 4090 with a 50 GB disk. Override the
+offer filter with `VAST_QUERY` and the disk size with `VAST_DISK`. The first
+startup can take an hour. The release build runs alongside the model download,
+digest check, and warm-up. If startup fails before preparation succeeds, `up`
+destroys the rental. If only the build fails, the instance keeps billing while
+you fix the code and run `sync` or `down`.
+
+`sync` sends tracked and unignored files, preserving remote `runs/` and `target/`.
+Use `push PATH...` or `pull PATH...` for individual repository paths. Use `ssh`
+for a login shell in `/opt/libafl-llm` or `ssh COMMAND` to run a command there.
+
+Give each job a fresh name and write its outputs under `runs/NAME/`. Jobs run
+detached on the host. By default `run` waits, copies the outputs, log, script,
+PID, exit status, source changes and host record, then returns the job's exit
+status. Use `--detach` to return immediately and `--concurrent` to allow overlap.
+After a disconnect or failed copy, run `cloud/vast.py wait NAME` to resume.
+
+`status` shows a job as `finished` once it writes an exit status. Until then,
+the job is `running` while its PID still belongs to the job script and `lost`
+otherwise. For a lost job, `wait NAME` copies whatever remains, warns that
+the outputs are partial, and exits with code 1. For both finished and lost
+jobs, a clean rsync dry run creates `runs/NAME.copied` and `status` shows
+`copied`.
+
+**Compare cloud results only with each other.** Run all arms and references on
+one instance. Coverage regions, model replies and checker deadlines depend on
+the platform and hardware.
+
+## Costs and safeguards
+
+Storage bills from creation, GPU time from `running`, and downloads inside the
+container by the GB. The model alone is about 8 GB. `status` reports the change
+in account credit since `up`, including bandwidth and any other account activity.
+
+The watchdog checks every five minutes and stops the instance after three idle
+hours. Set `up --idle-hours H` to change this or use zero to disable it. Running
+jobs, interactive SSH, recent commands, preparation and job completion count
+as activity. Check `status` for the latest watchdog decision. Without Vast's
+container credentials, idle stop is disabled.
+
+A stopped instance still bills for storage. It can resume only if the same GPU
+is free. `stop` refuses while a job is running. `down` also refuses if any
+finished or lost job lacks a verified copy or if it cannot check jobs over
+SSH. Copy results before stopping. If the instance is already stopped, use
+`start` to check it again. **Use `--force` only if you accept losing work.**
+
+Keep the local `runs/.vast/` directory until `down` confirms removal. If creation
+returns no ID or removal cannot be confirmed, check the
+[Vast console](https://cloud.vast.ai/instances/) for a billable rental.
