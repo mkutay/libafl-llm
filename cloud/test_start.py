@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import chdir, nullcontext, redirect_stdout
@@ -132,8 +133,20 @@ class StartTests(unittest.TestCase):
         self.assertEqual(req.full_url, start.API + "generate")
         self.assertEqual(
             json.loads(req.data),
-            {"model": start.MODEL, "prompt": "", "stream": False, "keep_alive": -1},
+            {
+                "model": start.MODEL,
+                "prompt": "",
+                "stream": False,
+                "keep_alive": -1,
+                "options": {"num_ctx": 8192},
+            },
         )
+
+    def test_warm_context_matches_fuzzer(self) -> None:
+        main = (Path(__file__).parent.parent / "src" / "main.rs").read_text()
+        match = re.search(r'#\[arg\(long, default_value = "(\d+)"\)\]\s*num_ctx:', main)
+        assert match is not None
+        self.assertEqual(int(match.group(1)), start.NUM_CTX)
 
     def test_serve(self) -> None:
         self.http.side_effect = [

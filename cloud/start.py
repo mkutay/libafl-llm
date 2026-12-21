@@ -17,6 +17,8 @@ from urllib.request import Request, urlopen
 
 MODEL = "gemma4:12b-it-q4_K_M"
 DIGEST = "6114515d63c17436a7c0417d82820ac65ad643e2806c5a3c89cb62846436ed0b"
+# Ollama reloads the model when num_ctx changes, so warm it with the fuzzer's default.
+NUM_CTX = 8192
 API = "http://127.0.0.1:11434/api/"
 RUNS = Path("runs")
 PROC = Path("/proc")
@@ -167,7 +169,13 @@ class Ollama:
         before = self.clock()
         response = self.call(
             "generate",
-            {"model": MODEL, "prompt": "", "keep_alive": -1, "stream": False},
+            {
+                "model": MODEL,
+                "prompt": "",
+                "keep_alive": -1,
+                "stream": False,
+                "options": {"num_ctx": NUM_CTX},
+            },
             timeout=900,
         )
         seconds = (
