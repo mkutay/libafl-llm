@@ -235,8 +235,8 @@ class SessionTests(unittest.TestCase):
 
     def test_manifest_check(self) -> None:
         os.environ["VAST_IMAGE"] = ""
-        Path("cloud").mkdir()
-        Path("cloud/Dockerfile").write_bytes(b"abc")
+        Path("scripts").mkdir()
+        Path("scripts/Dockerfile").write_bytes(b"abc")
         with patch.object(vast, "urlopen") as http:
             http.side_effect = [io.BytesIO(b'{"token":"anonymous"}'), io.BytesIO()]
             self.cli("up")

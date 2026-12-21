@@ -7,26 +7,15 @@ from pathlib import Path
 from statistics import median_high
 
 
-def measurements(checked, version):
+def measurements(checked: dict) -> tuple[float, int | None, str | None]:
     """Keep the official measurements without retaining each profile's region list."""
-    if version == 1 and "official" not in checked:
-        # Positional runs always put official Lean first.
-        if len(checked["verdicts"]) != 3 or len(checked["seconds"]) != 3:
-            raise ValueError("expected three positional checker results")
-        seconds = checked["seconds"][0]
-    else:
-        seconds = checked["official"]["seconds"]
-
-    executions = None
-    coverage = checked.get("coverage") if version == 1 else checked["coverage"]
-    if coverage and coverage["complete"]:
-        executions = (
-            coverage.get("executions") if version == 1 else coverage["executions"]
-        )
+    seconds = checked["official"]["seconds"]
+    coverage = checked["coverage"]
+    executions = coverage["executions"] if coverage and coverage["complete"] else None
     return seconds, executions, checked.get("kernel_error")
 
 
-def diagnostics(samples):
+def diagnostics(samples: list[tuple[float, int | None, str | None]]) -> dict:
     seconds = [s for s, _, _ in samples]
     executions = [n for _, n, _ in samples if n is not None]
     return {
@@ -38,23 +27,21 @@ def diagnostics(samples):
     }
 
 
-def analyze(directory: Path):
+def analyze(directory: Path) -> dict:
     run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
-    version = run.get("schema_version", 1)
-    if version not in (1, 2, 3):
+    version = run.get("schema_version")
+    if version not in (2, 3):
         raise ValueError(f"unsupported run schema version {version}")
 
     samples, intents = [], defaultdict(list)
     with (directory / "attempts.jsonl").open(encoding="utf-8") as lines:
         for line in lines:
             attempt = json.loads(line)
-            intent = attempt.get("intent") if version == 1 else attempt["intent"]
-            group = intents[intent] if intent is not None else None
+            group = intents[attempt["intent"]]
             if (checked := attempt["checked"]) is not None:
-                sample = measurements(checked, version)
+                sample = measurements(checked)
                 samples.append(sample)
-                if group is not None:
-                    group.append(sample)
+                group.append(sample)
 
     report = diagnostics(samples)
     report["intents"] = {

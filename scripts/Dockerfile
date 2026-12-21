@@ -1,7 +1,7 @@
 # The tools that libafl-llm runs with on a Linux x86_64 GPU host: the official
 # Lean kernel with coverage, Nanoda, con-leche, the LLVM tools that read the
 # kernel's profiles, Ollama and Rust. libafl-llm itself is not in the image:
-# `cloud/vast.sh` copies a working tree to the instance and builds it there.
+# `scripts/vast.py` copies a working tree to the instance and builds it there.
 # The workflow `.github/workflows/tools.yml` builds the image once per version
 # of this file and tags it with the file's hash. The model is pulled when an
 # instance starts.

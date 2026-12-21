@@ -17,28 +17,20 @@ def analyze(run, attempts):
         (root / "attempts.jsonl").write_text(
             "".join(json.dumps(a) + "\n" for a in attempts), encoding="utf-8"
         )
-        return json.loads(subprocess.check_output([sys.executable, ANALYZER, root]))
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, ANALYZER, root], stderr=subprocess.PIPE
+            )
+        )
 
 
 class AnalyzeTests(unittest.TestCase):
-    def test_early_runs_without_intents_or_work_counts(self):
-        check = {
-            "verdicts": ["rejected", "check_panic", "rejected"],
-            "seconds": [2, 9, 7],
-            "kernel_error": "type mismatch",
-        }
-        report = analyze({}, [{"checked": check}])
-        self.assertEqual(report["intents"], {})
-        self.assertEqual(report["kernel_errors"], {"type mismatch": 1})
-        self.assertEqual(report["official_seconds_max"], 2)
-        self.assertIsNone(report["kernel_executions_max"])
+    def test_rejects_unsupported_schema_version(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError):
+            analyze({"schema_version": 1}, [])
 
-        check["coverage"] = {"complete": True, "regions": [1, 2]}
-        report = analyze({}, [{"intent": "near", "checked": check}])
-        self.assertIsNone(report["intents"]["near"]["kernel_executions_median"])
-
-    def test_only_complete_profiles_contribute_work(self):
-        def attempt(seconds, count, complete):
+    def test_only_complete_profiles_contribute_work(self) -> None:
+        def attempt(seconds: int, count: int, complete: bool, error: str | None = None):
             return {
                 "intent": "cost",
                 "checked": {
@@ -47,12 +39,13 @@ class AnalyzeTests(unittest.TestCase):
                         "verdict": "accepted" if complete else "timeout",
                     },
                     "comparisons": {},
+                    "kernel_error": error,
                     "coverage": {"complete": complete, "executions": count},
                 },
             }
 
         attempts = [
-            attempt(1, 0, True),
+            attempt(1, 0, True, "type mismatch"),
             attempt(2, 5, True),
             attempt(3, 8, True),
             attempt(10, 99, False),
@@ -61,6 +54,7 @@ class AnalyzeTests(unittest.TestCase):
         for version in (2, 3):
             with self.subTest(version=version):
                 report = analyze({"schema_version": version}, attempts)
+                self.assertEqual(report["kernel_errors"], {"type mismatch": 1})
                 self.assertEqual(report["official_seconds_median"], 3)
                 self.assertEqual(report["kernel_executions_median"], 5)
                 intents = report["intents"]

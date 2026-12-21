@@ -11,9 +11,5 @@ dev = ["ruff>=0.17.6", "ty>=1.0.0", "vastai==1.15.1"]
 [tool.ruff.lint]
 extend-select = ["I"]
 
-[tool.ruff]
-# The Arena downloader and the run analysis also run on macOS's Python 3.9.
-per-file-target-version = { "analyze.py" = "py39", "download_arena.py" = "py39" }
-
 [tool.ty.environment]
 python = ".venv"

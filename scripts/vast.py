@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run --script --locked --quiet
-# /// script
-# requires-python = ">=3.12"
-# dependencies = ["vastai==1.15.1"]
-# ///
+#!/usr/bin/env -S uv run --project scripts --locked --quiet
 
 """Manage one Vast.ai development instance from the repository root."""
 
@@ -531,7 +527,9 @@ class Session:
         self.check_rsync()
         image = os.getenv("VAST_IMAGE")
         if not image:
-            tag = hashlib.sha256(Path("cloud/Dockerfile").read_bytes()).hexdigest()[:16]
+            tag = hashlib.sha256(Path("scripts/Dockerfile").read_bytes()).hexdigest()[
+                :16
+            ]
             image = "ghcr.io/mkutay/libafl-llm-tools:" + tag
         login = os.getenv("VAST_LOGIN") or None
         if not login and image.startswith("ghcr.io/") and not published(image):
