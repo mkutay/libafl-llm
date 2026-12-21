@@ -86,6 +86,8 @@ def respond(req):
             return {'error':'unavailable site'}
         if 'simplified' in rows[0]['meta']:
             node = ty
+        if 'outOfScope' in rows[0]['meta'] and rhs == 'x1':
+            node = [{'const':[[{'Str':'PProd'},{'Str':'fst'}],0]}]
         return {'term':node,'original':rhs,'context':'#check (Type)\n\n'}
     if text=='fail frontend':
         raise SystemExit(1)
@@ -935,6 +937,18 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     assert!(minimal.iter().any(|(_, site, _, _)| !site.path.is_empty()));
     assert!(minimal.iter().any(|v| v.0 != minimal[0].0));
     assert!(minimal.iter().any(|v| v.3 != minimal[0].3));
+}
+
+#[test]
+fn an_out_of_scope_round_trip_excludes_only_that_site() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = IDENTITY.replace(r#""meta": {"#, r#""meta": {"outOfScope":true,"#);
+    let config = config(root.path(), &[&seed], Arm::Typed, 1, false);
+    replay(&config, &["Prop"]).unwrap();
+    let seed = &output(&config, "calibration.json")["seeds"][0];
+    assert_eq!(seed["admitted"], true);
+    assert_eq!(seed["eligible_sites"], 1);
+    assert_eq!(attempts(&config)[0].site.depth, 2);
 }
 
 #[test]

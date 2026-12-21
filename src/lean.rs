@@ -206,7 +206,11 @@ impl Frontend {
                 else {
                     continue;
                 };
-                let recovered = graph.insert(&decode(term)?, site.depth.into())?;
+                let recovered = match graph.insert(&decode(term)?, site.depth.into()) {
+                    Ok(id) => id,
+                    Err(error) if error.is::<OutOfScope>() => continue,
+                    Err(error) => return Err(error),
+                };
                 if graph.alpha_equal(req.original, recovered)? {
                     faithful.push(Prepared {
                         site,
