@@ -101,12 +101,32 @@ elif d.get("ssh_host") and d.get("ssh_port"):
   cat "$STATE/address"
 }
 
+# Check for a usable key before renting. Agent comments can differ from the file's.
+check_key() {
+  if ssh-keygen -y -P '' -f "$KEY" > /dev/null 2>&1; then
+    return 0
+  fi
+  if [ ! -f "$KEY.pub" ]; then
+    echo "need the public key file $KEY.pub to check the SSH agent" >&2
+  elif ssh-add -L 2> /dev/null | awk '
+    NR == FNR { type = $1; body = $2; next }
+    type && body && $1 == type && $2 == body { found = 1 }
+    END { exit !found }' "$KEY.pub" -; then
+    return 0
+  fi
+  local add=ssh-add
+  if [[ $OSTYPE == darwin* ]]; then add="ssh-add --apple-use-keychain"; fi
+  printf 'cannot use %s without a prompt. Run %s %q or set VAST_KEY to a key without a passphrase.\n' "$KEY" "$add" "$KEY" >&2
+  exit 1
+}
+
 # Keep ssh arguments separate. rsync -e needs a string and doubles embedded quotes.
 rsh() {
   local host port
   read -r host port <<< "$(address)"
   [ -n "$port" ] || return 1
-  SSH=(ssh -i "$KEY" -p "$port" -o "UserKnownHostsFile=$STATE/known_hosts" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=20)
+  SSH=(ssh -i "$KEY" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes
+    -o "UserKnownHostsFile=$STATE/known_hosts" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=20)
   DEST=root@$host
   printf -v RSH '"%s" ' "${SSH[@]//\"/\"\"}"
 }
@@ -173,6 +193,7 @@ up() {
     echo "instance $(cat "$STATE/id") exists; run cloud/vast.sh down first" >&2
     exit 1
   fi
+  check_key
   local image offer status
   image=$(image)
   if [[ $image == ghcr.io/* && -z ${VAST_LOGIN:-} ]] && ! published "$image"; then
@@ -220,8 +241,13 @@ except (ValueError, AttributeError):
     sleep 10
   done
   [ "$status" = running ]
-  for _ in $(seq 30); do
-    remote true 2> /dev/null && break
+  local ssh_error attempts=30
+  until ssh_error=$(remote true 2>&1); do
+    attempts=$((attempts - 1))
+    if [ "$attempts" -eq 0 ]; then
+      echo "instance $rented: SSH login failed: $ssh_error" >&2
+      exit 1
+    fi
     sleep 10
   done
   send

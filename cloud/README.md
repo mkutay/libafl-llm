@@ -17,6 +17,8 @@ libafl-llm itself is not in the image. `vast.sh` rents an instance of the image 
 2. Install rsync 3.1 or later; on a Mac, Homebrew's `rsync`.
 3. After the workflow first pushes the image, make the `libafl-llm-tools` package public in its GitHub settings. Otherwise set `VAST_LOGIN='-u USER -p TOKEN ghcr.io'`, with a token that can only read packages, so that Vast can pull it.
 
+SSH uses `~/.ssh/id_ed25519` by default. To use another key, set `VAST_KEY` to its private key path and register the corresponding public key with Vast. SSH authentication never prompts. If the key has a passphrase, keep its `.pub` file alongside it and load the key into your SSH agent before running `up`. For the default key, run `ssh-add --apple-use-keychain ~/.ssh/id_ed25519` on macOS or `ssh-add ~/.ssh/id_ed25519` elsewhere. A key without a passphrase works without an agent.
+
 ## Running
 
 ```sh
@@ -27,7 +29,9 @@ cloud/vast.sh run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$L
 cloud/vast.sh down      # destroys the instance; copy back anything you need first
 ```
 
-`up` refuses an image that ghcr.io does not serve yet. If startup fails or you interrupt it, even during the first build, `up` requests destruction and checks that the instance has left the account. If creation returns no ID or destruction cannot be confirmed, check the [Vast console](https://cloud.vast.ai/instances/) for a billable instance. A failed `sync` leaves the instance rented so you can retry.
+Before contacting Vast, `up` checks that the key works without a prompt and refuses an image that ghcr.io does not serve yet. Once the instance is running, `up` tries SSH up to 30 times. If all attempts fail, it prints the last error and skips the copy.
+
+If startup fails or you interrupt it, even during the first build, `up` requests destruction and checks that the instance has left the account. If creation returns no ID or destruction cannot be confirmed, check the [Vast console](https://cloud.vast.ai/instances/) for a billable instance. A failed `sync` leaves the instance rented so you can retry.
 
 A job runs in a login shell in `/opt/libafl-llm` on the instance. There the tool paths are in `LIBAFL_LLM_LEAN`, `LIBAFL_LLM_NANODA`, `LIBAFL_LLM_CON_LECHE` and `LIBAFL_LLM_LLVM`, and Ollama serves one request at a time. `run NAME` waits for the job and copies back `runs/NAME`, with the job's log, exit status and host description. It also copies back `runs/NAME.source`, which names the commit and lists uncommitted changes. If `run` stops, the job goes on; `wait NAME` resumes waiting. After changing the code, `sync` copies and builds it again; `push` copies other local files, such as a run folder's driver.
 
