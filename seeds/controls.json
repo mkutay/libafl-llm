@@ -1,0 +1,11 @@
+{
+  "files": {
+    "controls/002_badDef.lean": "ac886f706bdcceace78742a8de3670125b9234c251f1b3b6b9651a6d2cb218e9",
+    "controls/009_forallSortBad.lean": "91fdaad229dd2742f328b23db0c403f3b6057bfcaddf4a6bf28cf21e3998a15a",
+    "controls/010_nonTypeType.lean": "9cdd994bdaa36abd23de1eb5605867a24a062b3d9b2a8b7625a402ee02e7debd",
+    "controls/012_nonPropThm.lean": "3e5034463cefd1ef67ac0147119cc79d952c13b43809f2c914a50d308f973a4e",
+    "controls/014_selfProof.lean": "1b4332c0d1cf53b791f8c6f666495f685d7da80b70feab883a56aa55af55dfbe",
+    "controls/019_tut06_bad01.lean": "84aa9055a7d1c02b46c69c490da2bec23c89a3fa6c47e8b0f1d15348c2a2f681"
+  },
+  "revision": "e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b"
+}
