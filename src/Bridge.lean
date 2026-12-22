@@ -404,6 +404,19 @@ def runTerm (env : Environment) (scope : Command.Scope) (name : Name) (params : 
      currNamespace := scope.currNamespace, openDecls := scope.openDecls} {env} {} {} {} {}
   return (result, state.env)
 
+/-- The expression at `root` of `info`, if it has one, and how to replace it. -/
+def rootOf? : ConstantInfo → Root → Option (Expr × (Expr → ConstantInfo))
+  | .defnInfo d, .type => some (d.type, fun e => .defnInfo {d with type := e})
+  | .defnInfo d, .value => some (d.value, fun e => .defnInfo {d with value := e})
+  | .thmInfo d, .type => some (d.type, fun e => .thmInfo {d with type := e})
+  | .thmInfo d, .value => some (d.value, fun e => .thmInfo {d with value := e})
+  | .opaqueInfo d, .type => some (d.type, fun e => .opaqueInfo {d with type := e})
+  | .opaqueInfo d, .value => some (d.value, fun e => .opaqueInfo {d with value := e})
+  | .axiomInfo d, .type => some (d.type, fun e => .axiomInfo {d with type := e})
+  | .inductInfo d, .type => some (d.type, fun e => .inductInfo {d with type := e})
+  | .ctorInfo d, .type => some (d.type, fun e => .ctorInfo {d with type := e})
+  | _, _ => none
+
 def inspect (p : Program) : IO Json := do
   let mut groups := #[]
   let mut targets := 0
@@ -411,13 +424,12 @@ def inspect (p : Program) : IO Json := do
   for n in p.locals do
     let some info := p.target? n | continue
     let (env, scope) ← p.siteScope info
-    let walkRoot (root : Root) (e : Expr) (expected : Option Expr) : IO Walk := do
+    let walkRoot (root : Root) (expected : Option Expr) : IO Walk := do
+      let some (e, _) := rootOf? info root | return {}
       let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
       return (← runTerm env scope n info.levelParams task).1
-    let typeSites ← walkRoot .type info.type none
-    let valueSites ← match info.value? (allowOpaque := true) with
-      | none => pure {}
-      | some v => walkRoot .value v (some info.type)
+    let typeSites ← walkRoot .type none
+    let valueSites ← walkRoot .value (some info.type)
     let eligible := typeSites.eligible ++ valueSites.eligible
     if !eligible.isEmpty then groups := groups.push eligible
     targets := targets + 1
@@ -434,18 +446,6 @@ partial def replace (site : Site) (src : String) (e : Expr) (xs : Array Expr := 
   match ← readTerm xs src with
   | .ok r => return if same e r then .error .unchanged else .ok r
   | .error error => return .error error
-
-def setRoot : ConstantInfo → Root → Expr → ConstantInfo
-  | .defnInfo d, .type, e => .defnInfo {d with type := e}
-  | .defnInfo d, .value, e => .defnInfo {d with value := e}
-  | .thmInfo d, .type, e => .thmInfo {d with type := e}
-  | .thmInfo d, .value, e => .thmInfo {d with value := e}
-  | .opaqueInfo d, .type, e => .opaqueInfo {d with type := e}
-  | .opaqueInfo d, .value, e => .opaqueInfo {d with value := e}
-  | .axiomInfo d, .type, e => .axiomInfo {d with type := e}
-  | .inductInfo d, .type, e => .inductInfo {d with type := e}
-  | .ctorInfo d, .type, e => .ctorInfo {d with type := e}
-  | info, _, _ => info
 
 /-- The local recursors of the inductive block `all`, by name. -/
 def recursors (env : Kernel.Environment) (all : List Name) : Array Name :=
@@ -493,8 +493,7 @@ structure Edit where
 def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let n := change.site.declaration
   let some info := p.target? n | throw (IO.userError "missing target")
-  let some root := if change.site.root == .type then some info.type else info.value? (allowOpaque := true)
-    | throw (IO.userError "missing value")
+  let some (root, setRoot) := rootOf? info change.site.root | throw (IO.userError "missing root")
   let block := p.block? info
   let (siteEnv, scope) ← p.siteScope info
   let (result, replyEnv) ← runTerm siteEnv scope n info.levelParams
@@ -522,7 +521,7 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let locals := p.locals[:index].toArray ++ added ++ p.locals[index:].toArray
   let start ← p.start n
   let starts := added.foldl (·.insert · start) p.starts
-  let changed := setRoot info change.site.root replacement
+  let changed := setRoot replacement
   let some all := block | return .ok {p with env := env.add changed, locals, starts}
   let (regenerated, fresh) ← regenerate env all changed
   -- New recursors follow the rest of the block.
