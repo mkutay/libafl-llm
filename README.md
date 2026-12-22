@@ -22,16 +22,16 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 
 ### What the model sees
 
-For example, this is the complete `minimal` prompt for the `same` intent at the site `motive N.zero` in the type of `nRec` from [070_nRec](seeds/tutorial/070_nRec.lean). The worker names the binders around a site `x1`, `x2` and so on. The syntax comment asks for core Lean, although replies can also use `Init`'s notation.
+For example, this is the complete `minimal` prompt for the `same` intent at the site `motive N.zero` in the type of `nRec` from [070_nRec](seeds/tutorial/070_nRec.lean). The worker names the binders around a site `x1`, `x2` and so on.
 
 ```lean
 -- You are testing the Lean 4 kernel's type checker.
 -- Replace the right-hand side of the example with a different term that has the same value, so that the declaration is still accepted.
 -- The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance.
 -- Your replacement scores when the kernel accepts it after checking work that the original did not need. A term with a different value is rejected and scores nothing.
--- There is no notation. Write core Lean: `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, constants with their universe levels such as `@Eq.refl.{1}` and projections such as `p.1`.
--- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. There are no operators such as `+` or `∧`; for example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.
--- Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.
+-- Write Lean terms such as `fun (x : A) => b`, `∀ (x : A), B`, `let x : A := v; b`, application `f a`, `@f a` to give implicit arguments, `Prop`, `Type`, `Sort 2`, constants with their universe levels such as `@Eq.refl.{1}` and projections such as `p.1`.
+-- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. For example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.
+-- Notation such as numerals, `+`, `∧` or `if` works where the environment declares what it stands for. Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.
 
 universe u
 -- x1 is in scope.
