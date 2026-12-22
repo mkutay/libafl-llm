@@ -724,17 +724,19 @@ fn recheck<'a>(
     Ok(())
 }
 
-/// Include the source identity in the calibration log even when the frontend
-/// fails before there are any bytes to send to a checker.
-fn export_source(frontend: &mut Frontend, source: &Source, log: &mut Vec<Value>) -> Result<Export> {
-    frontend.export(source).inspect_err(|error| {
-        log.push(json!({
-            "name": source.name,
-            "source_sha256": source.sha256,
-            "frontend_error": error.to_string(),
-            "checked": null,
-        }));
-    })
+/// Fills `row` of `calibration.json` with `step`, then logs it, with the error
+/// if `step` failed, so that the log shows how far each input got.
+fn logged<T>(
+    log: &mut Vec<Value>,
+    mut row: Value,
+    step: impl FnOnce(&mut Value) -> Result<T>,
+) -> Result<T> {
+    let result = step(&mut row);
+    if let Err(error) = &result {
+        row["error"] = json!(error.to_string());
+    }
+    log.push(row);
+    result
 }
 
 /// Require rejection of the negative controls and a parse error on a broken row.
@@ -749,18 +751,18 @@ fn validate_checkers(
     let all = checkers.comparisons();
     let mut malformed = None;
     for fixture in fixtures {
-        let export = export_source(frontend, fixture, controls)?;
-        let checked = checkers.check(&export.bytes, work, &all)?;
-        sound &= checked
-            .verdicts()
-            .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
-        controls.push(json!({
-            "name": fixture.name,
-            "source_sha256": fixture.sha256,
-            "sha256": export.sha256,
-            "checked": checked,
-        }));
-        require_checker_setup(&checked, format_args!("on control {}", fixture.name))?;
+        let row = json!({"name": fixture.name, "source_sha256": fixture.sha256, "checked": null});
+        let export = logged(controls, row, |row| {
+            let export = frontend.export(fixture)?;
+            row["sha256"] = json!(export.sha256);
+            let checked = checkers.check(&export.bytes, work, &all)?;
+            row["checked"] = json!(checked);
+            require_checker_setup(&checked, format_args!("on control {}", fixture.name))?;
+            sound &= checked
+                .verdicts()
+                .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
+            Ok(export)
+        })?;
         // A valid header followed by a broken row must be a parse error everywhere.
         if malformed.is_none() {
             let header = export
@@ -772,10 +774,14 @@ fn validate_checkers(
         }
     }
     let malformed = malformed.ok_or("missing rejection controls")?;
-    let checked = checkers.check(&malformed, work, &all)?;
-    sound &= checked.verdicts().all(|(_, v)| v == Verdict::ParseError);
-    controls.push(json!({"name": "malformed", "sha256": sha256(&malformed), "checked": checked}));
-    require_checker_setup(&checked, "on the malformed control")?;
+    let row = json!({"name": "malformed", "sha256": sha256(&malformed), "checked": null});
+    logged(controls, row, |row| {
+        let checked = checkers.check(&malformed, work, &all)?;
+        row["checked"] = json!(checked);
+        require_checker_setup(&checked, "on the malformed control")?;
+        sound &= checked.verdicts().all(|(_, v)| v == Verdict::ParseError);
+        Ok(())
+    })?;
     if !sound {
         return Err("an oracle control was not refused as expected; see calibration.json".into());
     }
@@ -802,51 +808,50 @@ fn calibrate_seeds(
     let mut seen = HashSet::new();
     let (mut corpus, mut baseline) = (Vec::new(), BTreeSet::new());
     for source in candidates {
-        let seed = export_source(&mut parents.frontend, &source, log)?;
-        if !seen.insert(seed.sha256.clone()) {
-            log.push(json!({
-                "name": source.name, "source_sha256": source.sha256, "sha256": seed.sha256,
-                "skipped": {"reason": "duplicate"}, "admitted": false, "checked": null,
-            }));
-            continue;
-        }
-        let checked = checkers.check(&seed.bytes, &work, &all)?;
-        let mut row = json!({
-            "name": source.name, "source_sha256": source.sha256, "sha256": seed.sha256,
-            "checked": checked, "admitted": false,
+        let row = json!({
+            "name": source.name, "source_sha256": source.sha256, "checked": null, "admitted": false,
         });
-        let setup = require_checker_setup(&checked, format_args!("on seed {}", source.name));
-        if setup.is_err() || checked.official.verdict != Verdict::Accepted {
-            log.push(row);
-            setup?;
-            continue;
-        }
-        let sites = parents.frontend.inspect()?;
-        let eligible = parents.admit(&seed.sha256, sites.eligible)?;
-        let admitted = eligible.sites > 0;
-        row["targets"] = json!(sites.targets);
-        row["sites"] = json!(sites.sites);
-        row["eligible_targets"] = json!(eligible.targets);
-        row["eligible_sites"] = json!(eligible.sites);
-        row["admitted"] = json!(admitted);
-        if !admitted {
-            row["skipped"] = json!({"reason": "no_eligible_sites"});
-        }
-        log.push(row);
-        if admitted {
-            compared.insert(seed.sha256.clone(), checked.accepted_by());
-            if let Some(coverage) = checked.coverage {
-                baseline.extend(coverage.regions);
+        let admitted = logged(log, row, |row| {
+            let seed = parents.frontend.export(&source)?;
+            row["sha256"] = json!(seed.sha256);
+            if !seen.insert(seed.sha256.clone()) {
+                row["skipped"] = json!({"reason": "duplicate"});
+                return Ok(None);
             }
-            fs::write(
-                output.join(format!("inputs/{}.ndjson", seed.sha256)),
-                &seed.bytes,
-            )?;
-            corpus.push(AdmittedSeed {
-                name: source.name,
-                export: seed,
-            });
+            let checked = checkers.check(&seed.bytes, &work, &all)?;
+            row["checked"] = json!(checked);
+            require_checker_setup(&checked, format_args!("on seed {}", source.name))?;
+            if checked.official.verdict != Verdict::Accepted {
+                return Ok(None);
+            }
+            let sites = parents.frontend.inspect()?;
+            row["targets"] = json!(sites.targets);
+            row["sites"] = json!(sites.sites);
+            let eligible = parents.admit(&seed.sha256, sites.eligible)?;
+            row["eligible_targets"] = json!(eligible.targets);
+            row["eligible_sites"] = json!(eligible.sites);
+            if eligible.sites == 0 {
+                row["skipped"] = json!({"reason": "no_eligible_sites"});
+                return Ok(None);
+            }
+            row["admitted"] = json!(true);
+            Ok(Some((seed, checked)))
+        })?;
+        let Some((seed, checked)) = admitted else {
+            continue;
+        };
+        compared.insert(seed.sha256.clone(), checked.accepted_by());
+        if let Some(coverage) = checked.coverage {
+            baseline.extend(coverage.regions);
         }
+        fs::write(
+            output.join(format!("inputs/{}.ndjson", seed.sha256)),
+            &seed.bytes,
+        )?;
+        corpus.push(AdmittedSeed {
+            name: source.name,
+            export: seed,
+        });
     }
     eprintln!(
         "Seed calibration ({} selected, {} admitted)",

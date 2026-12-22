@@ -119,7 +119,8 @@ Use only trusted sources. Lean executes commands such as `run_cmd` during elabor
 
 The worker exchanges JSON lines over stdin and stdout and writes large exports
 in a private temporary directory. In `calibration.json`, `source_sha256` identifies
-the source and `sha256` identifies the bytes seen by the checkers. The run stores
+the source and `sha256` identifies the bytes seen by the checkers. A row whose input
+stopped calibration also records the `error`. The run stores
 admitted and checked exports in `inputs/`. For more options, use `cargo run -- fuzz --help`.
 
 The directory provided in `--output` receives the recorded run if everything succeeds and any preliminary results on error. The analyse script is found in the `scripts` directory.

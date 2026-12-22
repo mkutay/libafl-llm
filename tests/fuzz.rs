@@ -79,7 +79,7 @@ for line in sys.stdin:
         Path("input.ndjson").write_text(current["bytes"])
         answer = {"exported": None}
     elif operation == "inspect":
-        answer = {"sites": current["sites"]}
+        answer = current.get("inspect", {"sites": current["sites"]})
     elif operation == "remember":
         retained[argument] = current
         answer = {"remembered": None}
@@ -1210,7 +1210,23 @@ fn a_source_error_stops_before_any_model_request() {
     assert!(err.contains("seed-0000.lean: invalid source"), "{err}");
     let row = &output(&config, "calibration.json")["seeds"][0];
     assert_eq!(row["source_sha256"], sha256(b"def broken :="));
-    assert_eq!(row["frontend_error"], err);
+    assert_eq!(row["error"], err);
     assert_eq!(row["checked"], Value::Null);
     assert!(!config.harness.output.join("attempts.jsonl").exists());
+}
+
+#[test]
+fn a_failed_inspection_keeps_the_checked_seed_in_the_calibration_log() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
+    let table = root.path().join("bin/lean.json");
+    let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
+    exports["def seed0 : Type := Prop\n"]["inspect"] = json!({"error": "no sites"});
+    fs::write(&table, serde_json::to_vec(&exports).unwrap()).unwrap();
+    let err = replay(&config, &[]).unwrap_err().to_string();
+    assert_eq!(err, "no sites");
+    let row = &output(&config, "calibration.json")["seeds"][0];
+    assert_eq!(row["checked"]["official"]["verdict"], "accepted");
+    assert_eq!(row["error"], err);
+    assert_eq!(row["admitted"], false);
 }
