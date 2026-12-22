@@ -323,6 +323,39 @@ impl Frontend {
     }
 }
 
+/// The targets and sites in groups of sites, one group per target.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counts {
+    pub(crate) targets: usize,
+    pub(crate) sites: usize,
+}
+
+impl Counts {
+    pub(crate) fn of<T>(groups: &[Vec<T>]) -> Self {
+        Self {
+            targets: groups.len(),
+            sites: groups.iter().map(Vec::len).sum(),
+        }
+    }
+}
+
+/// Prepare each parent once, before admitting it to the scheduler.
+pub(crate) struct Parents {
+    pub(crate) frontend: Frontend,
+    pub(crate) entries: HashMap<String, Vec<Vec<Prepared>>>,
+}
+
+impl Parents {
+    pub(crate) fn admit(&mut self, hash: &str, eligible: Vec<Vec<Prepared>>) -> Result<Counts> {
+        let counts = Counts::of(&eligible);
+        if counts.sites > 0 {
+            self.frontend.remember(hash)?;
+            self.entries.insert(hash.to_owned(), eligible);
+        }
+        Ok(counts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;

@@ -27,8 +27,8 @@ use crate::{
     arms::{Arm, Intent},
     checkers::Checked,
     fuzz::failure,
-    lean::{Edited, Frontend, Site},
-    model::{self, Parents},
+    lean::{Edited, Frontend, Parents, Site},
+    model,
     ollama::Reply,
     sha256,
 };
