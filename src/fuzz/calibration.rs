@@ -6,7 +6,6 @@ use std::{
     fs,
     path::Path,
     rc::Rc,
-    time::Duration,
 };
 
 use serde::Serialize;
@@ -49,12 +48,12 @@ pub(super) fn setup(
         &harness.lean,
         &harness.comparisons,
         &harness.llvm,
-        harness.timeout,
+        harness.checker_timeout,
     )?;
     let model_digest = digest.map(|read| read()).transpose()?;
 
     let mut parents = Parents {
-        frontend: Frontend::new(&harness.lean, Duration::from_secs(60))?,
+        frontend: Frontend::new(&harness.lean, harness.worker_timeout)?,
         entries: Default::default(),
     };
     let output = &harness.output;

@@ -265,7 +265,8 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             .into(),
             llvm,
             output: root.join("runs/run"),
-            timeout: Duration::from_secs(5),
+            checker_timeout: Duration::from_secs(5),
+            worker_timeout: Duration::from_secs(60),
         },
         arm,
         intents: Intent::ALL.to_vec(),
@@ -552,6 +553,8 @@ fn run_records_the_configuration_and_toolchain() {
         "comparisons",
         "llvm",
         "timeout",
+        "checker_timeout",
+        "worker_timeout",
         "model_timeout",
     ] {
         assert!(run.get(field).is_none(), "unexpected config field {field}");

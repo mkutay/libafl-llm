@@ -52,7 +52,10 @@ pub struct Harness {
     pub output: PathBuf,
     /// The deadline for each checker process.
     #[serde(rename = "checker_timeout_ms", serialize_with = "milliseconds")]
-    pub timeout: Duration,
+    pub checker_timeout: Duration,
+    /// The deadline for each Lean worker request, recorded with the frontend.
+    #[serde(skip)]
+    pub worker_timeout: Duration,
 }
 
 fn milliseconds<S: Serializer>(

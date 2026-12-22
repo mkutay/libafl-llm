@@ -116,6 +116,9 @@ struct HarnessArgs {
     /// Deadline for each checker process in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     timeout_ms: u64,
+    /// Deadline for each Lean worker request, such as finding a file's sites, in milliseconds.
+    #[arg(long, default_value_t = 60_000)]
+    worker_timeout_ms: u64,
 }
 
 impl HarnessArgs {
@@ -132,7 +135,8 @@ impl HarnessArgs {
             .into(),
             llvm: self.llvm,
             output: self.output,
-            timeout: Duration::from_millis(self.timeout_ms),
+            checker_timeout: Duration::from_millis(self.timeout_ms),
+            worker_timeout: Duration::from_millis(self.worker_timeout_ms),
         }
     }
 }
@@ -244,10 +248,19 @@ mod tests {
                 "test"
             );
             assert_eq!(command(&[]).timeout_ms, 30_000);
+            assert_eq!(command(&[]).worker_timeout_ms, 60_000);
             assert_eq!(command(&[]).controls, PathBuf::from("seeds/controls.json"));
-            let harness = command(&["--controls", "bad", "--timeout-ms", "15"]);
+            let harness = command(&[
+                "--controls",
+                "bad",
+                "--timeout-ms",
+                "15",
+                "--worker-timeout-ms",
+                "300000",
+            ]);
             assert_eq!(harness.controls, PathBuf::from("bad"));
             assert_eq!(harness.timeout_ms, 15);
+            assert_eq!(harness.worker_timeout_ms, 300_000);
         }
     }
 
