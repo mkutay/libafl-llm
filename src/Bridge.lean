@@ -22,8 +22,6 @@ structure Program where
   env : Kernel.Environment
   /-- Local constants in declaration order. -/
   locals : Array Name
-  /-- The safe, non-internal local constants. They are the export's roots. -/
-  roots : Array Name
   /-- For each local constant, the kernel environment at the start of its
   command. Only there does Lean keep the state of extensions such as instances,
   notation and structures. -/
@@ -70,10 +68,19 @@ def Program.siteScope (p : Program) (info : ConstantInfo) : IO Environment :=
     | _, _ => []
   p.scope (p.boundary info) types
 
+/-- Neither unsafe nor partial. Lean compiles each recursive definition through a
+partial copy, `_unsafe_rec`, which Nanoda and con-leche decline. A safe
+declaration cannot use either kind. -/
+def safe (info : ConstantInfo) : Bool :=
+  !info.isUnsafe && !info.isPartial
+
+/-- Exports the safe local constants, internal and private ones included, so that
+every declaration after an edit is checked against it. -/
 def Program.export (p : Program) : IO Unit :=
+  let roots := p.locals.filter fun n => (p.env.find? n).any safe
   IO.FS.withFile "input.ndjson" .write fun h =>
     IO.withStdout (.ofHandle h)
-      (LeanExport.dumpEnv (Environment.ofKernelEnv p.env) (some p.roots.toList))
+      (LeanExport.dumpEnv (Environment.ofKernelEnv p.env) (some roots.toList))
 
 structure Source where
   name : String
@@ -131,17 +138,25 @@ def load (headers : Headers) (src : Source) : IO Program := do
   checkMessages state.commandState.messages
   let env := state.commandState.env
   let locals := (← env.getLocalConstantInfos).map (·.name)
-  let roots := locals.filter fun n => !n.isInternal && (env.find? n).any (!·.isUnsafe)
-  if roots.isEmpty then throw (IO.userError "no exportable declarations")
+  unless locals.any (fun n => (env.find? n).any safe) do
+    throw (IO.userError "no exportable declarations")
   let starts := commandStarts (afterCommands state.initialSnap #[base]) locals
-  return {header := base, env := env.toKernelEnv, locals, roots, starts}
+  return {header := base, env := env.toKernelEnv, locals, starts}
 
-/-- Declarations whose type or value an edit replaces. The kernel generates
+/-- Safe declarations whose type or value an edit replaces. The kernel generates
 recursors, so an edit to an inductive type or a constructor regenerates them. -/
-def editable : ConstantInfo → Bool
-  | .defnInfo d => d.safety == .safe
-  | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ | .inductInfo _ | .ctorInfo _ => true
-  | _ => false
+def editable (info : ConstantInfo) : Bool :=
+  safe info && match info with
+    | .defnInfo _ | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ | .inductInfo _ | .ctorInfo _ => true
+    | .quotInfo _ | .recInfo _ => false
+
+/-- The local constant `name`, if it is a mutation target: it is editable, and
+its name without any private prefix is not internal. -/
+def Program.target? (p : Program) (name : Name) : Option ConstantInfo := do
+  guard (p.env.constants.map₂.contains name && !(privateToUserName name).isInternal)
+  let info ← p.env.find? name
+  guard (editable info)
+  return info
 
 inductive Root where
   | type | value
@@ -225,8 +240,10 @@ def binderText (n : Name) (bi : BinderInfo) (ty : String) : String :=
 def universes (ps : List Name) (indent := "") : String :=
   if ps.isEmpty then "" else indent ++ "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
 
+/-- Prints `e` with every detail except private prefixes. With them, a private
+name does not read back as one identifier. -/
 def printExpr (e : Expr) (limit : Nat) : TermElabM String :=
-  withOptions (·.setBool `pp.all true) do
+  withOptions (fun o => (o.setBool `pp.all true).setBool `pp.privateNames false) do
     let t ← withReducible (PrettyPrinter.delab e)
     let s := (← PrettyPrinter.ppTerm t).pretty 1000000
     if s.utf8ByteSize > limit then throwError "field too long"
@@ -295,7 +312,9 @@ def signatures (es : Array Expr) : TermElabM String := do
     let some ty ← observing? (withLCtx {} #[] (printExpr info.type 400)) | continue
     let ps := info.levelParams
     let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
-    out := out ++ "section\n" ++ universes ps "  " ++ s!"  #check (@{n}{levels} : {ty})\nend\n\n"
+    -- As `printExpr` would print the constant.
+    let name ← unresolveNameGlobal n (fullNames := true)
+    out := out ++ "section\n" ++ universes ps "  " ++ s!"  #check (@{name}{levels} : {ty})\nend\n\n"
   return out
 
 def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
@@ -369,9 +388,8 @@ def inspect (p : Program) : IO Json := do
   let mut groups := #[]
   let mut targets := 0
   let mut sites := 0
-  for n in p.roots do
-    let some info := p.env.find? n | continue
-    unless editable info do continue
+  for n in p.locals do
+    let some info := p.target? n | continue
     let env ← p.siteScope info
     let walkRoot (root : Root) (e : Expr) (expected : Option Expr) : IO Walk := do
       let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
@@ -454,9 +472,7 @@ structure Edit where
 
 def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let n := change.site.declaration
-  unless p.roots.contains n do throw (IO.userError "missing target")
-  let some info := p.env.find? n | throw (IO.userError "missing declaration")
-  unless editable info do throw (IO.userError "uneditable declaration")
+  let some info := p.target? n | throw (IO.userError "missing target")
   let some root := if change.site.root == .type then some info.type else info.value? (allowOpaque := true)
     | throw (IO.userError "missing value")
   let block := p.block? info
