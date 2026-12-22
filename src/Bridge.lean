@@ -241,6 +241,20 @@ def binderText (n : Name) (bi : BinderInfo) (ty : String) : String :=
 def universes (ps : List Name) (indent := "") : String :=
   if ps.isEmpty then "" else indent ++ "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
 
+/-- Byte limits of prompt fields: a term, an expected type, and a binder or
+dependency type. -/
+def termBytes : Nat := 1200
+def expectedBytes : Nat := 600
+def contextBytes : Nat := 400
+/-- The most constants whose signatures `typed` shows. -/
+def maxSignatures : Nat := 12
+/-- Bounds on the walk of one type or value: the subterms it visits, the eligible
+sites it keeps, the length of a site's path and the binders in scope. -/
+def maxVisits : Nat := 2048
+def maxEligible : Nat := 128
+def maxPath : Nat := 256
+def maxBinders : Nat := 64
+
 /-- Prints `e` with every detail except private prefixes. With them, a private
 name does not read back as one identifier. -/
 def printExpr (e : Expr) (limit : Nat) : TermElabM String :=
@@ -302,15 +316,16 @@ partial def stripMetadata (e : Expr) : Expr :=
 def same (a b : Expr) : Bool :=
   (stripMetadata a).eqv (stripMetadata b)
 
-/-- The signatures of the first 12 constants that `es` use, in order of use. -/
+/-- The signatures of the first `maxSignatures` constants that `es` use, in order of
+use. -/
 def signatures (es : Array Expr) : TermElabM String := do
   let mut seen : NameSet := {}
   let mut out := ""
   for n in es.flatMap (·.getUsedConstants) do
-    if seen.size == 12 || seen.contains n then continue
+    if seen.size == maxSignatures || seen.contains n then continue
     seen := seen.insert n
     let some info := (← getEnv).find? n | continue
-    let some ty ← observing? (withLCtx {} #[] (printExpr info.type 400)) | continue
+    let some ty ← observing? (withLCtx {} #[] (printExpr info.type contextBytes)) | continue
     let ps := info.levelParams
     let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
     -- As `printExpr` would print the constant.
@@ -319,7 +334,7 @@ def signatures (es : Array Expr) : TermElabM String := do
   return out
 
 def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
-  let raw ← printExpr (e.instantiateRev xs) 1200
+  let raw ← printExpr (e.instantiateRev xs) termBytes
   let original := if e.isLambda then "@(" ++ raw ++ ")" else raw
   let .ok recovered ← readTerm xs original | throwError "term failed to round trip"
   unless same recovered e do throwError "round trip changed expression"
@@ -329,10 +344,10 @@ def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prep
   for x in xs do
     let decl ← x.fvarId!.getDecl
     names := names.push decl.userName
-    binders := binders ++ binderText decl.userName decl.binderInfo (← printExpr decl.type 400)
+    binders := binders ++ binderText decl.userName decl.binderInfo (← printExpr decl.type contextBytes)
   let context ← signatures #[e, expected]
   let declarations := universes ps ++ (if binders.isEmpty then "" else "variable" ++ binders ++ "\n")
-  let ty ← printExpr expected 600
+  let ty ← printExpr expected expectedBytes
   let context := context ++ declarations ++ "\n-- Expected type of the replacement\n#check (" ++ ty ++ ")\n\n"
   return {site, original, universes := ps, locals := names, context}
 
@@ -353,7 +368,8 @@ structure Walk where
 site, and it is eligible if its original reads back unchanged. -/
 partial def walk (site : Site) (xs : Array Expr) (e : Expr) (expected : Option Expr)
     (stats : Walk) : TermElabM Walk := do
-  if stats.visits >= 2048 || stats.eligible.size >= 128 || site.path.size >= 256 || xs.size > 64 then
+  if stats.visits >= maxVisits || stats.eligible.size >= maxEligible ||
+      site.path.size >= maxPath || xs.size > maxBinders then
     return stats
   let mut stats := {stats with visits := stats.visits + 1}
   -- Metadata describes the source location or annotation, not a separate term.
