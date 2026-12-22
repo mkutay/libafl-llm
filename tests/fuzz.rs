@@ -7,13 +7,14 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
 use libafl_llm::{
     arms::{Arm, Intent},
     checkers::{Comparison, Verdict},
-    fuzz::{self, Config},
+    fuzz::{self, Config, Harness, SiteCheckConfig},
     mutator::{Attempt, Disposition},
     ollama::{Reply, Sampling},
     sha256,
@@ -140,6 +141,8 @@ const AXIOM: &str = "axiom";
 const ONE_OF_TWO: &str = "two";
 /// Two declarations with eligible sites, two of them under binders.
 const TWO_TARGETS: &str = "two targets";
+const SITE_SAMPLE: &str = "site sample";
+const BAD_EDITS: &str = "bad edits";
 /// One declaration with five sites, two of them eligible.
 const IDENTITY: &str = "id";
 /// One declaration with a site but no eligible one.
@@ -173,6 +176,15 @@ fn fixture(name: &str) -> Value {
         ONE_SITE | AXIOM => (1, 1, json!([[prop]])),
         ONE_OF_TWO => (2, 2, json!([[prop]])),
         TWO_TARGETS => (2, 4, json!([[id, domain], [prop]])),
+        SITE_SAMPLE => {
+            let body = prepared("id", "x1", "value", &["lamBody", "lamType"], &["x1"]);
+            (2, 4, json!([[id, domain, body], [prop]]))
+        }
+        BAD_EDITS => {
+            let invalid = prepared("bad", "bad term", "type", &[], &[]);
+            let error = prepared("bad", "fail frontend", "value", &[], &[]);
+            (2, 3, json!([[invalid, error], [prop]]))
+        }
         IDENTITY => (1, 5, json!([[id, domain]])),
         NO_ELIGIBLE => (1, 1, json!([])),
         "reject" => (0, 0, json!([])),
@@ -181,11 +193,13 @@ fn fixture(name: &str) -> Value {
     let bytes = export_bytes(name);
     let app = json!({"bytes": format!("{bytes}{{\"app\":true}}\n")});
     let floor = json!({"bytes": format!("{bytes}{{\"app\":\"floor\"}}\n")});
-    json!({
+    let mut fixture = json!({
         "bytes": bytes,
         "sites": {"targets": targets, "sites": sites, "eligible": eligible},
         "replies": {
             "Prop": {"unchanged": null},
+            "x1": {"unchanged": null},
+            "x2": {"unchanged": null},
             "List.nil": {"out_of_scope": "Unknown identifier `List.nil`"},
             "fail frontend": {"error": "worker error"},
             BETA: app,
@@ -194,7 +208,13 @@ fn fixture(name: &str) -> Value {
             NESTED: {"bytes": format!("{bytes}{{\"app\":\"nested\"}}\n")},
             "let y := (Prop); @y": floor,
         },
-    })
+    });
+    if name == SITE_SAMPLE {
+        fixture["replies"]["let y := (x1); @y"] = app;
+        fixture["replies"]["let y := (x2); @y"] =
+            json!({"bytes": format!("{bytes}{{\"letE\":true}}\n")});
+    }
+    fixture
 }
 
 fn reply(text: &str) -> Reply {
@@ -233,17 +253,20 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
     )
     .unwrap();
     Config {
-        seeds: candidates,
-        group: "seed-".into(),
-        controls,
-        lean,
-        comparisons: [
-            (Comparison::Nanoda, nanoda),
-            (Comparison::ConLeche, con_leche),
-        ]
-        .into(),
-        llvm,
-        output: root.join("runs/run"),
+        harness: Harness {
+            seeds: candidates,
+            group: "seed-".into(),
+            controls,
+            lean,
+            comparisons: [
+                (Comparison::Nanoda, nanoda),
+                (Comparison::ConLeche, con_leche),
+            ]
+            .into(),
+            llvm,
+            output: root.join("runs/run"),
+            timeout: Duration::from_secs(5),
+        },
         arm,
         intents: Intent::ALL.to_vec(),
         requests: requests.try_into().unwrap(),
@@ -258,7 +281,6 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             num_ctx: 4096.try_into().unwrap(),
             num_predict: 256.try_into().unwrap(),
         },
-        timeout: Duration::from_secs(5),
     }
 }
 
@@ -273,7 +295,7 @@ fn replay(config: &Config, replies: &[&str]) -> libafl_llm::Result<Summary> {
 }
 
 fn attempts(config: &Config) -> Vec<Attempt> {
-    fs::read_to_string(config.output.join("attempts.jsonl"))
+    fs::read_to_string(config.harness.output.join("attempts.jsonl"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -281,7 +303,7 @@ fn attempts(config: &Config) -> Vec<Attempt> {
 }
 
 fn output(config: &Config, name: &str) -> Value {
-    serde_json::from_slice(&fs::read(config.output.join(name)).unwrap()).unwrap()
+    serde_json::from_slice(&fs::read(config.harness.output.join(name)).unwrap()).unwrap()
 }
 
 /// Inject a failure on a particular export check, preserving the stub's usual responses.
@@ -306,7 +328,7 @@ fi
 }
 
 fn checker_calls(config: &Config) -> usize {
-    fs::read_to_string(config.output.join("work/checker-calls"))
+    fs::read_to_string(config.harness.output.join("work/checker-calls"))
         .unwrap()
         .trim()
         .parse()
@@ -315,6 +337,190 @@ fn checker_calls(config: &Config) -> usize {
 
 const CON_LECHE_SETUP_ERROR: &str = "echo 'con-leche: unknown option' >&2; exit 3";
 
+fn site_command(config: &Config) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_libafl-llm"));
+    command.arg("check-sites");
+    for (flag, path) in [
+        ("--lean", &config.harness.lean),
+        ("--nanoda", &config.harness.comparisons[&Comparison::Nanoda]),
+        (
+            "--con-leche",
+            &config.harness.comparisons[&Comparison::ConLeche],
+        ),
+        ("--llvm", &config.harness.llvm),
+        ("--output", &config.harness.output),
+        ("--seeds", &config.harness.seeds),
+        ("--controls", &config.harness.controls),
+    ] {
+        command.arg(flag).arg(path);
+    }
+    command
+}
+
+fn sites(config: &Config) -> Vec<Value> {
+    fs::read_to_string(config.harness.output.join("sites.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn check_sites_round_trips_the_corpus_and_samples_each_root() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(
+        root.path(),
+        &[SITE_SAMPLE, SITE_SAMPLE, NO_ELIGIBLE, AXIOM],
+        Arm::Typed,
+        1,
+        false,
+    );
+    let result = site_command(&config).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8(result.stdout).unwrap().lines().count(), 1);
+    let run = output(&config, "run.json");
+    assert_eq!(run["wrappers"], 1);
+    assert_eq!(run["frontend"]["timeout_ms"], 60_000);
+    assert_eq!(run["checker_timeout_ms"], 10_000);
+    assert!(run.get("model").is_none() && run.get("model_digest").is_none());
+    assert!(config.harness.output.join("regions.json").exists());
+    assert_eq!(
+        output(&config, "calibration.json")["seeds"][1]["admitted"],
+        false
+    );
+
+    let rows = sites(&config);
+    let expected = [
+        (0, "id", "value", Some("x2")),
+        (0, "id", "type", Some("x1")),
+        (0, "id", "value", None),
+        (0, "first", "value", Some("Prop")),
+        (3, "first", "value", Some("Prop")),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (seed, declaration, root, original)) in rows.iter().zip(expected) {
+        let source = if seed == 0 { SITE_SAMPLE } else { AXIOM };
+        assert_eq!(row["parent"], sha256(export_bytes(source).as_bytes()));
+        assert_eq!(row["seed"], format!("seed-{seed:04}"));
+        assert_eq!(row["site"]["declaration"], declaration);
+        assert_eq!(row["site"]["root"], root);
+        assert_eq!(
+            row["round_trip"],
+            json!({"disposition": "unchanged", "error": null})
+        );
+        let Some(original) = original else {
+            assert!(row.get("wrapper").is_none());
+            continue;
+        };
+        let wrapper = &row["wrapper"];
+        assert_eq!(wrapper["reply"], format!("let y := ({original}); @y"));
+        assert_eq!(wrapper["disposition"], "checked");
+        assert_eq!(wrapper["error"], Value::Null);
+        let hash = wrapper["mutant"].as_str().unwrap();
+        let bytes = fs::read(config.harness.output.join(format!("inputs/{hash}.ndjson"))).unwrap();
+        assert_eq!(sha256(&bytes), hash);
+        let checked = &wrapper["checked"];
+        let verdict = if original == "x2" {
+            "rejected"
+        } else {
+            "accepted"
+        };
+        assert_eq!(checked["official"]["verdict"], verdict);
+        assert_eq!(checked["comparisons"]["nanoda"]["verdict"], "accepted");
+        if source == AXIOM {
+            assert!(checked["comparisons"].get("con-leche").is_none());
+        } else {
+            assert_eq!(checked["comparisons"]["con-leche"]["verdict"], verdict);
+        }
+    }
+    let totals = output(&config, "check.json");
+    assert_eq!(totals["admitted_seeds"], 2);
+    assert_eq!(totals["eligible_sites"], 5);
+    assert_eq!(totals["round_trips"], json!({"unchanged": 5}));
+    assert_eq!(totals["wrappers_sampled"], 4);
+    assert_eq!(totals["wrappers"], json!({"checked": 4}));
+    assert_eq!(
+        totals["verdicts"],
+        json!({
+            "official": {"accepted": 3, "rejected": 1},
+            "nanoda": {"accepted": 4},
+            "con-leche": {"accepted": 2, "rejected": 1}
+        })
+    );
+    assert_eq!(totals["leads"], 1);
+    assert!(totals["seconds"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn round_trip_errors_are_reported_after_checking_every_site() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[BAD_EDITS], Arm::Typed, 1, false);
+    let result = site_command(&config)
+        .args(["--wrappers", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("1/3 round trips unchanged"));
+    let rows = sites(&config);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.get("wrapper").is_none()));
+    assert_eq!(
+        rows[0]["round_trip"],
+        json!({"disposition":"invalid", "error":"invalid term"})
+    );
+    assert_eq!(
+        rows[1]["round_trip"],
+        json!({"disposition":"failed", "error":"worker error"})
+    );
+    assert_eq!(rows[2]["round_trip"]["disposition"], "unchanged");
+    let totals = output(&config, "check.json");
+    assert_eq!(
+        totals["round_trips"],
+        json!({"invalid":1,"failed":1,"unchanged":1})
+    );
+    assert_eq!(totals["wrappers_sampled"], 0);
+    assert_eq!(totals["wrappers"], json!({}));
+    assert_eq!(
+        totals["verdicts"],
+        json!({"official": {}, "nanoda": {}, "con-leche": {}})
+    );
+}
+
+#[test]
+fn missing_wrapper_exports_fail_the_check() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[IDENTITY], Arm::Typed, 1, false);
+    let result = site_command(&config).output().unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let totals = output(&config, "check.json");
+    assert_eq!(totals["round_trips"], json!({"unchanged":2}));
+    assert_eq!(totals["wrappers"], json!({"invalid":2}));
+    for row in sites(&config) {
+        assert_eq!(row["wrapper"]["error"], "invalid term");
+        assert_eq!(row["wrapper"]["checked"], Value::Null);
+    }
+}
+
+#[test]
+fn wrapper_setup_errors_stop_the_site_check() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[SITE_SAMPLE], Arm::Typed, 1, false);
+    fail_on_check(
+        &config.harness.comparisons[&Comparison::ConLeche],
+        4,
+        CON_LECHE_SETUP_ERROR,
+    );
+    let error = fuzz::check_sites(&SiteCheckConfig {
+        harness: config.harness.clone(),
+        wrappers: 1,
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("con-leche setup error"));
+    assert_eq!(checker_calls(&config), 4);
+    assert_eq!(sites(&config).len(), 1);
+    assert!(!config.harness.output.join("check.json").exists());
+}
+
 #[test]
 fn run_records_the_configuration_and_toolchain() {
     let root = tempfile::tempdir().unwrap();
@@ -322,9 +528,9 @@ fn run_records_the_configuration_and_toolchain() {
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
     assert_eq!(run["schema_version"], 4);
-    assert_eq!(run["seeds"], json!(config.seeds));
-    assert_eq!(run["group"], config.group);
-    assert_eq!(run["controls"], json!(config.controls));
+    assert_eq!(run["seeds"], json!(config.harness.seeds));
+    assert_eq!(run["group"], config.harness.group);
+    assert_eq!(run["controls"], json!(config.harness.controls));
     assert_eq!(run["model"], config.model);
     assert_eq!(run["model_digest"], "stub");
     assert_eq!(run["ollama"], config.ollama);
@@ -338,7 +544,7 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["frontend"]["timeout_ms"], 60_000);
     assert_eq!(
         run["frontend"]["binary"]["sha256"],
-        sha256(&fs::read(&config.lean).unwrap())
+        sha256(&fs::read(&config.harness.lean).unwrap())
     );
     for field in [
         "output",
@@ -382,7 +588,7 @@ fn run_records_the_configuration_and_toolchain() {
         json!(["--verified", "--jobs=1", "input.ndjson"])
     );
     for tool in ["llvm-profdata", "llvm-cov"] {
-        let path = config.llvm.join(tool).canonicalize().unwrap();
+        let path = config.harness.llvm.join(tool).canonicalize().unwrap();
         let digest = sha256(&fs::read(&path).unwrap());
         let field = tool.replace('-', "_");
         assert_eq!(run["coverage"][&field], json!(path));
@@ -408,7 +614,7 @@ fn run_records_the_configuration_and_toolchain() {
         calibration["seeds"][0]["sha256"],
         sha256(export_bytes(ONE_SITE).as_bytes())
     );
-    assert!(!config.output.join("work").exists());
+    assert!(!config.harness.output.join("work").exists());
 }
 
 #[test]
@@ -467,7 +673,7 @@ fn every_model_request_is_accounted_for() {
         assert_eq!(attempt.parent, log[0].parent);
         if outcome == Checked {
             let hash = attempt.mutant.as_ref().unwrap();
-            let input = config.output.join(format!("inputs/{hash}.ndjson"));
+            let input = config.harness.output.join(format!("inputs/{hash}.ndjson"));
             assert_eq!(sha256(&fs::read(input).unwrap()), *hash);
         }
     }
@@ -483,7 +689,10 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(totals.requests_missing_tokens, 2);
     assert_eq!(totals.dispositions, counts);
     assert_eq!(summary.model_unchanged, Some(true));
-    let path = config.output.join(format!("prompts/{}.txt", log[0].prompt));
+    let path = config
+        .harness
+        .output
+        .join(format!("prompts/{}.txt", log[0].prompt));
     let prompt = fs::read_to_string(path).unwrap();
     assert_eq!(sha256(prompt.as_bytes()), log[0].prompt);
     assert!(prompt.contains("#check (Type)\n\nexample :=\n  Prop\n"));
@@ -563,7 +772,13 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
     assert_eq!(root_site["disposition"], "checked");
     assert_eq!(root_site["checked"]["official"]["verdict"], "accepted");
     let hash = root_site["mutant"].as_str().unwrap();
-    assert!(config.output.join(format!("inputs/{hash}.ndjson")).exists());
+    assert!(
+        config
+            .harness
+            .output
+            .join(format!("inputs/{hash}.ndjson"))
+            .exists()
+    );
     for site in sites.iter().filter(|s| s["parent"] != root_site["parent"]) {
         assert_eq!(site["disposition"], "invalid");
         assert_eq!(site["checked"], Value::Null);
@@ -635,7 +850,7 @@ fn setup_errors_stop_calibration_and_keep_the_failed_input() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path(), &[ONE_SITE, IDENTITY], Arm::Minimal, 1, false);
         fail_on_check(
-            &config.comparisons[&Comparison::ConLeche],
+            &config.harness.comparisons[&Comparison::ConLeche],
             check,
             CON_LECHE_SETUP_ERROR,
         );
@@ -652,7 +867,7 @@ fn setup_errors_stop_calibration_and_keep_the_failed_input() {
         if entries == "seeds" {
             assert_eq!(record["admitted"], false);
         }
-        assert!(config.output.join("regions.json").exists());
+        assert!(config.harness.output.join("regions.json").exists());
     }
 }
 
@@ -688,8 +903,8 @@ fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
         let checked = attempt.checked.as_ref().unwrap();
         assert_eq!(checked.verdicts().last(), Some((name, Verdict::SetupError)));
         assert_eq!(checked.comparisons.len(), comparisons);
-        assert!(!config.output.join("leads.json").exists());
-        assert!(!config.output.join("summary.json").exists());
+        assert!(!config.harness.output.join("leads.json").exists());
+        assert!(!config.harness.output.join("summary.json").exists());
     }
 }
 
@@ -700,7 +915,7 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
         let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
         let check = 4 + repeat;
         fail_on_check(
-            &config.comparisons[&Comparison::ConLeche],
+            &config.harness.comparisons[&Comparison::ConLeche],
             check,
             CON_LECHE_SETUP_ERROR,
         );
@@ -723,7 +938,7 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
             repeats[repeat - 1]["comparisons"]["con-leche"]["verdict"],
             "setup_error"
         );
-        assert!(!config.output.join("summary.json").exists());
+        assert!(!config.harness.output.join("summary.json").exists());
     }
 }
 
@@ -733,18 +948,24 @@ fn only_configured_comparisons_participate() {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
         config
+            .harness
             .comparisons
             .retain(|&kind, _| with_nanoda && kind == Comparison::Nanoda);
         let summary = replay(&config, &[LET]).unwrap();
         let run = output(&config, "run.json");
         assert_eq!(
             run["checkers"].as_object().unwrap().len(),
-            1 + config.comparisons.len()
+            1 + config.harness.comparisons.len()
         );
         let log = attempts(&config);
         let checked = log[0].checked.as_ref().unwrap();
         assert_eq!(checked.official.verdict, Verdict::Rejected);
-        assert!(checked.comparisons.keys().eq(config.comparisons.keys()));
+        assert!(
+            checked
+                .comparisons
+                .keys()
+                .eq(config.harness.comparisons.keys())
+        );
         assert_eq!(summary.reproduced_leads, usize::from(with_nanoda));
         let seconds: f64 = checked.results().map(|(_, result)| result.seconds).sum();
         assert!((summary.totals.checker_seconds - seconds).abs() < 1e-9);
@@ -853,7 +1074,7 @@ fn the_bundled_nanoda_is_rejected_before_calibration() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     script(
-        &config.comparisons[&Comparison::Nanoda],
+        &config.harness.comparisons[&Comparison::Nanoda],
         r#"[ "$1" = --help ] || exit 3
 echo 'nanoda_bin 0.4.17'"#,
     );
@@ -861,7 +1082,7 @@ echo 'nanoda_bin 0.4.17'"#,
     let error = fuzz::run(&config).unwrap_err().to_string();
     assert!(error.contains("nanoda_bin 0.4.33"), "{error}");
     assert!(error.contains("nanoda_bin 0.4.17"), "{error}");
-    assert!(!config.output.exists());
+    assert!(!config.harness.output.exists());
 }
 
 #[test]
@@ -877,8 +1098,17 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
     let report = output(&config, "calibration.json");
     assert_eq!(report["controls"].as_array().unwrap().len(), 2);
     assert_eq!(report["seeds"], json!([]));
-    assert_eq!(config.output.join("inputs").read_dir().unwrap().count(), 0);
-    assert!(!config.output.join("attempts.jsonl").exists());
+    assert_eq!(
+        config
+            .harness
+            .output
+            .join("inputs")
+            .read_dir()
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!config.harness.output.join("attempts.jsonl").exists());
 }
 
 #[test]
@@ -929,12 +1159,12 @@ fn a_run_without_eligible_sites_stops_before_any_request() {
 fn a_source_error_stops_before_any_model_request() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    fs::write(config.seeds.join("seed-0000.lean"), "def broken :=").unwrap();
+    fs::write(config.harness.seeds.join("seed-0000.lean"), "def broken :=").unwrap();
     let err = replay(&config, &[]).unwrap_err().to_string();
     assert!(err.contains("seed-0000.lean: invalid source"), "{err}");
     let row = &output(&config, "calibration.json")["seeds"][0];
     assert_eq!(row["source_sha256"], sha256(b"def broken :="));
     assert_eq!(row["frontend_error"], err);
     assert_eq!(row["checked"], Value::Null);
-    assert!(!config.output.join("attempts.jsonl").exists());
+    assert!(!config.harness.output.join("attempts.jsonl").exists());
 }

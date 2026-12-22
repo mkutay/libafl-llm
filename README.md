@@ -99,6 +99,17 @@ cargo run --release --locked -- fuzz --arm typed \
   --output runs/typed
 ```
 
+Use `check-sites` to verify the Lean worker without Ollama. It calibrates the same seeds as `fuzz` and checks that every eligible site reads back unchanged. By default it wraps one site per declaration and root (type or value) in a `let` and sends the export to the official kernel and the comparison checkers that accepted the seed. Use `--wrappers 0` for round trips only. See `sites.jsonl` for individual results and `check.json` for totals.
+
+```sh
+cargo run --release --locked -- check-sites --wrappers 1 \
+  --lean ../lean4/build/release/stage1/bin/lean \
+  --nanoda ../nanoda/bin/nanoda_bin \
+  --con-leche ../lean-4.36.0-darwin_aarch64/bin/con-leche \
+  --llvm "$llvm_bin" \
+  --output runs/sites
+```
+
 By default, `--group tutorial/` selects the tutorials in [seeds.json](seeds/seeds.json).
 Use `--group perf/` for the performance group or `--group ''` for all candidates.
 `--seeds PATH` selects a single `.lean` file, the immediate `.lean` files in a directory,

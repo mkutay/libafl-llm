@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     fs,
+    io::Write,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     rc::Rc,
@@ -39,7 +40,7 @@ use crate::{
     arms::{Arm, Intent},
     checkers::{Checked, Checkers, Comparison, Verdict},
     coverage::Tools,
-    lean::{Export, Frontend, Site},
+    lean::{Export, Frontend, Prepared, Root, Site},
     model::Parents,
     mutator::{Attempt, Disposition, Journal, Local, edit},
     ollama::{Ollama, Reply, Sampling},
@@ -48,10 +49,11 @@ use crate::{
     summary::{Known, Lead, Summary},
 };
 
-/// Campaign settings serialized into `run.json`. The run directory is implicit
-/// and the tool paths are recorded with the corresponding binary hashes.
-#[derive(Serialize)]
-pub struct Config {
+/// The seeds, controls, checkers and run directory that every command
+/// calibrates. The run directory is implicit and the tool paths are recorded
+/// with the corresponding binary hashes.
+#[derive(Clone, Serialize)]
+pub struct Harness {
     /// Lean source file, directory or manifest of candidates.
     pub seeds: PathBuf,
     /// Select candidate names starting with this prefix.
@@ -70,6 +72,16 @@ pub struct Config {
     /// A new directory for the run.
     #[serde(skip)]
     pub output: PathBuf,
+    /// The deadline for each checker process.
+    #[serde(rename = "checker_timeout_ms", serialize_with = "milliseconds")]
+    pub timeout: Duration,
+}
+
+/// Campaign settings serialized into `run.json`.
+#[derive(Serialize)]
+pub struct Config {
+    #[serde(flatten)]
+    pub harness: Harness,
     pub arm: Arm,
     /// Repeated intents receive proportionally more weight.
     pub intents: Vec<Intent>,
@@ -84,9 +96,15 @@ pub struct Config {
     #[serde(rename = "model_timeout_ms", serialize_with = "milliseconds")]
     pub model_timeout: Duration,
     pub sampling: Sampling,
-    /// The deadline for each checker process.
-    #[serde(rename = "checker_timeout_ms", serialize_with = "milliseconds")]
-    pub timeout: Duration,
+}
+
+/// Settings for checking eligible sites without a model, serialized into `run.json`.
+#[derive(Serialize)]
+pub struct SiteCheckConfig {
+    #[serde(flatten)]
+    pub harness: Harness,
+    /// Maximum wrappers per declaration and root.
+    pub wrappers: usize,
 }
 
 fn milliseconds<S: Serializer>(
@@ -97,67 +115,60 @@ fn milliseconds<S: Serializer>(
 }
 
 #[derive(Serialize)]
-struct RunRecord<'a> {
+struct RunRecord<'a, C> {
     schema_version: u32,
     #[serde(flatten)]
-    config: &'a Config,
+    config: &'a C,
     seed_revision: Option<&'a str>,
     control_revision: Option<&'a str>,
-    model_digest: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_digest: Option<&'a str>,
     frontend: Value,
     checkers: &'a Checkers,
     coverage: Tools,
     version: &'static str,
 }
 
-/// Runs one campaign using the configured Ollama server for model requests.
-pub fn run(config: &Config) -> Result<Summary> {
-    let ollama = Ollama::new(
-        &config.ollama,
-        &config.model,
-        config.model_timeout,
-        config.sampling,
-    );
-    run_with_model(
-        config,
-        || ollama.digest(),
-        |prompt, seed| ollama.generate(prompt, seed),
-    )
+struct Setup {
+    parents: Parents,
+    kernels: Kernels,
+    seeds: Vec<AdmittedSeed>,
+    baseline: BTreeSet<u32>,
+    model_digest: Option<String>,
 }
 
-/// Runs the same campaign with a supplied model, for example to replay saved
-/// replies. The digest is read before and after the campaign.
-pub fn run_with_model(
-    config: &Config,
-    digest: impl Fn() -> Result<String>,
-    mut generate: impl FnMut(&str, u32) -> Result<Reply>,
-) -> Result<Summary> {
-    if config.intents.is_empty() {
-        return Err("at least one intent is needed".into());
-    }
-    config.sampling.validate()?;
-    let started = Instant::now();
-    let candidates = seed::load(&config.seeds, &config.group)?;
-    let controls = seed::load(&config.controls, "")?;
+struct AdmittedSeed {
+    name: String,
+    export: Export,
+}
+
+/// Records the run and calibrates the controls and seeds.
+fn setup(
+    config: &impl Serialize,
+    harness: &Harness,
+    digest: Option<&dyn Fn() -> Result<String>>,
+) -> Result<Setup> {
+    let candidates = seed::load(&harness.seeds, &harness.group)?;
+    let controls = seed::load(&harness.controls, "")?;
     let checkers = Checkers::new(
-        &config.lean,
-        &config.comparisons,
-        &config.llvm,
-        config.timeout,
+        &harness.lean,
+        &harness.comparisons,
+        &harness.llvm,
+        harness.timeout,
     )?;
-    let initial_digest = digest()?;
+    let model_digest = digest.map(|read| read()).transpose()?;
 
     let mut parents = Parents {
-        frontend: Frontend::new(&config.lean, Duration::from_secs(60))?,
+        frontend: Frontend::new(&harness.lean, Duration::from_secs(60))?,
         entries: Default::default(),
     };
-    let output = &config.output;
+    let output = &harness.output;
     let record = RunRecord {
         schema_version: 4,
         config,
         seed_revision: candidates.revision.as_deref(),
         control_revision: controls.revision.as_deref(),
-        model_digest: &initial_digest,
+        model_digest: model_digest.as_deref(),
         frontend: parents.frontend.describe()?,
         checkers: &checkers,
         coverage: checkers.profiler.describe()?,
@@ -194,12 +205,60 @@ pub fn run_with_model(
     write_json(&output.join("regions.json"), checkers.profiler.regions())?;
     let (seeds, baseline) = calibration?;
 
+    Ok(Setup {
+        parents,
+        kernels: Kernels {
+            checkers,
+            work,
+            compared: Rc::new(RefCell::new(compared)),
+        },
+        seeds,
+        baseline,
+        model_digest,
+    })
+}
+
+/// Runs one campaign using the configured Ollama server for model requests.
+pub fn run(config: &Config) -> Result<Summary> {
+    let ollama = Ollama::new(
+        &config.ollama,
+        &config.model,
+        config.model_timeout,
+        config.sampling,
+    );
+    run_with_model(
+        config,
+        || ollama.digest(),
+        |prompt, seed| ollama.generate(prompt, seed),
+    )
+}
+
+/// Runs the same campaign with a supplied model, for example to replay saved
+/// replies. The digest is read before and after the campaign.
+pub fn run_with_model(
+    config: &Config,
+    digest: impl Fn() -> Result<String>,
+    mut generate: impl FnMut(&str, u32) -> Result<Reply>,
+) -> Result<Summary> {
+    if config.intents.is_empty() {
+        return Err("at least one intent is needed".into());
+    }
+    config.sampling.validate()?;
+    let started = Instant::now();
+    let Setup {
+        parents,
+        kernels,
+        seeds,
+        baseline,
+        model_digest,
+    } = setup(config, &config.harness, Some(&digest))?;
+    let output = &config.harness.output;
+    fs::create_dir(output.join("prompts"))?;
     let mut covered = config.grow.then(|| baseline.clone());
     let parents = Rc::new(RefCell::new(parents));
     let admission = parents.clone();
     let prepared = parents.clone();
-    let compared = Rc::new(RefCell::new(compared));
-    let admitted = compared.clone();
+    let admitted = kernels.compared.clone();
     let journal = Rc::new(RefCell::new(Journal::create(
         &output.join("attempts.jsonl"),
     )?));
@@ -240,7 +299,7 @@ pub fn run_with_model(
     )?;
     let mut scheduler = QueueScheduler::new();
     let mut seen = HashSet::new();
-    for seed in seeds {
+    for AdmittedSeed { export: seed, .. } in seeds {
         seen.insert(seed.sha256);
         let id = state
             .corpus_mut()
@@ -249,11 +308,9 @@ pub fn run_with_model(
     }
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
-    let mut executor = Kernels {
-        checkers,
-        work,
+    let mut executor = KernelExecutor {
+        kernels,
         journal: journal.clone(),
-        compared,
         observers: (Verdicts::default(), ()),
     };
     let mutator = Local {
@@ -287,20 +344,25 @@ pub fn run_with_model(
     let mut leads = Vec::new();
     let rechecks = solutions.ids().try_for_each(|id| {
         let bytes = solutions.cloned_input_for_id(id)?;
-        recheck(bytes.as_ref(), journal.attempts(), &executor, &mut leads)
+        recheck(
+            bytes.as_ref(),
+            journal.attempts(),
+            &executor.kernels,
+            &mut leads,
+        )
     });
     write_json(&output.join("leads.json"), &leads)?;
     rechecks?;
     let floor = trivial_floor(
         journal.attempts(),
         &mut prepared.borrow_mut(),
-        &executor,
+        &executor.kernels,
         output,
         &baseline,
     )?;
-    fs::remove_dir_all(&executor.work)?;
+    fs::remove_dir_all(&executor.kernels.work)?;
 
-    let model_unchanged = digest().map(|final_digest| final_digest == initial_digest);
+    let model_unchanged = digest().map(|final_digest| Some(final_digest) == model_digest);
     let known = Known {
         seeds: &baseline,
         floor: &floor,
@@ -308,7 +370,7 @@ pub fn run_with_model(
     let summary = Summary::new(
         journal.attempts(),
         &known,
-        executor.checkers.profiler.regions(),
+        executor.kernels.checkers.profiler.regions(),
         &leads,
         state.corpus().count(),
         model_unchanged.as_ref().ok().copied(),
@@ -317,6 +379,166 @@ pub fn run_with_model(
     write_json(&output.join("summary.json"), &summary)?;
     model_unchanged.map_err(|error| format!("could not read the final model digest: {error}"))?;
     Ok(summary)
+}
+
+/// Totals for the round trips and sampled wrappers in `sites.jsonl`.
+#[derive(Debug, Default, Serialize)]
+pub struct SiteCheck {
+    pub admitted_seeds: usize,
+    pub eligible_sites: usize,
+    pub round_trips: BTreeMap<Disposition, usize>,
+    pub wrappers_sampled: usize,
+    pub wrappers: BTreeMap<Disposition, usize>,
+    pub verdicts: BTreeMap<&'static str, BTreeMap<Verdict, usize>>,
+    pub leads: usize,
+    pub seconds: f64,
+}
+
+impl SiteCheck {
+    fn unchanged(&self) -> usize {
+        self.round_trips
+            .get(&Disposition::Unchanged)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn exported(&self) -> usize {
+        self.wrappers
+            .get(&Disposition::Checked)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn record(&mut self, row: &SiteRow) -> Result<()> {
+        self.eligible_sites += 1;
+        *self
+            .round_trips
+            .entry(row.round_trip.disposition)
+            .or_default() += 1;
+        if let Some(wrapper) = &row.wrapper {
+            self.wrappers_sampled += 1;
+            *self.wrappers.entry(wrapper.disposition).or_default() += 1;
+            if let Some(checked) = &wrapper.checked {
+                require_checker_setup(checked, "while checking a site wrapper")?;
+                self.leads += usize::from(checked.lead());
+                for (name, verdict) in checked.verdicts() {
+                    let counts = self.verdicts.entry(name).or_default();
+                    *counts.entry(verdict).or_default() += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Display for SiteCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} admitted seeds, {}/{} round trips unchanged, {}/{} wrappers exported, {} leads",
+            self.admitted_seeds,
+            self.unchanged(),
+            self.eligible_sites,
+            self.exported(),
+            self.wrappers_sampled,
+            self.leads
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct SiteRow<'a> {
+    parent: &'a str,
+    seed: &'a str,
+    site: &'a Site,
+    round_trip: RoundTrip,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wrapper: Option<Wrapper>,
+}
+
+#[derive(Serialize)]
+struct RoundTrip {
+    disposition: Disposition,
+    error: Option<String>,
+}
+
+fn round_trip(frontend: &mut Frontend, parent: &str, prepared: &Prepared) -> RoundTrip {
+    match edit(frontend, parent, &prepared.site, &prepared.original) {
+        Err((disposition, error)) => RoundTrip { disposition, error },
+        Ok(_) => RoundTrip {
+            disposition: Disposition::Failed,
+            error: Some("the original term produced an export".into()),
+        },
+    }
+}
+
+fn sample_indices(n: usize, k: usize) -> impl Iterator<Item = usize> {
+    let count = k.min(n);
+    (0..count).map(move |i| i * n / count)
+}
+
+fn sample_wrappers(group: &[Prepared], k: usize) -> Vec<bool> {
+    let mut sampled = vec![false; group.len()];
+    for root in [Root::Type, Root::Value] {
+        let indices: Vec<_> = group
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.site.root == root).then_some(i))
+            .collect();
+        for i in sample_indices(indices.len(), k) {
+            sampled[indices[i]] = true;
+        }
+    }
+    sampled
+}
+
+/// Checks every admitted site's original term and a sample of trivial wrappers.
+pub fn check_sites(config: &SiteCheckConfig) -> Result<SiteCheck> {
+    let started = Instant::now();
+    let Setup {
+        mut parents,
+        kernels,
+        seeds,
+        ..
+    } = setup(config, &config.harness, None)?;
+    let output = &config.harness.output;
+    let mut log = fs::File::create(output.join("sites.jsonl"))?;
+    let checkers = std::iter::once("official")
+        .chain(config.harness.comparisons.keys().map(|kind| kind.name()));
+    let mut totals = SiteCheck {
+        admitted_seeds: seeds.len(),
+        verdicts: checkers.map(|name| (name, BTreeMap::new())).collect(),
+        ..SiteCheck::default()
+    };
+    for AdmittedSeed { name, export } in seeds {
+        let parent = &export.sha256;
+        for group in &parents.entries[parent] {
+            for (prepared, sampled) in group.iter().zip(sample_wrappers(group, config.wrappers)) {
+                let row = SiteRow {
+                    parent,
+                    seed: &name,
+                    site: &prepared.site,
+                    round_trip: round_trip(&mut parents.frontend, parent, prepared),
+                    wrapper: sampled
+                        .then(|| {
+                            kernels.check_wrapper(&mut parents.frontend, output, parent, prepared)
+                        })
+                        .transpose()?,
+                };
+                let mut line = serde_json::to_vec(&row)?;
+                line.push(b'\n');
+                log.write_all(&line)?;
+                totals.record(&row)?;
+            }
+        }
+    }
+    fs::remove_dir_all(&kernels.work)?;
+    totals.seconds = started.elapsed().as_secs_f64();
+    write_json(&output.join("check.json"), &totals)?;
+    if totals.unchanged() != totals.eligible_sites || totals.exported() != totals.wrappers_sampled {
+        return Err(format!("site check failed: {totals}. See sites.jsonl").into());
+    }
+    Ok(totals)
 }
 
 /// The reply whose regions form the trivial floor: the original subterm,
@@ -339,12 +561,51 @@ struct Floor<'a> {
 struct FloorSite<'a> {
     parent: &'a str,
     site: &'a Site,
+    #[serde(flatten)]
+    wrapper: Wrapper,
+}
+
+#[derive(Serialize)]
+struct Wrapper {
     reply: String,
     disposition: Disposition,
     error: Option<String>,
     /// The SHA-256 of the wrapped export, saved in `inputs/`.
     mutant: Option<String>,
     checked: Option<Checked>,
+}
+
+impl Kernels {
+    fn check_wrapper(
+        &self,
+        frontend: &mut Frontend,
+        output: &Path,
+        parent: &str,
+        prepared: &Prepared,
+    ) -> Result<Wrapper> {
+        let reply = wrapper(&prepared.original);
+        match edit(frontend, parent, &prepared.site, &reply) {
+            Err((disposition, error)) => Ok(Wrapper {
+                reply,
+                disposition,
+                error,
+                mutant: None,
+                checked: None,
+            }),
+            Ok(bytes) => {
+                let hash = sha256(&bytes);
+                fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
+                let checked = self.check(&bytes, parent)?;
+                Ok(Wrapper {
+                    reply,
+                    disposition: Disposition::Checked,
+                    error: None,
+                    mutant: Some(hash),
+                    checked: Some(checked),
+                })
+            }
+        }
+    }
 }
 
 /// Checks the wrapper of every distinct visited site and writes `floor.json`.
@@ -366,46 +627,26 @@ fn trivial_floor(
         {
             continue;
         }
-        let original = &parents
+        let prepared = parents
             .entries
             .get(&attempt.parent)
             .and_then(|targets| targets.iter().flatten().find(|p| p.site == attempt.site))
-            .ok_or("a visited site was not prepared")?
-            .original;
-        let mut site = FloorSite {
-            parent: &attempt.parent,
-            site: &attempt.site,
-            reply: wrapper(original),
-            disposition: Disposition::Checked,
-            error: None,
-            mutant: None,
-            checked: None,
-        };
-        match edit(
-            &mut parents.frontend,
-            &attempt.parent,
-            &attempt.site,
-            &site.reply,
-        ) {
-            Err((disposition, error)) => {
-                site.disposition = disposition;
-                site.error = error;
-            }
-            Ok(bytes) => {
-                let hash = sha256(&bytes);
-                fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
-                let checked = executor.check(&bytes, &attempt.parent)?;
-                require_checker_setup(&checked, "while checking the trivial floor")?;
-                if checked.official.verdict == Verdict::Accepted
-                    && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
-                {
-                    regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
-                }
-                site.mutant = Some(hash);
-                site.checked = Some(checked);
+            .ok_or("a visited site was not prepared")?;
+        let wrapper =
+            executor.check_wrapper(&mut parents.frontend, output, &attempt.parent, prepared)?;
+        if let Some(checked) = &wrapper.checked {
+            require_checker_setup(checked, "while checking the trivial floor")?;
+            if checked.official.verdict == Verdict::Accepted
+                && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
+            {
+                regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
             }
         }
-        sites.push(site);
+        sites.push(FloorSite {
+            parent: &attempt.parent,
+            site: &attempt.site,
+            wrapper,
+        });
     }
     let floor = Floor {
         template: wrapper("orig"),
@@ -422,7 +663,7 @@ fn create_run_dir(output: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(output)?;
-    for directory in ["inputs", "prompts", "work"] {
+    for directory in ["inputs", "work"] {
         fs::create_dir(output.join(directory))?;
     }
     Ok(())
@@ -541,7 +782,7 @@ fn calibrate_seeds(
     log: &mut Vec<Value>,
     parents: &mut Parents,
     compared: &mut Compared,
-) -> Result<(Vec<Export>, BTreeSet<u32>)> {
+) -> Result<(Vec<AdmittedSeed>, BTreeSet<u32>)> {
     let work = output.join("work");
     let all = checkers.comparisons();
     let mut seen = HashSet::new();
@@ -587,7 +828,10 @@ fn calibrate_seeds(
                 output.join(format!("inputs/{}.ndjson", seed.sha256)),
                 &seed.bytes,
             )?;
-            corpus.push(seed);
+            corpus.push(AdmittedSeed {
+                name: source.name,
+                export: seed,
+            });
         }
     }
     eprintln!(
@@ -623,8 +867,12 @@ pub(crate) fn failure(error: impl ToString) -> Error {
 struct Kernels {
     checkers: Checkers,
     work: PathBuf,
-    journal: Rc<RefCell<Journal>>,
     compared: Rc<RefCell<Compared>>,
+}
+
+struct KernelExecutor {
+    kernels: Kernels,
+    journal: Rc<RefCell<Journal>>,
     observers: (Verdicts, ()),
 }
 
@@ -640,7 +888,7 @@ impl Kernels {
     }
 }
 
-impl HasObservers for Kernels {
+impl HasObservers for KernelExecutor {
     type Observers = (Verdicts, ());
 
     fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
@@ -652,7 +900,7 @@ impl HasObservers for Kernels {
     }
 }
 
-impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for Kernels {
+impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor {
     fn run_target(
         &mut self,
         _fuzzer: &mut Z,
@@ -663,7 +911,10 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for Kernels {
         *state.executions_mut() += 1;
         let parent = self.journal.borrow().pending_parent().map(str::to_owned);
         let parent = parent.ok_or_else(|| Error::illegal_state("a mutant has no request"))?;
-        let checked = self.check(input.as_ref(), &parent).map_err(failure)?;
+        let checked = self
+            .kernels
+            .check(input.as_ref(), &parent)
+            .map_err(failure)?;
         self.journal.borrow_mut().checked(&checked);
         require_checker_setup(&checked, "while checking a mutant").map_err(failure)?;
         let exit = if checked.verdicts().any(|(_, v)| v == Verdict::Timeout) {
@@ -724,5 +975,19 @@ impl<EM, S> Feedback<EM, BytesInput, (Verdicts, ()), S> for Judge {
             Some(checked) => (self.test)(checked, input).map_err(failure),
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_are_evenly_spaced_and_distinct() {
+        assert!(sample_indices(8, 3).eq([0, 2, 5]));
+        assert!(sample_indices(4, 1).eq([0]));
+        assert!(sample_indices(3, usize::MAX).eq([0, 1, 2]));
+        assert!(sample_indices(0, 3).next().is_none());
+        assert!(sample_indices(3, 0).next().is_none());
     }
 }

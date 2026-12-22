@@ -10,7 +10,7 @@ use libafl_llm::{
     Result,
     arms::{Arm, Intent},
     checkers::Comparison,
-    fuzz::{self, Config},
+    fuzz::{self, Config, Harness, SiteCheckConfig},
     mutator::Disposition,
     ollama::Sampling,
 };
@@ -20,6 +20,8 @@ use libafl_llm::{
 enum Cli {
     /// Calibrate the seeds and checkers, then mutate one local subterm per request.
     Fuzz(FuzzArgs),
+    /// Check eligible sites and sampled wrappers without a model.
+    CheckSites(CheckSitesArgs),
 }
 
 #[derive(Args)]
@@ -27,6 +29,60 @@ struct FuzzArgs {
     /// Context shown to the model (minimal or typed).
     #[arg(long)]
     arm: Arm,
+    #[command(flatten)]
+    harness: HarnessArgs,
+    /// Comma-separated intents. Repeat an intent to give it more weight.
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_delimiter = ',',
+        action = ArgAction::Set,
+        default_value = "same,near,boundary,cost"
+    )]
+    intents: Vec<Intent>,
+    /// Number of mutation requests.
+    #[arg(long, default_value = "100")]
+    requests: NonZeroU64,
+    /// Seed for the campaign's random choices.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Admit accepted mutants that reach new kernel regions.
+    #[arg(long, action = ArgAction::Set, default_value_t = true)]
+    grow: bool,
+    /// Ollama model name.
+    #[arg(long, default_value = "gemma4:12b-it-q4_K_M")]
+    model: String,
+    /// Ollama server address.
+    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:11434")]
+    ollama: String,
+    /// Deadline for each Ollama request in milliseconds.
+    #[arg(long, default_value_t = 300_000)]
+    model_timeout_ms: u64,
+    /// Sampling temperature.
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f64,
+    /// Nucleus sampling probability.
+    #[arg(long, default_value_t = 0.9)]
+    top_p: f64,
+    /// Context window in tokens.
+    #[arg(long, default_value = "8192")]
+    num_ctx: NonZeroU32,
+    /// Maximum output tokens per reply. A reply that reaches it fails.
+    #[arg(long, default_value = "256")]
+    num_predict: NonZeroU32,
+}
+
+#[derive(Args)]
+struct CheckSitesArgs {
+    #[command(flatten)]
+    harness: HarnessArgs,
+    /// Maximum wrappers per declaration and root. Use 0 for round trips only.
+    #[arg(long, value_name = "K", default_value_t = 1)]
+    wrappers: usize,
+}
+
+#[derive(Args)]
+struct HarnessArgs {
     /// Lean executable from a KERNEL_COVERAGE build.
     #[arg(long, value_name = "PATH")]
     lean: PathBuf,
@@ -57,49 +113,28 @@ struct FuzzArgs {
     /// Separate file, directory or manifest of Lean sources the checkers must reject.
     #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
     controls: PathBuf,
-    /// Comma-separated intents. Repeat an intent to give it more weight.
-    #[arg(
-        long,
-        value_name = "LIST",
-        value_delimiter = ',',
-        action = ArgAction::Set,
-        default_value = "same,near,boundary,cost"
-    )]
-    intents: Vec<Intent>,
-    /// Number of mutation requests.
-    #[arg(long, default_value = "100")]
-    requests: NonZeroU64,
-    /// Seed for the campaign's random choices.
-    #[arg(long, default_value_t = 1)]
-    seed: u64,
-    /// Admit accepted mutants that reach new kernel regions.
-    #[arg(long, action = ArgAction::Set, default_value_t = true)]
-    grow: bool,
     /// Deadline for each checker process in milliseconds.
     #[arg(long, default_value_t = 10_000)]
     timeout_ms: u64,
+}
 
-    /// Ollama model name.
-    #[arg(long, default_value = "gemma4:12b-it-q4_K_M")]
-    model: String,
-    /// Ollama server address.
-    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:11434")]
-    ollama: String,
-    /// Deadline for each Ollama request in milliseconds.
-    #[arg(long, default_value_t = 300_000)]
-    model_timeout_ms: u64,
-    /// Sampling temperature.
-    #[arg(long, default_value_t = 0.7)]
-    temperature: f64,
-    /// Nucleus sampling probability.
-    #[arg(long, default_value_t = 0.9)]
-    top_p: f64,
-    /// Context window in tokens.
-    #[arg(long, default_value = "8192")]
-    num_ctx: NonZeroU32,
-    /// Maximum output tokens per reply. A reply that reaches it fails.
-    #[arg(long, default_value = "256")]
-    num_predict: NonZeroU32,
+impl HarnessArgs {
+    fn harness(self) -> Harness {
+        Harness {
+            seeds: self.seeds.unwrap_or_else(|| "seeds/seeds.json".into()),
+            group: self.group,
+            controls: self.controls,
+            lean: self.lean,
+            comparisons: [
+                (Comparison::Nanoda, self.nanoda),
+                (Comparison::ConLeche, self.con_leche),
+            ]
+            .into(),
+            llvm: self.llvm,
+            output: self.output,
+            timeout: Duration::from_millis(self.timeout_ms),
+        }
+    }
 }
 
 fn main() {
@@ -114,25 +149,27 @@ fn run() -> Result<()> {
         Cli::command().print_help()?;
         return Ok(());
     }
-    let Cli::Fuzz(args) = Cli::parse();
+    match Cli::parse() {
+        Cli::Fuzz(args) => campaign(args),
+        Cli::CheckSites(args) => {
+            let summary = fuzz::check_sites(&SiteCheckConfig {
+                harness: args.harness.harness(),
+                wrappers: args.wrappers,
+            })?;
+            println!("{summary}");
+            Ok(())
+        }
+    }
+}
+
+fn campaign(args: FuzzArgs) -> Result<()> {
     let summary = fuzz::run(&Config {
+        harness: args.harness.harness(),
         arm: args.arm,
-        lean: args.lean,
-        comparisons: [
-            (Comparison::Nanoda, args.nanoda),
-            (Comparison::ConLeche, args.con_leche),
-        ]
-        .into(),
-        llvm: args.llvm,
-        output: args.output,
-        seeds: args.seeds.unwrap_or_else(|| "seeds/seeds.json".into()),
-        group: args.group,
-        controls: args.controls,
         intents: args.intents,
         requests: args.requests,
         seed: args.seed,
         grow: args.grow,
-        timeout: Duration::from_millis(args.timeout_ms),
         model: args.model,
         ollama: args.ollama,
         model_timeout: Duration::from_millis(args.model_timeout_ms),
@@ -162,20 +199,57 @@ fn run() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn parse(command: &str, options: &[&str]) -> Cli {
+        let required = "--lean lean --nanoda nanoda --con-leche con-leche --llvm llvm --output out";
+        let argv = ["libafl-llm", command]
+            .into_iter()
+            .chain(required.split_whitespace())
+            .chain(options.iter().copied());
+        Cli::try_parse_from(argv).unwrap()
+    }
+
     fn args(options: &[&str]) -> FuzzArgs {
-        let required = "libafl-llm fuzz --arm typed --lean lean --nanoda nanoda \
-                        --con-leche con-leche --llvm llvm --output out";
-        let argv = required.split_whitespace().chain(options.iter().copied());
-        let Cli::Fuzz(args) = Cli::try_parse_from(argv).unwrap();
+        let mut flags = vec!["--arm", "typed"];
+        flags.extend_from_slice(options);
+        let Cli::Fuzz(args) = parse("fuzz", &flags) else {
+            panic!()
+        };
+        args
+    }
+
+    fn check_args(options: &[&str]) -> CheckSitesArgs {
+        let Cli::CheckSites(args) = parse("check-sites", options) else {
+            panic!()
+        };
         args
     }
 
     #[test]
     fn custom_seeds_do_not_inherit_the_tutorial_filter() {
-        assert_eq!(args(&[]).group, "tutorial/");
-        assert_eq!(args(&["--group", ""]).group, "");
-        assert_eq!(args(&["--seeds", "mine"]).group, "");
-        assert_eq!(args(&["--seeds", "mine", "--group", "test"]).group, "test");
+        for command in [
+            |opts: &[&str]| args(opts).harness,
+            |opts: &[&str]| check_args(opts).harness,
+        ] {
+            assert_eq!(command(&[]).group, "tutorial/");
+            assert_eq!(command(&["--group", ""]).group, "");
+            assert_eq!(command(&["--seeds", "mine"]).group, "");
+            assert_eq!(
+                command(&["--seeds", "mine", "--group", "test"]).group,
+                "test"
+            );
+            assert_eq!(command(&[]).timeout_ms, 10_000);
+            assert_eq!(command(&[]).controls, PathBuf::from("seeds/controls.json"));
+            let harness = command(&["--controls", "bad", "--timeout-ms", "15"]);
+            assert_eq!(harness.controls, PathBuf::from("bad"));
+            assert_eq!(harness.timeout_ms, 15);
+        }
+    }
+
+    #[test]
+    fn check_sites_defaults_to_one_wrapper_and_accepts_zero() {
+        assert_eq!(check_args(&[]).wrappers, 1);
+        assert_eq!(check_args(&["--wrappers", "0"]).wrappers, 0);
+        assert_eq!(check_args(&["--wrappers", "7"]).wrappers, 7);
     }
 
     #[test]
