@@ -474,6 +474,9 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
     if declaration.isUnsafe || declaration.type.hasSorry ||
         (declaration.value? (allowOpaque := true)).any Expr.hasSorry then
       return .error (.invalid "incomplete or unsafe auxiliary declaration")
+    -- An auxiliary axiom, such as the one that `native_decide` adds, states the
+    -- reply's claim without a proof for the kernel to check.
+    if declaration matches .axiomInfo _ then return .error (.invalid "auxiliary axiom")
     if block.any (·.any declaration.getUsedConstantsAsSet.contains) then
       return .error (.outOfScope "auxiliary declaration uses its own inductive block")
     env := env.add declaration
