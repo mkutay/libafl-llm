@@ -381,7 +381,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
     let run = output(&config, "run.json");
     assert_eq!(run["wrappers"], 1);
     assert_eq!(run["frontend"]["timeout_ms"], 60_000);
-    assert_eq!(run["checker_timeout_ms"], 10_000);
+    assert_eq!(run["checker_timeout_ms"], 30_000);
     assert!(run.get("model").is_none() && run.get("model_digest").is_none());
     assert!(config.harness.output.join("regions.json").exists());
     assert_eq!(

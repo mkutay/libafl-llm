@@ -114,7 +114,7 @@ struct HarnessArgs {
     #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
     controls: PathBuf,
     /// Deadline for each checker process in milliseconds.
-    #[arg(long, default_value_t = 10_000)]
+    #[arg(long, default_value_t = 30_000)]
     timeout_ms: u64,
 }
 
@@ -237,7 +237,7 @@ mod tests {
                 command(&["--seeds", "mine", "--group", "test"]).group,
                 "test"
             );
-            assert_eq!(command(&[]).timeout_ms, 10_000);
+            assert_eq!(command(&[]).timeout_ms, 30_000);
             assert_eq!(command(&[]).controls, PathBuf::from("seeds/controls.json"));
             let harness = command(&["--controls", "bad", "--timeout-ms", "15"]);
             assert_eq!(harness.controls, PathBuf::from("bad"));
