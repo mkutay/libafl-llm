@@ -68,16 +68,17 @@ def Program.siteScope (p : Program) (info : ConstantInfo) : IO Environment :=
     | _, _ => []
   p.scope (p.boundary info) types
 
-/-- Neither unsafe nor partial. Lean compiles each recursive definition through a
-partial copy, `_unsafe_rec`, which Nanoda and con-leche decline. A safe
-declaration cannot use either kind. -/
-def safe (info : ConstantInfo) : Bool :=
-  !info.isUnsafe && !info.isPartial
+/-- Whether the export starts from the local constant `info`: it is neither unsafe
+nor partial, which Nanoda and con-leche decline, and its name without any private
+prefix is not internal. Lean generates internal declarations for its own use, such
+as `_sunfold` and macro rules, which can use much of the `Lean` library; the export
+holds them only if a root uses them. -/
+def root (info : ConstantInfo) : Bool :=
+  !info.isUnsafe && !info.isPartial && !(privateToUserName info.name).isInternal
 
-/-- Exports the safe local constants, internal and private ones included, so that
-every declaration after an edit is checked against it. -/
+/-- Exports the local roots with their dependencies. -/
 def Program.export (p : Program) : IO Unit :=
-  let roots := p.locals.filter fun n => (p.env.find? n).any safe
+  let roots := p.locals.filter fun n => (p.env.find? n).any root
   IO.FS.withFile "input.ndjson" .write fun h =>
     IO.withStdout (.ofHandle h)
       (LeanExport.dumpEnv (Environment.ofKernelEnv p.env) (some roots.toList))
@@ -138,24 +139,22 @@ def load (headers : Headers) (src : Source) : IO Program := do
   checkMessages state.commandState.messages
   let env := state.commandState.env
   let locals := (← env.getLocalConstantInfos).map (·.name)
-  unless locals.any (fun n => (env.find? n).any safe) do
+  unless locals.any (fun n => (env.find? n).any root) do
     throw (IO.userError "no exportable declarations")
   let starts := commandStarts (afterCommands state.initialSnap #[base]) locals
   return {header := base, env := env.toKernelEnv, locals, starts}
 
-/-- Safe declarations whose type or value an edit replaces. The kernel generates
+/-- Declarations whose type or value an edit replaces. The kernel generates
 recursors, so an edit to an inductive type or a constructor regenerates them. -/
-def editable (info : ConstantInfo) : Bool :=
-  safe info && match info with
-    | .defnInfo _ | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ | .inductInfo _ | .ctorInfo _ => true
-    | .quotInfo _ | .recInfo _ => false
+def editable : ConstantInfo → Bool
+  | .defnInfo _ | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ | .inductInfo _ | .ctorInfo _ => true
+  | .quotInfo _ | .recInfo _ => false
 
-/-- The local constant `name`, if it is a mutation target: it is editable, and
-its name without any private prefix is not internal. -/
+/-- The local constant `name`, if it is a mutation target: an editable root. -/
 def Program.target? (p : Program) (name : Name) : Option ConstantInfo := do
-  guard (p.env.constants.map₂.contains name && !(privateToUserName name).isInternal)
+  guard (p.env.constants.map₂.contains name)
   let info ← p.env.find? name
-  guard (editable info)
+  guard (root info && editable info)
   return info
 
 inductive Root where
