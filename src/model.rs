@@ -47,7 +47,7 @@ fn goal(intent: Intent) -> &'static str {
         Intent::Same => {
             "-- Replace the right-hand side of the example with a different term that has the same value, so that the declaration is still accepted.\n\
              -- The kernel must show that your term is definitionally equal to the original, for example by beta reduction, unfolding a definition, a `let`, a recursor applied to a constructor, a projection of a structure value, eta expansion or proof irrelevance.\n\
-             -- Your replacement scores when the kernel accepts it after checking work that the original did not need. A term with a different value is rejected and scores nothing.\n"
+             -- Your replacement scores when the kernel accepts it after checking work that the original did not need.\n"
         }
         Intent::Near => {
             "-- Replace the right-hand side of the example with a term that is nearly the same but differs in one small detail, such as one argument, variable, constant, literal or universe level.\n\
@@ -60,7 +60,8 @@ fn goal(intent: Intent) -> &'static str {
         }
         Intent::Cost => {
             "-- Replace the right-hand side of the example with a term that has the same value but makes the kernel do more work to check it, for example by reducing a `let` or a function application, unfolding a definition, or computing with literals that this file already uses.\n\
-             -- Your replacement scores when the kernel accepts it after work that the original did not need, so it must keep the value. One such step is enough: a long or repetitive reply is cut off and scores nothing.\n"
+             -- Your replacement scores when the kernel accepts it after work that the original did not need.\n\
+             -- One such step is enough: a long or repetitive reply is cut off and scores nothing.\n"
         }
     }
 }
