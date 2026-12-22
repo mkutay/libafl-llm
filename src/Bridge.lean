@@ -3,8 +3,9 @@ declaration types and values, elaborates replies at a site, edits expressions in
 place and writes checker exports. -/
 module
 import Lean
--- `Environment.setCheckedSync` is private. Only it can drop local constants
--- from an environment and keep the import state that elaboration needs.
+-- `Environment.setCheckedSync` and `Environment.base` are private. Only they
+-- can drop local constants from an environment and keep the extension state
+-- that elaboration needs.
 import all Lean.Environment
 import LeanExport.Basic
 
@@ -23,15 +24,23 @@ structure Program where
   locals : Array Name
   /-- The safe, non-internal local constants. They are the export's roots. -/
   roots : Array Name
+  /-- For each local constant, the kernel environment at the start of its
+  command. Only there does Lean keep the state of extensions such as instances,
+  notation and structures. -/
+  starts : Std.HashMap Name Kernel.Environment
 
-/-- The environment at the start of `name`: the imports and the local constants
-before it. Lean keeps the state of some extensions, such as instances and
-notation, outside the kernel environment, so that state ends at the imports. -/
-def Program.scope (p : Program) (name : Name) : Environment := Id.run do
+def Program.start (p : Program) (name : Name) : IO Kernel.Environment := do
+  let some start := p.starts[name]? | throw (IO.userError s!"no start for {name}")
+  return start
+
+/-- The environment at the start of `name`: the imports, the local constants
+before it and the extension state at the start of its command. -/
+def Program.scope (p : Program) (name : Name) : IO Environment := do
+  let start ← p.start name
   let mut constants := p.env.constants
   for n in p.locals[p.locals.findIdx (· == name):] do
     constants := {constants with map₂ := constants.map₂.erase n}
-  return p.header.setCheckedSync {p.env with constants}
+  return p.header.setCheckedSync {start with constants}
 
 def Program.export (p : Program) : IO Unit :=
   IO.FS.withFile "input.ndjson" .write fun h =>
@@ -52,6 +61,29 @@ def checkMessages (messages : MessageLog) : IO Unit := do
     let errors ← (messages.toList.filter (·.severity == .error)).mapM (·.toString)
     throw (IO.userError (String.intercalate "\n" errors))
 
+/-- The environment after `snap`'s command and after each later one. -/
+partial def afterCommands (snap : Language.Lean.CommandParsedSnapshot)
+    (envs : Array Environment) : Array Environment :=
+  let envs := envs.push snap.elabSnap.resultSnap.get.cmdState.env
+  match snap.nextCmdSnap? with
+  | some next => afterCommands next.get envs
+  | none => envs
+
+/-- `envs` holds the environment before each command, then the final one. Each
+constant starts at the last of them that holds neither it nor a later constant,
+so its extension state concerns only constants it can see. -/
+def commandStarts (envs : Array Environment) (locals : Array Name) :
+    Std.HashMap Name Kernel.Environment := Id.run do
+  let mut starts := {}
+  let mut i := locals.size
+  for env in envs.reverse do
+    while 0 < i do
+      let n := locals[i - 1]!
+      if env.contains n then break
+      starts := starts.insert n env.base.private
+      i := i - 1
+  return starts
+
 def load (headers : Headers) (src : Source) : IO Program := do
   let ctx := Parser.mkInputContext src.text (src.name ++ ".lean")
   let (header, parser, messages) ← Parser.parseHeader ctx
@@ -67,13 +99,14 @@ def load (headers : Headers) (src : Source) : IO Program := do
       checkMessages msgs
       headers.modify (·.insert key env)
       pure env
-  let state ← IO.processCommands ctx parser (Command.mkState base {} opts)
+  let state ← IO.processCommandsIncrementally ctx parser (Command.mkState base {} opts) none
   checkMessages state.commandState.messages
   let env := state.commandState.env
   let locals := (← env.getLocalConstantInfos).map (·.name)
   let roots := locals.filter fun n => !n.isInternal && (env.find? n).any (!·.isUnsafe)
   if roots.isEmpty then throw (IO.userError "no exportable declarations")
-  return {header := base, env := env.toKernelEnv, locals, roots}
+  let starts := commandStarts (afterCommands state.initialSnap #[base]) locals
+  return {header := base, env := env.toKernelEnv, locals, roots, starts}
 
 /-- Declarations whose type or value an edit replaces. An inductive type or a
 constructor also determines a recursor in the export, which an edit would leave
@@ -312,7 +345,7 @@ def inspect (p : Program) : IO Json := do
   for n in p.roots do
     let some info := p.env.find? n | continue
     unless editable info do continue
-    let env := p.scope n
+    let env ← p.scope n
     let walkRoot (root : Root) (e : Expr) (expected : Option Expr) : IO Walk := do
       let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
       return (← runTerm env n info.levelParams task).1
@@ -360,7 +393,7 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   unless editable info do throw (IO.userError "uneditable declaration")
   let some root := if change.site.root == .type then some info.type else info.value? (allowOpaque := true)
     | throw (IO.userError "missing value")
-  let scope := p.scope n
+  let scope ← p.scope n
   let (result, replyEnv) ← runTerm scope n info.levelParams (replace change.site change.reply root)
   let .ok replacement := result | return result.map fun _ => p
   -- Elaborating a term can generate helper declarations, e.g. matchers.
@@ -378,7 +411,9 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
     added := added.push aux.name
   let index := p.locals.findIdx (· == n)
   let locals := p.locals[:index].toArray ++ added ++ p.locals[index:].toArray
-  return .ok {p with env := env.add (setRoot info change.site.root replacement), locals}
+  let start ← p.start n
+  let starts := added.foldl (·.insert · start) p.starts
+  return .ok {p with env := env.add (setRoot info change.site.root replacement), locals, starts}
 
 structure State where
   current : Option Program := none
