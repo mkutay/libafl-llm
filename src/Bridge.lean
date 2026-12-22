@@ -22,27 +22,28 @@ structure Program where
   env : Kernel.Environment
   /-- Local constants in declaration order. -/
   locals : Array Name
-  /-- For each local constant, the kernel environment at the start of its
-  command. Only there does Lean keep the state of extensions such as instances,
-  notation and structures. -/
-  starts : Std.HashMap Name Kernel.Environment
+  /-- For each local constant, Lean's state at the start of its command: the
+  kernel environment, as only there does Lean keep the state of extensions such as
+  instances, notation and structures, and the scope, whose namespace and open
+  declarations resolve names. -/
+  starts : Std.HashMap Name (Kernel.Environment × Command.Scope)
 
-def Program.start (p : Program) (name : Name) : IO Kernel.Environment := do
+def Program.start (p : Program) (name : Name) : IO (Kernel.Environment × Command.Scope) := do
   let some start := p.starts[name]? | throw (IO.userError s!"no start for {name}")
   return start
 
 /-- The environment at the start of `name`, together with `visible`: the
 imports, the local constants before `name` and the extension state at the start
-of its command. -/
+of its command. Also returns the scope of that command. -/
 def Program.scope (p : Program) (name : Name) (visible : List ConstantInfo := []) :
-    IO Environment := do
-  let start ← p.start name
+    IO (Environment × Command.Scope) := do
+  let (start, scope) ← p.start name
   let mut constants := p.env.constants
   for n in p.locals[p.locals.findIdx (· == name):] do
     constants := {constants with map₂ := constants.map₂.erase n}
   for c in visible do
     constants := constants.insert c.name c
-  return p.header.setCheckedSync {start with constants}
+  return (p.header.setCheckedSync {start with constants}, scope)
 
 /-- The inductive types declared together with `info`, if it is an inductive
 type or a constructor. -/
@@ -60,9 +61,9 @@ def Program.boundary (p : Program) (info : ConstantInfo) : Name :=
   | some all => (p.locals.find? (all.contains ·)).getD info.name
   | none => info.name
 
-/-- The environment in which an edit to `info` is elaborated. A constructor also
-sees the inductive types of its block, as the kernel checks it. -/
-def Program.siteScope (p : Program) (info : ConstantInfo) : IO Environment :=
+/-- The environment and scope in which an edit to `info` is elaborated. A
+constructor also sees the inductive types of its block, as the kernel checks it. -/
+def Program.siteScope (p : Program) (info : ConstantInfo) : IO (Environment × Command.Scope) :=
   let types := match info, p.block? info with
     | .ctorInfo _, some all => all.filterMap p.env.find?
     | _, _ => []
@@ -97,26 +98,26 @@ def checkMessages (messages : MessageLog) : IO Unit := do
     let errors ← (messages.toList.filter (·.severity == .error)).mapM (·.toString)
     throw (IO.userError (String.intercalate "\n" errors))
 
-/-- The environment after `snap`'s command and after each later one. -/
+/-- The state after `snap`'s command and after each later one. -/
 partial def afterCommands (snap : Language.Lean.CommandParsedSnapshot)
-    (envs : Array Environment) : Array Environment :=
-  let envs := envs.push snap.elabSnap.resultSnap.get.cmdState.env
+    (states : Array Command.State) : Array Command.State :=
+  let states := states.push snap.elabSnap.resultSnap.get.cmdState
   match snap.nextCmdSnap? with
-  | some next => afterCommands next.get envs
-  | none => envs
+  | some next => afterCommands next.get states
+  | none => states
 
-/-- `envs` holds the environment before each command, then the final one. Each
-constant starts at the last of them that holds neither it nor a later constant,
-so its extension state concerns only constants it can see. -/
-def commandStarts (envs : Array Environment) (locals : Array Name) :
-    Std.HashMap Name Kernel.Environment := Id.run do
+/-- `states` holds the state before each command, then the final one. Each
+constant starts at the last of them whose environment holds neither it nor a
+later constant, so its extension state concerns only constants it can see. -/
+def commandStarts (states : Array Command.State) (locals : Array Name) :
+    Std.HashMap Name (Kernel.Environment × Command.Scope) := Id.run do
   let mut starts := {}
   let mut i := locals.size
-  for env in envs.reverse do
+  for state in states.reverse do
     while 0 < i do
       let n := locals[i - 1]!
-      if env.contains n then break
-      starts := starts.insert n env.base.private
+      if state.env.contains n then break
+      starts := starts.insert n (state.env.base.private, state.scopes.head!)
       i := i - 1
   return starts
 
@@ -135,13 +136,14 @@ def load (headers : Headers) (src : Source) : IO Program := do
       checkMessages msgs
       headers.modify (·.insert key env)
       pure env
-  let state ← IO.processCommandsIncrementally ctx parser (Command.mkState base {} opts) none
+  let initial := Command.mkState base {} opts
+  let state ← IO.processCommandsIncrementally ctx parser initial none
   checkMessages state.commandState.messages
   let env := state.commandState.env
   let locals := (← env.getLocalConstantInfos).map (·.name)
   unless locals.any (fun n => (env.find? n).any root) do
     throw (IO.userError "no exportable declarations")
-  let starts := commandStarts (afterCommands state.initialSnap #[base]) locals
+  let starts := commandStarts (afterCommands state.initialSnap #[initial]) locals
   return {header := base, env := env.toKernelEnv, locals, starts}
 
 /-- Declarations whose type or value an edit replaces. The kernel generates
@@ -374,13 +376,16 @@ partial def walk (site : Site) (xs : Array Expr) (e : Expr) (expected : Option E
       walk {site with path := site.path.push b.step, depth := ys.size} ys b.expr ty stats
   return stats
 
-def runTerm (env : Environment) (name : Name) (params : List Name) (task : TermElabM α) :
-    IO (α × Environment) := do
+/-- Runs `task` in `env`, where names resolve in the namespace and open declarations
+of `scope`. -/
+def runTerm (env : Environment) (scope : Command.Scope) (name : Name) (params : List Name)
+    (task : TermElabM α) : IO (α × Environment) := do
   let opts := (({} : Options).setBool `autoImplicit false).setBool `Elab.async false
     |>.setBool `checkBinderAnnotations false |>.set `maxRecDepth (1024 : Nat)
   let (result, state, _, _) ← (withoutErrToSorry <| withoutAutoBoundImplicit <|
     withDeclName name <| withLevelNames params task).toIO
-    {fileName := "<replacement>", fileMap := default, options := opts} {env} {} {} {} {}
+    {fileName := "<replacement>", fileMap := default, options := opts,
+     currNamespace := scope.currNamespace, openDecls := scope.openDecls} {env} {} {} {} {}
   return (result, state.env)
 
 def inspect (p : Program) : IO Json := do
@@ -389,10 +394,10 @@ def inspect (p : Program) : IO Json := do
   let mut sites := 0
   for n in p.locals do
     let some info := p.target? n | continue
-    let env ← p.siteScope info
+    let (env, scope) ← p.siteScope info
     let walkRoot (root : Root) (e : Expr) (expected : Option Expr) : IO Walk := do
       let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
-      return (← runTerm env n info.levelParams task).1
+      return (← runTerm env scope n info.levelParams task).1
     let typeSites ← walkRoot .type info.type none
     let valueSites ← match info.value? (allowOpaque := true) with
       | none => pure {}
@@ -475,8 +480,9 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let some root := if change.site.root == .type then some info.type else info.value? (allowOpaque := true)
     | throw (IO.userError "missing value")
   let block := p.block? info
-  let scope ← p.siteScope info
-  let (result, replyEnv) ← runTerm scope n info.levelParams (replace change.site change.reply root)
+  let (siteEnv, scope) ← p.siteScope info
+  let (result, replyEnv) ← runTerm siteEnv scope n info.levelParams
+    (replace change.site change.reply root)
   let .ok replacement := result | return result.map fun _ => p
   -- Elaborating a term can generate helper declarations, e.g. matchers.
   -- Insert them where the scope ends and retain the original declaration order.
@@ -484,7 +490,7 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let mut added := #[]
   for aux in ← replyEnv.getLocalConstantInfos do
     let some declaration := replyEnv.find? aux.name | continue
-    if (scope.find? aux.name).isSome then continue
+    if (siteEnv.find? aux.name).isSome then continue
     if (env.find? aux.name).isSome then return .error (.outOfScope "auxiliary declaration name collision")
     if declaration.isUnsafe || declaration.type.hasSorry ||
         (declaration.value? (allowOpaque := true)).any Expr.hasSorry then
