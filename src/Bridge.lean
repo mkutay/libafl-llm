@@ -33,14 +33,42 @@ def Program.start (p : Program) (name : Name) : IO Kernel.Environment := do
   let some start := p.starts[name]? | throw (IO.userError s!"no start for {name}")
   return start
 
-/-- The environment at the start of `name`: the imports, the local constants
-before it and the extension state at the start of its command. -/
-def Program.scope (p : Program) (name : Name) : IO Environment := do
+/-- The environment at the start of `name`, together with `visible`: the
+imports, the local constants before `name` and the extension state at the start
+of its command. -/
+def Program.scope (p : Program) (name : Name) (visible : List ConstantInfo := []) :
+    IO Environment := do
   let start ← p.start name
   let mut constants := p.env.constants
   for n in p.locals[p.locals.findIdx (· == name):] do
     constants := {constants with map₂ := constants.map₂.erase n}
+  for c in visible do
+    constants := constants.insert c.name c
   return p.header.setCheckedSync {start with constants}
+
+/-- The inductive types declared together with `info`, if it is an inductive
+type or a constructor. -/
+def Program.block? (p : Program) : ConstantInfo → Option (List Name)
+  | .inductInfo v => some v.all
+  | .ctorInfo c => match p.env.find? c.induct with
+    | some (.inductInfo v) => some v.all
+    | _ => none
+  | _ => none
+
+/-- The local constant at which the scope of an edit to `info` ends. The kernel
+checks an inductive block as a unit, before any of its constants. -/
+def Program.boundary (p : Program) (info : ConstantInfo) : Name :=
+  match p.block? info with
+  | some all => (p.locals.find? (all.contains ·)).getD info.name
+  | none => info.name
+
+/-- The environment in which an edit to `info` is elaborated. A constructor also
+sees the inductive types of its block, as the kernel checks it. -/
+def Program.siteScope (p : Program) (info : ConstantInfo) : IO Environment :=
+  let types := match info, p.block? info with
+    | .ctorInfo _, some all => all.filterMap p.env.find?
+    | _, _ => []
+  p.scope (p.boundary info) types
 
 def Program.export (p : Program) : IO Unit :=
   IO.FS.withFile "input.ndjson" .write fun h =>
@@ -108,12 +136,11 @@ def load (headers : Headers) (src : Source) : IO Program := do
   let starts := commandStarts (afterCommands state.initialSnap #[base]) locals
   return {header := base, env := env.toKernelEnv, locals, roots, starts}
 
-/-- Declarations whose type or value an edit replaces. An inductive type or a
-constructor also determines a recursor in the export, which an edit would leave
-stale. -/
+/-- Declarations whose type or value an edit replaces. The kernel generates
+recursors, so an edit to an inductive type or a constructor regenerates them. -/
 def editable : ConstantInfo → Bool
   | .defnInfo d => d.safety == .safe
-  | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ => true
+  | .thmInfo _ | .opaqueInfo _ | .axiomInfo _ | .inductInfo _ | .ctorInfo _ => true
   | _ => false
 
 inductive Root where
@@ -345,7 +372,7 @@ def inspect (p : Program) : IO Json := do
   for n in p.roots do
     let some info := p.env.find? n | continue
     unless editable info do continue
-    let env ← p.scope n
+    let env ← p.siteScope info
     let walkRoot (root : Root) (e : Expr) (expected : Option Expr) : IO Walk := do
       let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
       return (← runTerm env n info.levelParams task).1
@@ -378,7 +405,46 @@ def setRoot : ConstantInfo → Root → Expr → ConstantInfo
   | .opaqueInfo d, .type, e => .opaqueInfo {d with type := e}
   | .opaqueInfo d, .value, e => .opaqueInfo {d with value := e}
   | .axiomInfo d, .type, e => .axiomInfo {d with type := e}
+  | .inductInfo d, .type, e => .inductInfo {d with type := e}
+  | .ctorInfo d, .type, e => .ctorInfo {d with type := e}
   | info, _, _ => info
+
+/-- The local recursors of the inductive block `all`, by name. -/
+def recursors (env : Kernel.Environment) (all : List Name) : Array Name :=
+  let names := env.constants.map₂.foldl (init := #[]) fun names n c =>
+    match c with
+    | .recInfo r => if r.all == all then names.push n else names
+    | _ => names
+  names.qsort Name.lt
+
+/-- `env` with `changed` in place of a type or constructor of the inductive block
+`all`, and with the recursors that the kernel generates for the edited block, as
+`Lean.Replay` does when it checks the export. A recursor that the edited block
+no longer has stays, since later declarations may use it. If the kernel rejects
+the block, its old recursors stay and the checkers report the rejection. Also
+returns the recursors that the edited block adds. -/
+def regenerate (env : Kernel.Environment) (all : List Name) (changed : ConstantInfo) :
+    IO (Kernel.Environment × Array Name) := do
+  let env := env.add changed
+  let find (n : Name) : IO ConstantInfo := do
+    let some c := env.find? n | throw (IO.userError s!"missing {n}")
+    return c
+  let some first := all.head? | throw (IO.userError "empty inductive block")
+  let .inductInfo block ← find first | throw (IO.userError s!"{first} is not an inductive type")
+  let mut types := []
+  for t in all.reverse do
+    let .inductInfo v ← find t | throw (IO.userError s!"{t} is not an inductive type")
+    let ctors ← v.ctors.mapM fun c => return ({name := c, type := (← find c).type} : Constructor)
+    types := ({name := t, type := v.type, ctors} : InductiveType) :: types
+  let old := recursors env all
+  let members := all ++ types.flatMap (·.ctors.map (·.name)) ++ old.toList
+  let cleared := members.foldl (init := env) fun e n =>
+    {e with constants := {e.constants with map₂ := e.constants.map₂.erase n}}
+  let decl := Declaration.inductDecl block.levelParams block.numParams types block.isUnsafe
+  let .ok regenerated := cleared.addDeclCore 0 0 decl none | return (env, #[])
+  let new := recursors regenerated all
+  let kept ← (old.filter (!new.contains ·)).mapM find
+  return (kept.foldl Kernel.Environment.add regenerated, new.filter (!old.contains ·))
 
 structure Edit where
   parent : String
@@ -393,11 +459,12 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   unless editable info do throw (IO.userError "uneditable declaration")
   let some root := if change.site.root == .type then some info.type else info.value? (allowOpaque := true)
     | throw (IO.userError "missing value")
-  let scope ← p.scope n
+  let block := p.block? info
+  let scope ← p.siteScope info
   let (result, replyEnv) ← runTerm scope n info.levelParams (replace change.site change.reply root)
   let .ok replacement := result | return result.map fun _ => p
   -- Elaborating a term can generate helper declarations, e.g. matchers.
-  -- Insert them before the target and retain the original declaration order.
+  -- Insert them where the scope ends and retain the original declaration order.
   let mut env := p.env
   let mut added := #[]
   for aux in ← replyEnv.getLocalConstantInfos do
@@ -407,13 +474,28 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
     if declaration.isUnsafe || declaration.type.hasSorry ||
         (declaration.value? (allowOpaque := true)).any Expr.hasSorry then
       return .error (.invalid "incomplete or unsafe auxiliary declaration")
+    if block.any (·.any declaration.getUsedConstantsAsSet.contains) then
+      return .error (.outOfScope "auxiliary declaration uses its own inductive block")
     env := env.add declaration
     added := added.push aux.name
-  let index := p.locals.findIdx (· == n)
+  let index := p.locals.findIdx (· == p.boundary info)
   let locals := p.locals[:index].toArray ++ added ++ p.locals[index:].toArray
   let start ← p.start n
   let starts := added.foldl (·.insert · start) p.starts
-  return .ok {p with env := env.add (setRoot info change.site.root replacement), locals, starts}
+  let changed := setRoot info change.site.root replacement
+  let some all := block | return .ok {p with env := env.add changed, locals, starts}
+  let (regenerated, fresh) ← regenerate env all changed
+  -- New recursors follow the rest of the block.
+  let inBlock (m : Name) : Bool := match regenerated.find? m with
+    | some (.inductInfo v) => v.all == all
+    | some (.ctorInfo c) => all.contains c.induct
+    | some (.recInfo r) => r.all == all
+    | _ => false
+  let mut after := index
+  for i in [index:locals.size] do
+    if inBlock locals[i]! then after := i + 1
+  let locals := locals[:after].toArray ++ fresh ++ locals[after:].toArray
+  return .ok {p with env := regenerated, locals, starts := fresh.foldl (·.insert · start) starts}
 
 structure State where
   current : Option Program := none
