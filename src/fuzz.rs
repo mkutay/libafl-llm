@@ -46,7 +46,7 @@ use crate::{
     ollama::{Ollama, Reply, Sampling},
     seed::{self, Source},
     sha256,
-    summary::{Known, Lead, Summary},
+    summary::{Known, Lead, Summary, TrivialFloor},
 };
 
 /// The seeds, controls, checkers and run directory that every command
@@ -553,6 +553,8 @@ struct Floor<'a> {
     template: String,
     /// Regions beyond the seeds that accepted wrappers reach.
     regions: &'a BTreeSet<u32>,
+    /// Sites whose wrapper the official kernel did not settle.
+    incomplete_sites: usize,
     sites: Vec<FloorSite<'a>>,
 }
 
@@ -609,22 +611,24 @@ impl Kernels {
 }
 
 /// Checks the wrapper of every distinct visited site and writes `floor.json`.
-/// Returns the regions beyond `baseline` that accepted wrappers reach, which
-/// the measure does not credit to replies at the same visits.
+/// The regions beyond `baseline` that accepted wrappers reach are the ones the
+/// measure does not credit to replies at the same visits. A wrapper that the
+/// official kernel rejects adds none, as a rejected reply would not. One that
+/// it neither accepts with a complete profile nor rejects leaves the floor
+/// incomplete at its site.
 fn trivial_floor(
     attempts: &[Attempt],
     parents: &mut Parents,
     executor: &Kernels,
     output: &Path,
     baseline: &BTreeSet<u32>,
-) -> Result<BTreeSet<u32>> {
+) -> Result<TrivialFloor> {
     let mut regions = BTreeSet::new();
-    let mut sites: Vec<FloorSite> = Vec::new();
+    let mut incomplete_sites = 0;
+    let mut visited = HashSet::new();
+    let mut sites = Vec::new();
     for attempt in attempts {
-        if sites
-            .iter()
-            .any(|done| done.parent == attempt.parent && *done.site == attempt.site)
-        {
+        if !visited.insert((&attempt.parent, &attempt.site)) {
             continue;
         }
         let prepared = parents
@@ -634,14 +638,20 @@ fn trivial_floor(
             .ok_or("a visited site was not prepared")?;
         let wrapper =
             executor.check_wrapper(&mut parents.frontend, output, &attempt.parent, prepared)?;
-        if let Some(checked) = &wrapper.checked {
-            require_checker_setup(checked, "while checking the trivial floor")?;
-            if checked.official.verdict == Verdict::Accepted
-                && let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete)
-            {
-                regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
+        let settled = match &wrapper.checked {
+            Some(checked) => {
+                require_checker_setup(checked, "while checking the trivial floor")?;
+                match (checked.official.verdict, &checked.coverage) {
+                    (Verdict::Accepted, Some(profile)) if profile.complete => {
+                        regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
+                        true
+                    }
+                    (verdict, _) => verdict == Verdict::Rejected,
+                }
             }
-        }
+            None => false,
+        };
+        incomplete_sites += usize::from(!settled);
         sites.push(FloorSite {
             parent: &attempt.parent,
             site: &attempt.site,
@@ -651,10 +661,14 @@ fn trivial_floor(
     let floor = Floor {
         template: wrapper("orig"),
         regions: &regions,
+        incomplete_sites,
         sites,
     };
     write_json(&output.join("floor.json"), &floor)?;
-    Ok(regions)
+    Ok(TrivialFloor {
+        regions,
+        incomplete_sites,
+    })
 }
 
 /// Creates the run's new output directory and its subdirectories.

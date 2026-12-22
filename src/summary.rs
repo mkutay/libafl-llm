@@ -22,6 +22,11 @@ pub struct Summary {
     pub seed_regions: usize,
     /// Regions beyond the seeds that the trivial floor reaches.
     pub floor_regions: usize,
+    /// Visited sites whose wrapper the official kernel neither accepted with
+    /// a complete profile nor rejected: it did not elaborate, the worker
+    /// failed or the check did not finish. Unless this is 0, the floor may miss
+    /// regions, and `new_regions_beyond_floor` is an upper bound.
+    pub floor_incomplete_sites: usize,
     /// The corpus size at the end.
     pub corpus: usize,
     pub leads: usize,
@@ -67,7 +72,15 @@ pub struct CoverageTotals {
 /// primary measure, the trivial floor's.
 pub(crate) struct Known<'a> {
     pub(crate) seeds: &'a BTreeSet<u32>,
-    pub(crate) floor: &'a BTreeSet<u32>,
+    pub(crate) floor: &'a TrivialFloor,
+}
+
+/// The regions beyond the seeds that accepted wrappers of the visited sites
+/// reach, and the number of visited sites whose wrapper adds nothing because
+/// the official kernel did not settle it.
+pub(crate) struct TrivialFloor {
+    pub(crate) regions: BTreeSet<u32>,
+    pub(crate) incomplete_sites: usize,
 }
 
 /// A lead in `leads.json`, with up to two repeat checks of the same export.
@@ -103,7 +116,8 @@ impl Summary {
             kernel_regions: catalog.len(),
             reporting_regions: catalog.iter().filter(|r| coverage::reports(r)).count(),
             seed_regions: known.seeds.len(),
-            floor_regions: known.floor.len(),
+            floor_regions: known.floor.regions.len(),
+            floor_incomplete_sites: known.floor.incomplete_sites,
             corpus,
             leads: leads.len(),
             reproduced_leads: leads.iter().filter(|lead| lead.reproduced).count(),
@@ -158,7 +172,7 @@ fn totals<'a>(
     totals.coverage.new_regions = accepted.difference(known.seeds).count();
     totals.coverage.new_regions_beyond_floor = accepted
         .difference(known.seeds)
-        .filter(|region| !known.floor.contains(region))
+        .filter(|region| !known.floor.regions.contains(region))
         .count();
     totals.coverage.new_checking_regions = reached
         .difference(known.seeds)

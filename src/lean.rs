@@ -20,7 +20,7 @@ const SOURCE: &str = include_str!("Bridge.lean");
 const MAIN: &str = "import Bridge\ndef main : IO Unit := Bridge.run\n";
 
 /// A path from a declaration's type or value to one occurrence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Site {
     pub declaration: String,
     pub root: Root,
@@ -28,7 +28,7 @@ pub struct Site {
     pub depth: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Root {
     Type,

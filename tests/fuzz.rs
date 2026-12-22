@@ -783,6 +783,11 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
         assert_eq!(site["disposition"], "invalid");
         assert_eq!(site["checked"], Value::Null);
     }
+    // Those invalid wrappers leave the floor incomplete at their sites.
+    let incomplete = sites.len() - 1;
+    assert!(incomplete > 0);
+    assert_eq!(floor["incomplete_sites"], incomplete);
+    assert_eq!(summary.floor_incomplete_sites, incomplete);
     assert_eq!(floor["regions"], json!([1]));
     assert_eq!(summary.floor_regions, 1);
     let coverage = &summary.totals.coverage;
@@ -790,6 +795,47 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
         (coverage.new_regions, coverage.new_regions_beyond_floor),
         (1, 0)
     );
+}
+
+#[test]
+fn a_rejected_floor_wrapper_settles_its_site() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
+    // The wrapper of the only site exports a `let`, which the official stub
+    // rejects. The unchanged reply checks nothing.
+    let table = root.path().join("bin/lean.json");
+    let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
+    exports["def seed0 : Type := Prop\n"]["replies"]["let y := (Prop); @y"] =
+        json!({"bytes": format!("{}{{\"letE\":true}}\n", export_bytes(ONE_SITE))});
+    fs::write(&table, serde_json::to_vec(&exports).unwrap()).unwrap();
+    let summary = replay(&config, &["Prop"]).unwrap();
+    let floor = output(&config, "floor.json");
+    assert_eq!(
+        floor["sites"][0]["checked"]["official"]["verdict"],
+        "rejected"
+    );
+    assert_eq!(floor["incomplete_sites"], 0);
+    assert_eq!(summary.floor_incomplete_sites, 0);
+    assert_eq!(summary.floor_regions, 0);
+}
+
+#[test]
+fn an_unfinished_floor_check_leaves_the_floor_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
+    // Calls 1 to 3 check the controls and the seed. The unchanged reply checks
+    // nothing, so call 4 checks the floor's only wrapper.
+    fail_on_check(&root.path().join("bin/leanchecker"), 4, "kill -KILL $$");
+    let summary = replay(&config, &["Prop"]).unwrap();
+    let floor = output(&config, "floor.json");
+    assert_eq!(floor["sites"][0]["disposition"], "checked");
+    assert_eq!(
+        floor["sites"][0]["checked"]["official"]["verdict"],
+        "signal"
+    );
+    assert_eq!(floor["incomplete_sites"], 1);
+    assert_eq!(summary.floor_incomplete_sites, 1);
+    assert_eq!(summary.floor_regions, 0);
 }
 
 #[test]
