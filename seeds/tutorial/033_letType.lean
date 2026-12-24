@@ -2,6 +2,4 @@
 /--
 Type checking a non-dependent let
 -/
-def letType : Type :=
-  let x : Type := Prop
-  x
+def letType : Type := let -nondep x : Type := Prop; x

@@ -15,6 +15,7 @@ run_cmd Lean.Elab.Command.liftTermElabM do
     let n := `reduceCtorParamRefl
     .inductDecl (lparams := []) (nparams := 1) (isUnsafe := false) [{
       name := n
+      isImpredicative := false, isK := false, hasProjections := true, hasEta := false, hasLargeElim := true
       type := arrow (.sort 1) (.sort 1)
       ctors := [{
           name := n ++ `mk
