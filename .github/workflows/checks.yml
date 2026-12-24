@@ -1,0 +1,62 @@
+# Checks every push: the Rust code and the scripts by themselves, then the Lean
+# worker with the pinned release, its bundled checkers and the instrumented kernel.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy && rustup default 1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --package libafl-llm -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: scripts
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --locked python -m unittest
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked ty check
+
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Clang and the pinned Lean release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 libclang-rt-18-dev llvm-18 libc++-18-dev libc++abi-18-dev
+          version=$(sed 's/.*:v//' lean-toolchain)
+          mkdir "$RUNNER_TEMP/lean"
+          echo "LIBAFL_LLM_LEAN=$RUNNER_TEMP/lean" >> "$GITHUB_ENV"
+          curl -fsSL "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst" |
+            tar --zstd -x -C "$RUNNER_TEMP/lean" --strip-components=1 \
+              --exclude='*.ilean' --exclude='lean-*/src' --exclude='lean-*/share'
+      - name: Test the worker
+        run: cd worker && "$LIBAFL_LLM_LEAN/bin/lake" test
+      - name: Build the instrumented kernel
+        run: python3 scripts/build_kernel.py --clang clang-18
+      - name: Check the tutorials' sites with every checker
+        run: cargo run --release --locked -- check-sites --output runs/checks
