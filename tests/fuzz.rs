@@ -248,12 +248,12 @@ fn fixture(name: &str) -> Value {
             "(fun (y : Type) => y) Prop": app,
             LET: {"bytes": format!("{bytes}{{\"letE\":true}}\n")},
             NESTED: {"bytes": format!("{bytes}{{\"app\":\"nested\"}}\n")},
-            "let y := (Prop); @y": floor,
+            "let y := (Prop :); @y": floor,
         },
     });
     if name == SITE_SAMPLE {
-        fixture["replies"]["let y := (x1); @y"] = app;
-        fixture["replies"]["let y := (x2); @y"] =
+        fixture["replies"]["let y := (x1 :); @y"] = app;
+        fixture["replies"]["let y := (x2 :); @y"] =
             json!({"bytes": format!("{bytes}{{\"letE\":true}}\n")});
     }
     fixture
@@ -450,7 +450,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
             continue;
         };
         let wrapper = &row["wrapper"];
-        assert_eq!(wrapper["reply"], format!("let y := ({original}); @y"));
+        assert_eq!(wrapper["reply"], format!("let y := ({original} :); @y"));
         assert_eq!(wrapper["disposition"], "checked");
         assert_eq!(wrapper["error"], Value::Null);
         let hash = wrapper["mutant"].as_str().unwrap();
@@ -825,7 +825,7 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
         }
     }
     let floor = output(&config, "floor.json");
-    assert_eq!(floor["template"], "let y := (orig); @y");
+    assert_eq!(floor["template"], "let y := (orig :); @y");
     let sites = floor["sites"].as_array().unwrap();
     assert_eq!(sites.len(), visited.len());
     assert!(visited.len() < log.len());
@@ -835,7 +835,7 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
         .iter()
         .find(|s| s["parent"] == sha256(export_bytes(ONE_SITE).as_bytes()))
         .unwrap();
-    assert_eq!(root_site["reply"], "let y := (Prop); @y");
+    assert_eq!(root_site["reply"], "let y := (Prop :); @y");
     assert_eq!(root_site["disposition"], "checked");
     assert_eq!(root_site["checked"]["official"]["verdict"], "accepted");
     let hash = root_site["mutant"].as_str().unwrap();
@@ -872,7 +872,7 @@ fn a_rejected_floor_wrapper_settles_its_site() {
     // rejects. The unchanged reply checks nothing.
     let table = config.harness.lean.join("bin/lean.json");
     let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
-    exports["def seed0 : Type := Prop\n"]["replies"]["let y := (Prop); @y"] =
+    exports["def seed0 : Type := Prop\n"]["replies"]["let y := (Prop :); @y"] =
         json!({"bytes": format!("{}{{\"letE\":true}}\n", export_bytes(ONE_SITE))});
     fs::write(&table, serde_json::to_vec(&exports).unwrap()).unwrap();
     let summary = replay(&config, &["Prop"]).unwrap();

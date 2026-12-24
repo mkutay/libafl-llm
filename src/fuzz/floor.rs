@@ -19,9 +19,10 @@ use crate::{
 };
 
 /// The reply whose regions form the trivial floor: the original subterm,
-/// unchanged, bound by a `let`. `@y` stops Lean inserting implicit arguments.
+/// unchanged, bound by a `let`. `(e :)` elaborates it by itself, as the worker
+/// does with a reply, and `@y` stops Lean inserting implicit arguments.
 fn wrapper(original: &str) -> String {
-    format!("let y := ({original}); @y")
+    format!("let y := ({original} :); @y")
 }
 
 /// `floor.json`: the template, the floor's regions and every wrapped site.

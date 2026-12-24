@@ -55,7 +55,7 @@ variable {x1 : N → Sort u}
 
 ### Measures
 
-- **New regions beyond the trivial floor**, the primary measure: kernel code regions that no seed reached and that a mutant accepted by the official kernel did, minus those that the trivial reply `let y := (orig); @y` reaches at the sites the run visited. Any accepted edit that changes an inferred type takes the kernel down its general definitional-equality path once, and so does the trivial reply, so the floor keeps that path from deciding the measure. Each run checks the trivial reply once per visited site (`floor.json`); if some of them don't elaborate or finish checking, `floor_incomplete_sites` counts them and the measure becomes an upper bound.
+- **New regions beyond the trivial floor**, the primary measure: kernel code regions that no seed reached and that a mutant accepted by the official kernel did, minus those that the trivial reply `let y := (orig :); @y` reaches at the sites the run visited. Any accepted edit that changes an inferred type takes the kernel down its general definitional-equality path once, and so does the trivial reply, so the floor keeps that path from deciding the measure. Each run checks the trivial reply once per visited site (`floor.json`); if some of them don't elaborate or finish checking, `floor_incomplete_sites` counts them and the measure becomes an upper bound.
 - **New regions from accepted runs**: the same without the floor.
 - **New checking regions**: new regions reached by any completed run, accepted or not, except code that only builds or catches a kernel exception. Near misses that the kernel checks deeply count here.
 - **Kernel work**: the sum of every region's execution count in a run. Unlike checker time, it is deterministic.
