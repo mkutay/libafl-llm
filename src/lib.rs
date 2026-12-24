@@ -1,7 +1,7 @@
 //! Local, context-aware mutation of Lean terms.
 //!
-//! [`fuzz::run`] uses Ollama. [`fuzz::run_with_model`] accepts a model callback
-//! for replay. Both use the same [`lean`] frontend, [`checkers`] and [`coverage`].
+//! [`fuzz::run`] takes a [`model::Model`], either the CLI's [`ollama::Ollama`]
+//! client or a replay of saved replies.
 
 #![cfg(unix)]
 

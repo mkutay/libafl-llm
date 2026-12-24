@@ -1,10 +1,42 @@
-//! The whole user message is a Lean fragment. Both arms use the same
-//! instructions and right-hand side, elaborated in the same private scope.
+//! The model interface and the Lean fragments sent as prompts.
+
+use serde::Deserialize;
 
 use crate::{
+    Result,
     arms::{Arm, Intent},
     lean::Prepared,
 };
+
+/// A live model or a replay of its replies. The campaign checks the model's
+/// digest before the first request and again after the last.
+pub trait Model {
+    fn digest(&self) -> Result<String>;
+    fn generate(&mut self, prompt: &str, seed: u32) -> Result<Reply>;
+}
+
+/// A generation reply in Ollama's non-streaming response format.
+#[derive(Debug, Deserialize)]
+pub struct Reply {
+    #[serde(rename = "response")]
+    pub text: String,
+    pub done: bool,
+    pub done_reason: Option<String>,
+    #[serde(rename = "prompt_eval_count")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(rename = "eval_count")]
+    pub output_tokens: Option<u64>,
+}
+
+impl Reply {
+    pub fn tokens(&self) -> Option<[u64; 2]> {
+        Some([self.prompt_tokens?, self.output_tokens?])
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.done_reason.as_deref() == Some("length")
+    }
+}
 
 /// The goal of each intent, the routes it can take and how a replacement
 /// scores, one comment line per sentence.

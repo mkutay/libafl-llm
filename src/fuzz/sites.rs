@@ -6,8 +6,7 @@ use clap::Args;
 use serde::Serialize;
 
 use super::{
-    AdmittedSeed, Harness, Setup, calibration::setup, floor::Wrapper, require_checker_setup,
-    write_json,
+    Harness, Setup, calibration::setup, floor::Wrapper, require_checker_setup, write_json,
 };
 use crate::{
     Result,
@@ -152,7 +151,7 @@ pub fn check_sites(config: &SiteCheckConfig) -> Result<SiteCheck> {
             .collect(),
         ..SiteCheck::default()
     };
-    for AdmittedSeed { name, export } in seeds {
+    for (name, export) in seeds {
         let parent = &export.sha256;
         for group in &parents.entries[parent] {
             for (prepared, sampled) in group.iter().zip(sample_wrappers(group, config.wrappers)) {

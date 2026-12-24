@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use ureq::{Agent, Body, http::Response};
 
-use crate::Result;
+use crate::{
+    Result,
+    model::{Model, Reply},
+};
 
 /// Shared with the cloud warm-up. Only the cloud installation pins the digest.
 #[derive(Deserialize)]
@@ -50,29 +53,6 @@ impl Sampling {
     }
 }
 
-/// Ollama's non-streaming generation response.
-#[derive(Debug, Deserialize)]
-pub struct Reply {
-    #[serde(rename = "response")]
-    pub text: String,
-    pub done: bool,
-    pub done_reason: Option<String>,
-    #[serde(rename = "prompt_eval_count")]
-    pub prompt_tokens: Option<u64>,
-    #[serde(rename = "eval_count")]
-    pub output_tokens: Option<u64>,
-}
-
-impl Reply {
-    pub fn tokens(&self) -> Option<[u64; 2]> {
-        Some([self.prompt_tokens?, self.output_tokens?])
-    }
-
-    pub fn truncated(&self) -> bool {
-        self.done_reason.as_deref() == Some("length")
-    }
-}
-
 #[derive(Clone)]
 pub struct Ollama {
     agent: Agent,
@@ -99,19 +79,6 @@ impl Ollama {
         }
     }
 
-    /// The digest of the installed model.
-    pub fn digest(&self) -> Result<String> {
-        let response = self.agent.get(format!("{}/api/tags", self.base)).call()?;
-        model_digest(response, &self.model)
-    }
-
-    /// The response body contains the model's plain Lean text.
-    pub fn generate(&self, prompt: &str, seed: u32) -> Result<Reply> {
-        let request = self.request(prompt, seed);
-        let url = format!("{}/api/generate", self.base);
-        read(self.agent.post(url).send_json(request)?)
-    }
-
     fn request(&self, prompt: &str, seed: u32) -> serde_json::Value {
         json!({
             "model": self.model,
@@ -126,6 +93,21 @@ impl Ollama {
                 "num_predict": self.sampling.num_predict,
             },
         })
+    }
+}
+
+impl Model for Ollama {
+    /// The digest of the installed model.
+    fn digest(&self) -> Result<String> {
+        let response = self.agent.get(format!("{}/api/tags", self.base)).call()?;
+        model_digest(response, &self.model)
+    }
+
+    /// The response body contains the model's plain Lean text.
+    fn generate(&mut self, prompt: &str, seed: u32) -> Result<Reply> {
+        let request = self.request(prompt, seed);
+        let url = format!("{}/api/generate", self.base);
+        read(self.agent.post(url).send_json(request)?)
     }
 }
 

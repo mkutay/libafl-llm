@@ -1,10 +1,11 @@
-use std::env;
+use std::{env, time::Duration};
 
 use clap::{CommandFactory, Parser};
 use libafl_llm::{
     Result,
     fuzz::{self, Config, SiteCheckConfig},
     mutator::Disposition,
+    ollama::Ollama,
 };
 
 #[derive(Parser)]
@@ -39,7 +40,13 @@ fn run() -> Result<()> {
 }
 
 fn campaign(config: &Config) -> Result<()> {
-    let summary = fuzz::run(config)?;
+    let mut model = Ollama::new(
+        &config.ollama,
+        &config.model,
+        Duration::from_millis(config.model_timeout_ms),
+        config.sampling,
+    );
+    let summary = fuzz::run(config, &mut model)?;
     let totals = &summary.totals;
     let beyond = totals.coverage.new_regions_beyond_floor;
     let beyond = match summary.floor_incomplete_sites {

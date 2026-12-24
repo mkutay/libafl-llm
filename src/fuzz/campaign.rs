@@ -7,8 +7,7 @@ use std::{
     collections::HashSet,
     fs,
     num::{NonZeroU64, NonZeroUsize},
-    rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use clap::{ArgAction, Args};
@@ -16,32 +15,28 @@ use libafl::{
     Error,
     corpus::{Corpus, InMemoryCorpus, Testcase},
     events::NopEventManager,
-    executors::{Executor, ExitKind, HasObservers},
+    executors::{Executor, ExitKind, WithObservers},
     feedbacks::{Feedback, StateInitializer},
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::BytesInput,
-    observers::Observer,
     schedulers::{QueueScheduler, Scheduler},
     stages::StdMutationalStage,
     state::{HasCorpus, HasExecutions, HasSolutions, StdState},
 };
-use libafl_bolts::{
-    Named,
-    rands::StdRand,
-    tuples::{RefIndexable, tuple_list},
-};
-use serde::{Deserialize, Serialize};
+use libafl_bolts::{Named, rands::StdRand, tuples::tuple_list};
+use serde::Serialize;
 
 use super::{
-    AdmittedSeed, Harness, Kernels, Setup, calibration::setup, failure, floor::trivial_floor,
+    Harness, Kernels, Setup, calibration::setup, failure, floor::trivial_floor,
     require_checker_setup, write_json,
 };
 use crate::{
     Result,
     arms::{Arm, Intent},
     checkers::{Checked, Verdict},
+    model::Model,
     mutator::{Attempt, Journal, Local, Outcome},
-    ollama::{DEFAULTS, Ollama, Reply, Sampling},
+    ollama::{DEFAULTS, Sampling},
     sha256,
     summary::{Known, Lead, Summary},
 };
@@ -87,28 +82,9 @@ pub struct Config {
     pub sampling: Sampling,
 }
 
-/// Runs one campaign using the configured Ollama server for model requests.
-pub fn run(config: &Config) -> Result<Summary> {
-    let ollama = Ollama::new(
-        &config.ollama,
-        &config.model,
-        Duration::from_millis(config.model_timeout_ms),
-        config.sampling,
-    );
-    run_with_model(
-        config,
-        || ollama.digest(),
-        |prompt, seed| ollama.generate(prompt, seed),
-    )
-}
-
-/// Runs the same campaign with a supplied model, for example to replay saved
-/// replies. The digest is read before and after the campaign.
-pub fn run_with_model(
-    config: &Config,
-    digest: impl Fn() -> Result<String>,
-    mut generate: impl FnMut(&str, u32) -> Result<Reply>,
-) -> Result<Summary> {
+/// Run a campaign with a live model or a replay. The configuration records
+/// the settings used to produce the replies, including when replaying them.
+pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     if config.intents.is_empty() {
         return Err("at least one intent is needed".into());
     }
@@ -120,20 +96,16 @@ pub fn run_with_model(
         seeds,
         baseline,
         model_digest,
-    } = setup(config, &config.harness, Some(&digest))?;
+    } = setup(config, &config.harness, Some(model))?;
     let output = &config.harness.output;
     fs::create_dir(output.join("prompts"))?;
     let mut covered = config.grow.then(|| baseline.clone());
-    let parents = Rc::new(RefCell::new(parents));
-    let admission = parents.clone();
-    let prepared = parents.clone();
-    let admitted = kernels.compared.clone();
-    let journal = Rc::new(RefCell::new(Journal::create(
-        &output.join("attempts.jsonl"),
-    )?));
+    let parents = RefCell::new(parents);
+    let journal = RefCell::new(Journal::create(&output.join("attempts.jsonl"))?);
     let mut feedback = Judge {
         name: Cow::Borrowed("accepted_new_regions"),
-        test: Box::new(move |checked, input| {
+        journal: &journal,
+        test: &mut |checked, input| {
             let (Some(covered), Some(profile)) = (&mut covered, &checked.coverage) else {
                 return Ok(false);
             };
@@ -143,7 +115,7 @@ pub fn run_with_model(
             {
                 return Ok(false);
             }
-            let mut parents = admission.borrow_mut();
+            let mut parents = parents.borrow_mut();
             let hash = sha256(input.as_ref());
             let sites = parents.frontend.inspect()?;
             let eligible = parents.admit(&hash, sites.eligible)?;
@@ -151,13 +123,17 @@ pub fn run_with_model(
                 return Ok(false);
             }
             covered.extend(&profile.regions);
-            admitted.borrow_mut().insert(hash, checked.accepted_by());
+            kernels
+                .compared
+                .borrow_mut()
+                .insert(hash, checked.accepted_by());
             Ok(true)
-        }),
+        },
     };
     let mut objective = Judge {
         name: Cow::Borrowed("lead"),
-        test: Box::new(|checked, _| Ok(checked.lead())),
+        journal: &journal,
+        test: &mut |checked, _| Ok(checked.lead()),
     };
     let mut state = StdState::new(
         StdRand::with_seed(config.seed),
@@ -168,7 +144,7 @@ pub fn run_with_model(
     )?;
     let mut scheduler = QueueScheduler::new();
     let mut seen = HashSet::new();
-    for AdmittedSeed { export: seed, .. } in seeds {
+    for (_, seed) in seeds {
         seen.insert(seed.sha256);
         let id = state
             .corpus_mut()
@@ -177,17 +153,17 @@ pub fn run_with_model(
     }
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
-    let mut executor = KernelExecutor {
-        kernels,
-        journal: journal.clone(),
-        observers: (Verdicts::default(), ()),
+    let executor = KernelExecutor {
+        kernels: &kernels,
+        journal: &journal,
     };
+    let mut executor = WithObservers::new(executor, ());
     let mutator = Local {
-        parents,
+        parents: &parents,
         arm: config.arm,
-        generate: &mut generate,
+        model,
         output,
-        journal: journal.clone(),
+        journal: &journal,
         seen,
         intents: &config.intents,
     };
@@ -208,38 +184,35 @@ pub fn run_with_model(
         return Err(error.into());
     }
 
-    let journal = journal.borrow();
+    let attempts = journal.into_inner().attempts;
     let solutions = state.solutions();
     let mut leads = Vec::new();
     let rechecks = solutions.ids().try_for_each(|id| {
         let bytes = solutions.cloned_input_for_id(id)?;
-        recheck(
-            bytes.as_ref(),
-            journal.attempts(),
-            &executor.kernels,
-            &mut leads,
-        )
+        recheck(bytes.as_ref(), &attempts, &kernels, &mut leads)
     });
     write_json(&output.join("leads.json"), &leads)?;
     rechecks?;
     let floor = trivial_floor(
-        journal.attempts(),
-        &mut prepared.borrow_mut(),
-        &executor.kernels,
+        &attempts,
+        &mut parents.into_inner(),
+        &kernels,
         output,
         &baseline,
     )?;
-    fs::remove_dir_all(&executor.kernels.work)?;
+    fs::remove_dir_all(&kernels.work)?;
 
-    let model_unchanged = digest().map(|final_digest| Some(final_digest) == model_digest);
+    let model_unchanged = model
+        .digest()
+        .map(|final_digest| Some(final_digest) == model_digest);
     let known = Known {
         seeds: &baseline,
         floor: &floor,
     };
     let summary = Summary::new(
-        journal.attempts(),
+        &attempts,
         &known,
-        executor.kernels.checkers.profiler.regions(),
+        kernels.checkers.profiler.regions(),
         &leads,
         state.corpus().count(),
         model_unchanged.as_ref().ok().copied(),
@@ -292,25 +265,12 @@ fn recheck<'a>(
     Ok(())
 }
 
-struct KernelExecutor {
-    kernels: Kernels,
-    journal: Rc<RefCell<Journal>>,
-    observers: (Verdicts, ()),
+struct KernelExecutor<'a> {
+    kernels: &'a Kernels,
+    journal: &'a RefCell<Journal>,
 }
 
-impl HasObservers for KernelExecutor {
-    type Observers = (Verdicts, ());
-
-    fn observers(&self) -> RefIndexable<&Self::Observers, Self::Observers> {
-        RefIndexable::from(&self.observers)
-    }
-
-    fn observers_mut(&mut self) -> RefIndexable<&mut Self::Observers, Self::Observers> {
-        RefIndexable::from(&mut self.observers)
-    }
-}
-
-impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor {
+impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor<'_> {
     fn run_target(
         &mut self,
         _fuzzer: &mut Z,
@@ -319,69 +279,53 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor 
         input: &BytesInput,
     ) -> std::result::Result<ExitKind, Error> {
         *state.executions_mut() += 1;
-        let parent = self.journal.borrow().pending_parent().map(str::to_owned);
-        let parent = parent.ok_or_else(|| Error::illegal_state("a mutant has no request"))?;
-        let checked = self
+        let mut journal = self.journal.borrow_mut();
+        let pending = journal
+            .pending
+            .as_mut()
+            .ok_or_else(|| Error::illegal_state("a mutant has no request"))?;
+        let result = self
             .kernels
-            .check(input.as_ref(), &parent)
+            .check(input.as_ref(), &pending.request.parent)
             .map_err(failure)?;
-        self.journal.borrow_mut().checked(&checked);
-        require_checker_setup(&checked, "while checking a mutant").map_err(failure)?;
-        let exit = if checked.verdicts().any(|(_, v)| v == Verdict::Timeout) {
+        let checked = pending.checked.insert(Box::new(result));
+        require_checker_setup(checked, "while checking a mutant").map_err(failure)?;
+        Ok(if checked.verdicts().any(|(_, v)| v == Verdict::Timeout) {
             ExitKind::Timeout
         } else if checked.verdicts().any(|(_, v)| v == Verdict::Signal) {
             ExitKind::Crash
         } else {
             ExitKind::Ok
-        };
-        self.observers.0.0 = Some(checked);
-        Ok(exit)
+        })
     }
 }
 
-/// The verdicts of the latest execution, for the feedbacks.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Verdicts(Option<Checked>);
-
-impl Named for Verdicts {
-    fn name(&self) -> &Cow<'static, str> {
-        static NAME: Cow<'static, str> = Cow::Borrowed("verdicts");
-        &NAME
-    }
-}
-
-impl<I, S> Observer<I, S> for Verdicts {
-    fn pre_exec(&mut self, _state: &mut S, _input: &I) -> std::result::Result<(), Error> {
-        self.0 = None;
-        Ok(())
-    }
-}
-
-/// Judges an execution by its verdicts, for corpus admission or objectives.
-type Decision = dyn FnMut(&Checked, &BytesInput) -> Result<bool>;
-struct Judge {
+/// Judge the pending result before the journal records the admission decision.
+struct Judge<'a> {
     name: Cow<'static, str>,
-    test: Box<Decision>,
+    journal: &'a RefCell<Journal>,
+    test: &'a mut dyn FnMut(&Checked, &BytesInput) -> Result<bool>,
 }
 
-impl<S> StateInitializer<S> for Judge {}
+impl<S> StateInitializer<S> for Judge<'_> {}
 
-impl Named for Judge {
+impl Named for Judge<'_> {
     fn name(&self) -> &Cow<'static, str> {
         &self.name
     }
 }
 
-impl<EM, S> Feedback<EM, BytesInput, (Verdicts, ()), S> for Judge {
+impl<EM, S> Feedback<EM, BytesInput, (), S> for Judge<'_> {
     fn is_interesting(
         &mut self,
         _state: &mut S,
         _manager: &mut EM,
         input: &BytesInput,
-        observers: &(Verdicts, ()),
+        _observers: &(),
         _exit_kind: &ExitKind,
     ) -> std::result::Result<bool, Error> {
-        match &observers.0.0 {
+        let journal = self.journal.borrow();
+        match journal.pending.as_ref().and_then(|p| p.checked.as_deref()) {
             Some(checked) => (self.test)(checked, input).map_err(failure),
             None => Ok(false),
         }

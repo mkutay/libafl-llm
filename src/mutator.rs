@@ -8,7 +8,6 @@ use std::{
     fs::{self, File},
     io::Write,
     path::Path,
-    rc::Rc,
     time::Instant,
 };
 
@@ -28,8 +27,7 @@ use crate::{
     checkers::Checked,
     fuzz::failure,
     lean::{Frontend, Parents, Refusal, Site},
-    model,
-    ollama::Reply,
+    model::{self, Model, Reply},
     sha256,
 };
 
@@ -171,18 +169,18 @@ pub struct Attempt {
     pub admitted: bool,
 }
 
-/// A new mutant that the checkers have not finished with.
-struct Pending {
-    request: Request,
+/// The executor fills in the result and both feedbacks read it before post_exec.
+pub(crate) struct Pending {
+    pub(crate) request: Request,
     mutant: String,
-    checked: Option<Box<Checked>>,
+    pub(crate) checked: Option<Box<Checked>>,
 }
 
 /// The attempts of a run, each written to `attempts.jsonl` as it finishes.
 pub(crate) struct Journal {
     file: File,
-    pending: Option<Pending>,
-    attempts: Vec<Attempt>,
+    pub(crate) pending: Option<Pending>,
+    pub(crate) attempts: Vec<Attempt>,
 }
 
 impl Journal {
@@ -192,22 +190,6 @@ impl Journal {
             pending: None,
             attempts: Vec::new(),
         })
-    }
-
-    pub(crate) fn attempts(&self) -> &[Attempt] {
-        &self.attempts
-    }
-
-    /// The SHA-256 of the pending mutant's parent.
-    pub(crate) fn pending_parent(&self) -> Option<&str> {
-        self.pending.as_ref().map(|p| p.request.parent.as_str())
-    }
-
-    /// Attaches the checkers' results to the pending mutant.
-    pub(crate) fn checked(&mut self, checked: &Checked) {
-        if let Some(pending) = &mut self.pending {
-            pending.checked = Some(Box::new(checked.clone()));
-        }
     }
 
     pub(crate) fn fail_pending(&mut self, error: &Error) -> std::result::Result<(), Error> {
@@ -258,10 +240,10 @@ impl Journal {
 /// Replaces one subterm of the parent per request.
 pub(crate) struct Local<'a> {
     pub(crate) arm: Arm,
-    pub(crate) parents: Rc<RefCell<Parents>>,
-    pub(crate) generate: &'a mut dyn FnMut(&str, u32) -> Result<Reply>,
+    pub(crate) parents: &'a RefCell<Parents>,
+    pub(crate) model: &'a mut dyn Model,
     pub(crate) output: &'a Path,
-    pub(crate) journal: Rc<RefCell<Journal>>,
+    pub(crate) journal: &'a RefCell<Journal>,
     /// Hashes of the seeds and of every checked mutant.
     pub(crate) seen: HashSet<String>,
     /// The intents that requests draw from.
@@ -309,7 +291,7 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             tokens: None,
             seconds: 0.0,
         };
-        let export = request.apply((self.generate)(&prompt, seed), &mut parents.frontend);
+        let export = request.apply(self.model.generate(&prompt, seed), &mut parents.frontend);
         request.seconds = started.elapsed().as_secs_f64();
         let mut journal = self.journal.borrow_mut();
         let outcome = match export {

@@ -1,8 +1,7 @@
 //! End-to-end campaigns with stub checkers and fixed model replies.
 
 use std::{
-    cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -10,11 +9,13 @@ use std::{
 };
 
 use libafl_llm::{
+    Result,
     arms::{Arm, Intent},
     checkers::{Checked, Verdict},
     fuzz::{self, Config, Harness, SiteCheckConfig},
+    model::{Model, Reply},
     mutator::{Attempt, Disposition, Outcome},
-    ollama::{Reply, Sampling},
+    ollama::Sampling,
     sha256,
     summary::Summary,
 };
@@ -334,14 +335,34 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
     }
 }
 
-fn replay(config: &Config, replies: &[&str]) -> libafl_llm::Result<Summary> {
+#[derive(Default)]
+struct Replay {
+    replies: VecDeque<Result<Reply>>,
+    requests: Vec<(String, u32)>,
+    offline_after_reply: bool,
+}
+
+impl Model for Replay {
+    fn digest(&self) -> Result<String> {
+        if self.offline_after_reply && !self.requests.is_empty() {
+            return Err("model server unavailable".into());
+        }
+        Ok("stub".into())
+    }
+
+    fn generate(&mut self, prompt: &str, seed: u32) -> Result<Reply> {
+        self.requests.push((sha256(prompt.as_bytes()), seed));
+        self.replies.pop_front().expect("unexpected model request")
+    }
+}
+
+fn replay(config: &Config, replies: &[&str]) -> Result<Summary> {
     // An empty slice asserts that calibration stops before the first request.
-    let mut replies = replies.iter();
-    fuzz::run_with_model(
-        config,
-        || Ok("stub".into()),
-        |_, _| Ok(reply(replies.next().expect("unexpected model request"))),
-    )
+    let mut model = Replay {
+        replies: replies.iter().map(|text| Ok(reply(text))).collect(),
+        ..Replay::default()
+    };
+    fuzz::run(config, &mut model)
 }
 
 fn attempts(config: &Config) -> Vec<Attempt> {
@@ -744,30 +765,26 @@ fn every_model_request_is_accounted_for() {
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, requests, false);
     let mut counts = BTreeMap::new();
     let mut expected = Vec::new();
-    let mut cases = cases.into_iter();
-    let summary = fuzz::run_with_model(
-        &config,
-        || Ok("stub".into()),
-        |prompt, seed| {
-            let (reply, outcome) = cases.next().unwrap();
-            let text = reply.as_ref().ok().map(|r| r.text.clone());
-            let tokens = reply.as_ref().ok().and_then(Reply::tokens);
-            expected.push((sha256(prompt.as_bytes()), seed, text, outcome, tokens));
-            *counts.entry(outcome).or_default() += 1;
-            reply
-        },
-    )
-    .unwrap();
+    let mut model = Replay::default();
+    for (reply, outcome) in cases {
+        let text = reply.as_ref().ok().map(|r| r.text.clone());
+        let tokens = reply.as_ref().ok().and_then(Reply::tokens);
+        expected.push((text, outcome, tokens));
+        *counts.entry(outcome).or_default() += 1;
+        model.replies.push_back(reply);
+    }
+    let summary = fuzz::run(&config, &mut model).unwrap();
 
     let log = attempts(&config);
     assert_eq!(log.len(), config.requests.get() as usize);
     assert_eq!(log.len(), expected.len());
-    for (i, (attempt, sent)) in log.iter().zip(expected).enumerate() {
-        let (hash, seed, text, outcome, tokens) = sent;
+    assert_eq!(log.len(), model.requests.len());
+    for (i, (attempt, (text, outcome, tokens))) in log.iter().zip(expected).enumerate() {
+        let (hash, seed) = &model.requests[i];
         let request = &attempt.request;
         assert_eq!(request.number, i);
-        assert_eq!(request.prompt, hash);
-        assert_eq!(request.seed, seed);
+        assert_eq!(&request.prompt, hash);
+        assert_eq!(request.seed, *seed);
         assert_eq!(request.reply, text);
         assert_eq!(attempt.outcome.disposition(), outcome);
         assert_eq!(request.tokens, tokens);
@@ -976,19 +993,12 @@ fn a_coverage_error_records_the_failed_attempt() {
 fn a_final_digest_error_keeps_the_summary() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    let read_digest = Cell::new(false);
-    let error = fuzz::run_with_model(
-        &config,
-        || {
-            if read_digest.replace(true) {
-                return Err("model server unavailable".into());
-            }
-            Ok("stub".into())
-        },
-        |_, _| Ok(reply("Prop")),
-    )
-    .unwrap_err()
-    .to_string();
+    let mut model = Replay {
+        replies: [Ok(reply("Prop"))].into(),
+        offline_after_reply: true,
+        ..Replay::default()
+    };
+    let error = fuzz::run(&config, &mut model).unwrap_err().to_string();
     assert_eq!(
         error,
         "could not read the final model digest: model server unavailable"

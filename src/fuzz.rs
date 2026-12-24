@@ -5,7 +5,7 @@ mod campaign;
 mod floor;
 mod sites;
 
-pub use campaign::{Config, run, run_with_model};
+pub use campaign::{Config, run};
 pub use sites::{SiteCheck, SiteCheckConfig, check_sites};
 
 use std::{
@@ -14,7 +14,6 @@ use std::{
     fmt::Display,
     fs,
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
 use clap::{Args, builder::ArgPredicate};
@@ -96,14 +95,9 @@ pub struct Harness {
 struct Setup {
     parents: Parents,
     kernels: Kernels,
-    seeds: Vec<AdmittedSeed>,
+    seeds: Vec<(String, Export)>,
     baseline: BTreeSet<u32>,
     model_digest: Option<String>,
-}
-
-struct AdmittedSeed {
-    name: String,
-    export: Export,
 }
 
 /// The comparison checkers that accepted each corpus entry, by SHA-256: the
@@ -114,7 +108,7 @@ type Compared = HashMap<String, BTreeSet<String>>;
 struct Kernels {
     checkers: Checkers,
     work: PathBuf,
-    compared: Rc<RefCell<Compared>>,
+    compared: RefCell<Compared>,
 }
 
 impl Kernels {
