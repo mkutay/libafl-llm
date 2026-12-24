@@ -1,0 +1,73 @@
+/- Applies a reply to a program. -/
+module
+public import Worker.Inductive
+public import Worker.Site
+
+public section
+
+open Lean Elab Term Meta
+
+namespace Worker
+
+/-- One reply for a site of a retained program. -/
+structure Edit where
+  parent : String
+  site : Site
+  reply : String
+  deriving FromJson
+
+/-- `e` with the term `src` in place of the subterm at `site`. -/
+partial def replace (site : Site) (src : String) (e : Expr) (xs : Array Expr := #[])
+    (i : Nat := 0) : TermElabM (Except Refusal Expr) := do
+  if let some step := site.path[i]? then
+    let some b := (branches e).find? (·.step == step) | throwError "invalid site path"
+    return ← b.enter xs fun ys => (·.map b.replace) <$> replace site src b.expr ys (i+1)
+  if xs.size != site.depth then throwError "invalid site depth"
+  match ← readTerm xs src with
+  | .ok r => return if same e r then .error .unchanged else .ok r
+  | .error error => return .error error
+
+/-- The declarations that Lean generated while it elaborated a reply, such as
+matchers: those in `after` but not in `before`. -/
+def helpers (p : Program) (block : List Name) (before after : Environment) :
+    IO (Except Refusal (Array ConstantInfo)) := do
+  let mut found := #[]
+  for {name, ..} in ← after.getLocalConstantInfos do
+    let some helper := after.find? name | continue
+    if (before.find? name).isSome then continue
+    if (p.env.find? name).isSome then
+      return .error (.outOfScope "auxiliary declaration name collision")
+    if helper.isUnsafe || helper.type.hasSorry ||
+        (helper.value? (allowOpaque := true)).any Expr.hasSorry then
+      return .error (.invalid "incomplete or unsafe auxiliary declaration")
+    -- An auxiliary axiom, such as the one that `native_decide` adds, states the
+    -- reply's claim without a proof for the kernel to check.
+    if helper matches .axiomInfo _ then return .error (.invalid "auxiliary axiom")
+    if block.any helper.getUsedConstantsAsSet.contains then
+      return .error (.outOfScope "auxiliary declaration uses its own inductive block")
+    found := found.push helper
+  return .ok found
+
+/-- `p` with the reply in place of the site's subterm. Every declaration keeps its
+place, and those that Lean generated for the reply go where the site's scope ends. -/
+def Program.edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
+  let n := change.site.declaration
+  let some info := p.target? n | throw (IO.userError "missing target")
+  let some (root, setRoot) := rootOf? info change.site.root | throw (IO.userError "missing root")
+  let block? := p.block? info
+  let (env, scope) ← p.siteScope info
+  let (result, after) ← runTerm env scope n info.levelParams (replace change.site change.reply root)
+  let replacement ← match result with
+    | .ok e => pure e
+    | .error refusal => return .error refusal
+  let added ← match ← helpers p (block?.getD []) env after with
+    | .ok added => pure added
+    | .error refusal => return .error refusal
+  let index := p.locals.findIdx (· == p.boundary info)
+  let mut edited ← p.insert index added n
+  edited := {edited with env := put edited.env (setRoot replacement)}
+  if let some all := block? then
+    edited ← edited.reflag p all fun task => return (← runTerm env scope n info.levelParams task).1
+  return .ok (← edited.regenerateFrom (index + added.size))
+
+end Worker

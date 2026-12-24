@@ -16,8 +16,24 @@ use tempfile::TempDir;
 
 use crate::{Result, canonical, process, seed::Source, sha256, toolchain::Binary};
 
-const SOURCE: &str = include_str!("Bridge.lean");
-const MAIN: &str = "import Bridge\ndef main : IO Unit := Bridge.run\n";
+macro_rules! package {
+    ($($file:literal),* $(,)?) => {
+        &[$(($file, include_str!(concat!("../worker/", $file)))),*]
+    };
+}
+/// The worker's Lake package, by path.
+const PACKAGE: &[(&str, &str)] = package![
+    "lakefile.toml",
+    "Main.lean",
+    "Worker.lean",
+    "Worker/Edit.lean",
+    "Worker/Inductive.lean",
+    "Worker/Inspect.lean",
+    "Worker/Load.lean",
+    "Worker/Program.lean",
+    "Worker/Site.lean",
+    "Worker/Term.lean",
+];
 /// The worker's stack in KB. The deepest seed terms overflow 192 MB.
 const STACK: &str = "524288";
 
@@ -55,29 +71,36 @@ struct Edit {
 
 /// Enough information to restore a retained parent after the worker dies.
 #[derive(Clone, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 enum Recipe {
     Source(Source),
     Edit(Edit),
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 enum Query<'a> {
-    Inspect(()),
+    Inspect,
     Remember(&'a str),
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 enum Answer {
-    Exported(()),
-    Remembered(()),
+    Exported,
+    Remembered,
     Sites(Sites),
+    Refused(Refusal),
+    Error(String),
+}
+
+/// Why a reply does not replace its site's term.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Refusal {
     Invalid(String),
     OutOfScope(String),
-    Unchanged(()),
-    Error(String),
+    Unchanged,
 }
 
 #[derive(Deserialize)]
@@ -90,13 +113,6 @@ pub(crate) struct Sites {
 pub struct Export {
     pub bytes: Vec<u8>,
     pub sha256: String,
-}
-
-pub(crate) enum Edited {
-    Export(Vec<u8>),
-    Invalid(String),
-    OutOfScope(String),
-    Unchanged,
 }
 
 struct Worker {
@@ -179,7 +195,7 @@ pub struct Frontend {
 }
 
 impl Frontend {
-    /// Compiles the worker with the Lean release in `release`.
+    /// Builds the worker with the Lean release in `release`.
     pub fn new(release: &Path, timeout: Duration) -> Result<Self> {
         let this = Self {
             worker: None,
@@ -190,18 +206,21 @@ impl Frontend {
             dir: tempfile::tempdir()?,
             timeout,
         };
-        fs::write(this.dir.path().join("Bridge.lean"), SOURCE)?;
-        fs::write(this.dir.path().join("Main.lean"), MAIN)?;
+        for (file, text) in PACKAGE {
+            let path = this.dir.path().join(file);
+            fs::create_dir_all(path.parent().expect("a file in the package"))?;
+            fs::write(path, text)?;
+        }
         let run = process::run(
-            &this.lean(),
-            &["-o", "Bridge.olean", "Bridge.lean"],
-            &this.env()?,
+            &this.release.join("bin/lake"),
+            &["build"],
+            &[],
             this.dir.path(),
             timeout,
         )?;
         if run.exit_code != Some(0) {
             return Err(format!(
-                "Lean frontend {:?} ({:?}): {}{}",
+                "Lean worker {:?} ({:?}): {}{}",
                 run.outcome, run.exit_code, run.stdout, run.stderr
             )
             .into());
@@ -213,7 +232,7 @@ impl Frontend {
         Ok(serde_json::json!({
             "binary": Binary::of(&self.lean())?,
             "env": BTreeMap::from(self.env()?),
-            "source_sha256": sha256(SOURCE.as_bytes()),
+            "source_sha256": PACKAGE.iter().map(|(file, text)| (*file, sha256(text.as_bytes()))).collect::<BTreeMap<_, _>>(),
             "timeout_ms": self.timeout.as_millis(),
         }))
     }
@@ -225,7 +244,10 @@ impl Frontend {
     /// Where Lean finds its own modules and the compiled worker.
     fn env(&self) -> Result<[(&str, &str); 2]> {
         let release = self.release.to_str().ok_or("non-UTF-8 path to Lean")?;
-        Ok([("LEAN_SYSROOT", release), ("LEAN_PATH", ".")])
+        Ok([
+            ("LEAN_SYSROOT", release),
+            ("LEAN_PATH", ".lake/build/lib/lean"),
+        ])
     }
 
     fn query(&mut self, query: impl Serialize) -> Result<Answer> {
@@ -244,29 +266,27 @@ impl Frontend {
         }
     }
 
-    fn produce(&mut self, recipe: Recipe) -> Result<Edited> {
+    fn produce(&mut self, recipe: Recipe) -> Result<std::result::Result<Vec<u8>, Refusal>> {
         self.pending = None;
         let path = self.dir.path().join("input.ndjson");
         fs::write(&path, [])?;
         match self.query(&recipe)? {
-            Answer::Exported(()) => {
+            Answer::Exported => {
                 let bytes = fs::read(path)?;
                 if bytes.is_empty() {
                     return Err("Lean returned an empty export".into());
                 }
                 self.pending = Some(recipe);
-                Ok(Edited::Export(bytes))
+                Ok(Ok(bytes))
             }
-            Answer::Invalid(error) => Ok(Edited::Invalid(error)),
-            Answer::OutOfScope(error) => Ok(Edited::OutOfScope(error)),
-            Answer::Unchanged(()) => Ok(Edited::Unchanged),
+            Answer::Refused(refusal) => Ok(Err(refusal)),
             _ => Err("expected Lean export".into()),
         }
     }
 
     pub fn export(&mut self, source: &Source) -> Result<Export> {
         match self.produce(Recipe::Source(source.clone())) {
-            Ok(Edited::Export(bytes)) => Ok(Export {
+            Ok(Ok(bytes)) => Ok(Export {
                 sha256: sha256(&bytes),
                 bytes,
             }),
@@ -276,7 +296,7 @@ impl Frontend {
     }
 
     pub(crate) fn inspect(&mut self) -> Result<Sites> {
-        let Answer::Sites(sites) = self.query(Query::Inspect(()))? else {
+        let Answer::Sites(sites) = self.query(Query::Inspect)? else {
             return Err("expected Lean sites".into());
         };
         Ok(sites)
@@ -284,7 +304,7 @@ impl Frontend {
 
     pub(crate) fn remember(&mut self, hash: &str) -> Result<()> {
         let recipe = self.pending.take().ok_or("no pending Lean export")?;
-        let Answer::Remembered(()) = self.query(Query::Remember(hash))? else {
+        let Answer::Remembered = self.query(Query::Remember(hash))? else {
             return Err("expected Lean to retain the export".into());
         };
         self.recipes.insert(hash.to_owned(), recipe);
@@ -303,7 +323,7 @@ impl Frontend {
             }
         }
         for id in missing.into_iter().rev() {
-            let Edited::Export(bytes) = self.produce(self.recipes[&id].clone())? else {
+            let Ok(bytes) = self.produce(self.recipes[&id].clone())? else {
                 return Err(format!("could not restore Lean parent {id}").into());
             };
             if sha256(&bytes) != id {
@@ -314,7 +334,13 @@ impl Frontend {
         Ok(())
     }
 
-    pub(crate) fn edit(&mut self, parent: &str, site: &Site, reply: &str) -> Result<Edited> {
+    /// The export of `parent` with the term `reply` at `site`.
+    pub(crate) fn edit(
+        &mut self,
+        parent: &str,
+        site: &Site,
+        reply: &str,
+    ) -> Result<std::result::Result<Vec<u8>, Refusal>> {
         self.restore(parent)?;
         self.produce(Recipe::Edit(Edit {
             parent: parent.to_owned(),
@@ -363,21 +389,37 @@ mod tests {
 
     use super::*;
 
-    /// A release whose `bin/lean` is the script `body`.
+    /// A release whose `bin/lean` is the script `body` and whose Lake builds nothing.
     fn release(body: &str) -> TempDir {
         let release = tempfile::tempdir().unwrap();
-        let lean = release.path().join("bin/lean");
-        fs::create_dir(release.path().join("bin")).unwrap();
-        fs::write(&lean, body).unwrap();
-        fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = release.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for (name, body) in [("lean", body), ("lake", "#!/bin/sh\n")] {
+            let path = bin.join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         release
+    }
+
+    #[test]
+    fn the_whole_worker_package_is_embedded() {
+        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("worker");
+        let modules = fs::read_dir(package.join("Worker")).unwrap();
+        let mut files: Vec<_> = modules
+            .map(|module| format!("Worker/{}", module.unwrap().file_name().display()))
+            .chain(["lakefile.toml", "Main.lean", "Worker.lean"].map(String::from))
+            .collect();
+        files.sort();
+        let mut embedded: Vec<_> = PACKAGE.iter().map(|(file, _)| *file).collect();
+        embedded.sort_unstable();
+        assert_eq!(files, embedded);
     }
 
     #[test]
     fn timed_out_worker_is_reaped_before_another_query() {
         let release = release(
             r#"#!/bin/sh
-if [ "$1" = -o ]; then exit 0; fi
 read -r request
 if [ ! -f started ]; then
     touch started
@@ -388,12 +430,12 @@ echo '{"sites":{"targets":0,"sites":0,"eligible":[]}}'
         );
         let mut frontend = Frontend::new(release.path(), Duration::from_secs(3)).unwrap();
         frontend.timeout = Duration::from_millis(500);
-        let err = frontend.query(Query::Inspect(())).err().unwrap();
+        let err = frontend.query(Query::Inspect).err().unwrap();
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(frontend.worker.is_none());
         frontend.timeout = Duration::from_secs(3);
         assert!(
-            matches!(frontend.query(Query::Inspect(())).unwrap(), Answer::Sites(s) if s.eligible.is_empty())
+            matches!(frontend.query(Query::Inspect).unwrap(), Answer::Sites(s) if s.eligible.is_empty())
         );
     }
 
@@ -402,8 +444,6 @@ echo '{"sites":{"targets":0,"sites":0,"eligible":[]}}'
     const REPLAYING: &str = r#"#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
-if sys.argv[1] == "-o":
-    sys.exit(0)
 log = Path("requests").open("a")
 print("start", file=log, flush=True)
 current, retained = None, {}
@@ -419,18 +459,11 @@ for line in sys.stdin:
         current = retained[argument["parent"]] + " " + argument["reply"]
     if operation == "remember":
         retained[argument] = current
-        print(json.dumps({"remembered": None}), flush=True)
+        print(json.dumps("remembered"), flush=True)
     else:
         Path("input.ndjson").write_text(current)
-        print(json.dumps({"exported": None}), flush=True)
+        print(json.dumps("exported"), flush=True)
 "#;
-
-    fn exported(edited: Edited) -> Vec<u8> {
-        let Edited::Export(bytes) = edited else {
-            panic!("expected an export");
-        };
-        bytes
-    }
 
     #[test]
     fn a_restarted_worker_replays_and_verifies_the_parents_of_an_edit() {
@@ -449,10 +482,10 @@ for line in sys.stdin:
             path: vec![],
             depth: 0,
         };
-        let child = sha256(&exported(frontend.edit(&seed, &site, "b").unwrap()));
+        let child = sha256(&frontend.edit(&seed, &site, "b").unwrap().unwrap());
         frontend.remember(&child).unwrap();
         assert!(frontend.edit(&child, &site, "crash").is_err());
-        let grandchild = exported(frontend.edit(&child, &site, "c").unwrap());
+        let grandchild = frontend.edit(&child, &site, "c").unwrap().unwrap();
         assert_eq!(grandchild, b"def a := 1 b c");
         let requests = fs::read_to_string(frontend.dir.path().join("requests")).unwrap();
         let replay = "start\nsource \nremember \nedit b\nremember \n";

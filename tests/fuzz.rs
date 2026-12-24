@@ -58,7 +58,6 @@ fn lean(bin: &Path, version: &str, commit: &str) {
             r#"case "$*" in
 --short-version) echo '{version}' ;;
 --githash) echo '{commit}' ;;
-"-o Bridge.olean Bridge.lean") exit 0 ;;
 "-s 524288 --run Main.lean") [ "$#" -eq 4 ] || exit 3; exec python3 -u "$0.py" "$0.json" ;;
 *) exit 1 ;;
 esac"#
@@ -81,26 +80,28 @@ with Path(sys.argv[1]).with_name("starts").open("a") as starts:
 retained = {}
 current = None
 for line in sys.stdin:
-    operation, argument = next(iter(json.loads(line).items()))
+    request = json.loads(line)
+    # A request without an argument is its name.
+    operation, argument = (request, None) if isinstance(request, str) else next(iter(request.items()))
     if operation == "source":
         current = data.get(argument["text"])
         if current is None:
             print(json.dumps({"error": "invalid source"}), flush=True)
             continue
         Path("input.ndjson").write_text(current["bytes"])
-        answer = {"exported": None}
+        answer = "exported"
     elif operation == "inspect":
         answer = current.get("inspect", {"sites": current["sites"]})
     elif operation == "remember":
         retained[argument] = current
-        answer = {"remembered": None}
+        answer = "remembered"
     elif operation == "edit":
         parent = retained[argument["parent"]]
-        answer = parent["replies"].get(argument["reply"], {"invalid": "invalid term"})
+        answer = parent["replies"].get(argument["reply"], {"refused": {"invalid": "invalid term"}})
         if "bytes" in answer:
             current = dict(parent, bytes=answer["bytes"])
             Path("input.ndjson").write_text(current["bytes"])
-            answer = {"exported": None}
+            answer = "exported"
     else:
         raise ValueError(operation)
     print(json.dumps(answer), flush=True)
@@ -133,6 +134,10 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     lean(&bin, pinned_version(), COMMIT);
     lean(&newer, NIGHTLY_VERSION, NIGHTLY_COMMIT);
     worker(&bin);
+    script(
+        &bin.join("lake"),
+        r#"[ "$*" = build ] && [ -f Worker.lean ]"#,
+    );
 
     let standard = format!("reject='REJECT|letE'\n{LEANCHECKER}");
     script(&bin.join("leanchecker-paranoid"), &standard);
@@ -239,10 +244,10 @@ fn fixture(name: &str) -> Value {
         "bytes": bytes,
         "sites": {"targets": targets, "sites": sites, "eligible": eligible},
         "replies": {
-            "Prop": {"unchanged": null},
-            "x1": {"unchanged": null},
-            "x2": {"unchanged": null},
-            "List.nil": {"out_of_scope": "Unknown identifier `List.nil`"},
+            "Prop": {"refused": "unchanged"},
+            "x1": {"refused": "unchanged"},
+            "x2": {"refused": "unchanged"},
+            "List.nil": {"refused": {"outOfScope": "Unknown identifier `List.nil`"}},
             "fail frontend": {"error": "worker error"},
             BETA: app,
             "(fun (y : Type) => y) Prop": app,
@@ -595,7 +600,7 @@ fn run_records_the_configuration_and_toolchain() {
     let release = config.harness.lean.canonicalize().unwrap();
     assert_eq!(
         run["frontend"]["env"],
-        json!({"LEAN_SYSROOT": release, "LEAN_PATH": "."})
+        json!({"LEAN_SYSROOT": release, "LEAN_PATH": ".lake/build/lib/lean"})
     );
     for field in [
         "output",
@@ -612,8 +617,8 @@ fn run_records_the_configuration_and_toolchain() {
         assert!(run.get(field).is_none(), "unexpected config field {field}");
     }
     assert_eq!(
-        run["frontend"]["source_sha256"],
-        sha256(include_bytes!("../src/Bridge.lean"))
+        run["frontend"]["source_sha256"]["Worker.lean"],
+        sha256(include_bytes!("../worker/Worker.lean"))
     );
     assert_eq!(
         run["sampling"],

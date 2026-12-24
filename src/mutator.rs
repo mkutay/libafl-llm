@@ -27,7 +27,7 @@ use crate::{
     arms::{Arm, Intent},
     checkers::Checked,
     fuzz::failure,
-    lean::{Edited, Frontend, Parents, Site},
+    lean::{Frontend, Parents, Refusal, Site},
     model,
     ollama::Reply,
     sha256,
@@ -59,10 +59,10 @@ pub(crate) fn edit(
     reply: &str,
 ) -> std::result::Result<Vec<u8>, (Disposition, Option<String>)> {
     match frontend.edit(parent, site, model::term_text(reply)) {
-        Ok(Edited::Export(bytes)) => Ok(bytes),
-        Ok(Edited::Invalid(error)) => Err((Disposition::Invalid, Some(error))),
-        Ok(Edited::OutOfScope(error)) => Err((Disposition::OutOfScope, Some(error))),
-        Ok(Edited::Unchanged) => Err((Disposition::Unchanged, None)),
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(Refusal::Invalid(error))) => Err((Disposition::Invalid, Some(error))),
+        Ok(Err(Refusal::OutOfScope(error))) => Err((Disposition::OutOfScope, Some(error))),
+        Ok(Err(Refusal::Unchanged)) => Err((Disposition::Unchanged, None)),
         Err(error) => Err((Disposition::Failed, Some(error.to_string()))),
     }
 }

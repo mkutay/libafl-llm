@@ -1,0 +1,9 @@
+name = "worker"
+defaultTargets = ["Worker"]
+testDriver = "Tests"
+
+[[lean_lib]]
+name = "Worker"
+
+[[lean_lib]]
+name = "Tests"
