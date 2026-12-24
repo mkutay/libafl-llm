@@ -12,48 +12,50 @@ namespace Worker
 name does not read back as one identifier. -/
 def printExpr (e : Expr) (limit : Nat) : TermElabM String :=
   withOptions (fun o => (o.setBool `pp.all true).setBool `pp.privateNames false) do
-    let t ← withReducible (PrettyPrinter.delab e)
-    let s := (← PrettyPrinter.ppTerm t).pretty 1000000
+    let t <- withReducible (PrettyPrinter.delab e)
+    let s := (<- PrettyPrinter.ppTerm t).pretty 1000000
     if s.utf8ByteSize > limit then throwError "field too long"
     return s
 
 /-- Why a reply does not replace a term. -/
 inductive Refusal where
-  | invalid : String → Refusal
-  | outOfScope : String → Refusal
+  | invalid : String -> Refusal
+  | outOfScope : String -> Refusal
   | unchanged
   deriving ToJson
 
 /-- Lean tags the errors for unknown identifiers and constants. -/
 def classify (msg : MessageData) : TermElabM Refusal := do
-  let text := (← (← addMessageContext msg).toString).take 300 |>.toString
-  return if msg.hasTag (· == unknownIdentifierMessageTag) then .outOfScope text else .invalid text
+  let text := (<- (<- addMessageContext msg).toString).take 300 |>.toString
+  return if msg.hasTag (fun tag => tag == unknownIdentifierMessageTag) then
+    .outOfScope text
+  else .invalid text
 
 /-- Elaborates `src` under the locals `xs` with no expected type: the checkers
 decide whether it fits the site. Lean binds an undeclared universe name as it
 would an auto-bound one, but no undeclared local, so the scope check below
 refuses both. Exceeding a limit makes the term invalid. -/
 def readTerm (xs : Array Expr) (src : String) : TermElabM (Except Refusal Expr) := do
-  let .ok stx := Parser.runParserCategory (← getEnv) `term src
+  let .ok stx := Parser.runParserCategory (<- getEnv) `term src
     | return .error (.invalid "expected one Lean term")
-  let params ← getLevelNames
+  let params <- getLevelNames
   let elaborate : TermElabM (Except Refusal Expr) := withReader (fun ctx => {ctx with
       autoBoundImplicitContext := some {autoImplicitEnabled := true}
       autoBoundImplicitForbidden := fun _ => true}) do
-    let e ← instantiateMVars (← elabTermAndSynthesize stx none)
-    if let some msg := (← Core.getMessageLog).toList.find? (·.severity == .error) then
-      return .error (← classify msg.data)
+    let e <- instantiateMVars (<- elabTermAndSynthesize stx none)
+    if let some msg := (<- Core.getMessageLog).toList.find? (fun msg => msg.severity == .error) then
+      return .error (<- classify msg.data)
     return .ok e
-  let e ← match ← tryCatchRuntimeEx elaborate (fun ex => .error <$> classify ex.toMessageData) with
+  let e <- match <- tryCatchRuntimeEx elaborate (fun ex => .error <$> classify ex.toMessageData) with
     | .ok e => pure e
     | .error refusal => return .error refusal
   if e.hasSorry || e.hasMVar || e.hasLooseBVars then
     return .error (.invalid "incomplete term")
   let closed := e.abstract xs
-  if closed.hasFVar || (collectLevelParams {} closed).params.any (!params.contains ·) then
+  if closed.hasFVar || (collectLevelParams {} closed).params.any (fun u => !params.contains u) then
     return .error (.outOfScope "free variable or universe outside the site")
-  let env ← getEnv
-  if closed.getUsedConstants.any (fun n => (env.find? n).all (·.isUnsafe)) then
+  let env <- getEnv
+  if closed.getUsedConstants.any (fun n => (env.find? n).all ConstantInfo.isUnsafe) then
     return .error (.outOfScope "constant unavailable to a safe declaration")
   return .ok closed
 
@@ -69,10 +71,10 @@ def same (a b : Expr) : Bool :=
 /-- Runs `task` in `env`, where names resolve in the namespace and open declarations
 of `scope`. -/
 def runTerm (env : Environment) (scope : Command.Scope) (name : Name) (params : List Name)
-    (task : TermElabM α) : IO (α × Environment) := do
+    (task : TermElabM alpha) : IO (Prod alpha Environment) := do
   let opts := (({} : Options).setBool `autoImplicit false).setBool `Elab.async false
     |>.setBool `checkBinderAnnotations false |>.set `maxRecDepth (1024 : Nat)
-  let (result, state, _, _) ← (withoutErrToSorry <| withoutAutoBoundImplicit <|
+  let (result, state, _, _) <- (withoutErrToSorry <| withoutAutoBoundImplicit <|
     withDeclName name <| withLevelNames params task).toIO
     {fileName := "<replacement>", fileMap := default, options := opts,
      currNamespace := scope.currNamespace, openDecls := scope.openDecls} {env} {} {} {} {}

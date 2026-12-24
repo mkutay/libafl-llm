@@ -23,7 +23,7 @@ def binderText (n : Name) (bi : BinderInfo) (ty : String) : String :=
   let (l, r) := match bi with
     | .default => ("(", ")")
     | .implicit => ("{", "}")
-    | .strictImplicit => ("⦃", "⦄")
+    | .strictImplicit => ("\u2983", "\u2984")
     | .instImplicit => ("[", "]")
   s!" {l}{n} : {ty}{r}"
 
@@ -49,40 +49,40 @@ use. -/
 def signatures (es : Array Expr) : TermElabM String := do
   let mut seen : NameSet := {}
   let mut out := ""
-  for n in es.flatMap (·.getUsedConstants) do
+  for n in es.flatMap Expr.getUsedConstants do
     if seen.size == maxSignatures || seen.contains n then continue
     seen := seen.insert n
-    let some info := (← getEnv).find? n | continue
-    let some ty ← observing? (withLCtx {} #[] (printExpr info.type contextBytes)) | continue
+    let some info := (<- getEnv).find? n | continue
+    let some ty <- observing? (withLCtx {} #[] (printExpr info.type contextBytes)) | continue
     let ps := info.levelParams
     let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
     -- As `printExpr` would print the constant.
-    let name ← unresolveNameGlobal n (fullNames := true)
+    let name <- unresolveNameGlobal n (fullNames := true)
     out := out ++ "section\n" ++ universes ps "  " ++ s!"  #check (@{name}{levels} : {ty})\nend\n\n"
   return out
 
 def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
-  let raw ← printExpr (e.instantiateRev xs) termBytes
+  let raw <- printExpr (e.instantiateRev xs) termBytes
   let original := if e.isLambda then "@(" ++ raw ++ ")" else raw
-  let .ok recovered ← readTerm xs original | throwError "term failed to round trip"
+  let .ok recovered <- readTerm xs original | throwError "term failed to round trip"
   unless same recovered e do throwError "round trip changed expression"
-  let ps ← getLevelNames
+  let ps <- getLevelNames
   let mut binders := ""
   let mut names := #[]
   for x in xs do
-    let decl ← x.fvarId!.getDecl
+    let decl <- x.fvarId!.getDecl
     names := names.push decl.userName
-    binders := binders ++ binderText decl.userName decl.binderInfo (← printExpr decl.type contextBytes)
-  let context ← signatures #[e, expected]
+    binders := binders ++ binderText decl.userName decl.binderInfo (<- printExpr decl.type contextBytes)
+  let context <- signatures #[e, expected]
   let declarations := universes ps ++ (if binders.isEmpty then "" else "variable" ++ binders ++ "\n")
-  let ty ← printExpr expected expectedBytes
+  let ty <- printExpr expected expectedBytes
   let context := context ++ declarations ++ "\n-- Expected type of the replacement\n#check (" ++ ty ++ ")\n\n"
   return {site, original, universes := ps, locals := names, context}
 
 /-- `x` with its own heartbeat budget, or `none` with the state restored if it
 fails or exceeds a limit. -/
-def bounded (x : TermElabM α) : TermElabM (Option α) := do
-  let s ← saveState
+def bounded (x : TermElabM alpha) : TermElabM (Option alpha) := do
+  let s <- saveState
   withCurrHeartbeats <| tryCatchRuntimeEx (some <$> x) fun _ => do
     s.restore
     return none
@@ -102,21 +102,21 @@ partial def walk (site : Site) (xs : Array Expr) (e : Expr) (expected : Option E
   let mut stats := {stats with visits := stats.visits + 1}
   -- Metadata describes the source location or annotation, not a separate term.
   unless e.isMData do
-    let ty ← match expected with
+    let ty <- match expected with
       | some t => pure (some t)
       | none => bounded (inferType (e.instantiateRev xs))
     if let some t := ty then
       stats := {stats with sites := stats.sites + 1}
-      if let some prepared ← bounded (withoutModifyingState (prepare site xs e t)) then
+      if let some prepared <- bounded (withoutModifyingState (prepare site xs e t)) then
         stats := {stats with eligible := stats.eligible.push prepared}
   for b in branches e do
-    let ty ← if b.step == .argument then
+    let ty <- if b.step == .argument then
       bounded do
-        let .forallE _ domain _ _ ← whnf (← inferType (e.appFn!.instantiateRev xs))
+        let .forallE _ domain _ _ <- whnf (<- inferType (e.appFn!.instantiateRev xs))
           | throwError "expected a function type"
         pure domain
-      else pure (b.expected.map (·.instantiateRev xs))
-    stats ← b.enter xs fun ys =>
+      else pure (b.expected.map (fun t => t.instantiateRev xs))
+    stats <- b.enter xs fun ys =>
       walk {site with path := site.path.push b.step, depth := ys.size} ys b.expr ty stats
   return stats
 
@@ -132,13 +132,13 @@ def Program.inspect (p : Program) : IO Sites := do
   let mut found := {}
   for n in p.locals do
     let some info := p.target? n | continue
-    let (env, scope) ← p.siteScope info
+    let (env, scope) <- p.siteScope info
     let walkRoot (root : Root) (expected : Option Expr) : IO Walk := do
       let some (e, _) := rootOf? info root | return {}
       let task := walk {declaration := n, root, path := #[], depth := 0} #[] e expected {}
-      return (← runTerm env scope n info.levelParams task).1
-    let typeSites ← walkRoot .type none
-    let valueSites ← walkRoot .value (some info.type)
+      return (<- runTerm env scope n info.levelParams task).1
+    let typeSites <- walkRoot .type none
+    let valueSites <- walkRoot .value (some info.type)
     let eligible := typeSites.eligible ++ valueSites.eligible
     found := {
       targets := found.targets + 1

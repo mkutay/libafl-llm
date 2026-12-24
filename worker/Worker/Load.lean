@@ -21,7 +21,7 @@ abbrev Headers := IO.Ref (Std.HashMap (Array Import) Environment)
 
 def checkMessages (messages : MessageLog) : IO Unit := do
   if messages.hasErrors then
-    let errors ← (messages.toList.filter (·.severity == .error)).mapM (·.toString)
+    let errors <- (messages.toList.filter (fun msg => msg.severity == .error)).mapM fun msg => msg.toString
     throw (IO.userError (String.intercalate "\n" errors))
 
 /-- The state after `snap`'s command and after each later one. -/
@@ -36,7 +36,7 @@ partial def afterCommands (snap : Language.Lean.CommandParsedSnapshot)
 constant starts at the last of them whose environment holds neither it nor a
 later constant, so its extension state concerns only constants it can see. -/
 def commandStarts (states : Array Command.State) (locals : Array Name) :
-    Std.HashMap Name (Kernel.Environment × Command.Scope) := Id.run do
+    Std.HashMap Name (Prod Kernel.Environment Command.Scope) := Id.run do
   let mut starts := {}
   let mut i := locals.size
   for state in states.reverse do
@@ -52,36 +52,36 @@ def commandStarts (states : Array Command.State) (locals : Array Name) :
 recursors for nested occurrences in a type that `Lean.addDecl` declared. -/
 def localNames (env : Environment) : IO (Array Name) := do
   let kernel := env.toKernelEnv
-  let listed := (← env.getLocalConstantInfos).map (·.name)
+  let listed := (<- env.getLocalConstantInfos).map AsyncConstantInfo.name
   return listed.flatMap fun n => match kernel.find? n with
     | some (.recInfo r) =>
       if r.all.getLast?.map mkRecName == some n then
-        #[n] ++ (recursors kernel r.all).filter (!listed.contains ·)
+        #[n] ++ (recursors kernel r.all).filter (fun name => !listed.contains name)
       else #[n]
     | _ => #[n]
 
 def load (headers : Headers) (src : Source) : IO Program := do
   let ctx := Parser.mkInputContext src.text (src.name ++ ".lean")
-  let (header, parser, messages) ← Parser.parseHeader ctx
+  let (header, parser, messages) <- Parser.parseHeader ctx
   checkMessages messages
   let imports := HeaderSyntax.imports header
   let opts := ({} : Options).setBool `Elab.async false
-  let base ← match (← headers.get)[imports]? with
+  let base <- match (<- headers.get)[imports]? with
     | some env => pure env
     | none => do
       -- Lean resets this flag after each import. All headers load serially.
       unsafe enableInitializersExecution
       -- A file that starts with `module` would import theorems without their proofs.
-      let (env, msgs) ← processHeaderCore 0 imports (isModule := false) opts messages ctx
+      let (env, msgs) <- processHeaderCore 0 imports (isModule := false) opts messages ctx
         (mainModule := `Seed)
       checkMessages msgs
-      headers.modify (·.insert imports env)
+      headers.modify fun cache => cache.insert imports env
       pure env
   let initial := Command.mkState base {} opts
-  let state ← IO.processCommandsIncrementally ctx parser initial none
+  let state <- IO.processCommandsIncrementally ctx parser initial none
   checkMessages state.commandState.messages
   let env := state.commandState.env
-  let locals ← localNames env
+  let locals <- localNames env
   unless locals.any (fun n => (env.find? n).any root) do
     throw (IO.userError "no exportable declarations")
   let starts := commandStarts (afterCommands state.initialSnap #[initial]) locals

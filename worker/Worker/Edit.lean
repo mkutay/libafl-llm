@@ -20,10 +20,11 @@ structure Edit where
 partial def replace (site : Site) (src : String) (e : Expr) (xs : Array Expr := #[])
     (i : Nat := 0) : TermElabM (Except Refusal Expr) := do
   if let some step := site.path[i]? then
-    let some b := (branches e).find? (·.step == step) | throwError "invalid site path"
-    return ← b.enter xs fun ys => (·.map b.replace) <$> replace site src b.expr ys (i+1)
+    let some b := (branches e).find? (fun b => b.step == step) | throwError "invalid site path"
+    return <- b.enter xs fun ys =>
+      (fun result => result.map b.replace) <$> replace site src b.expr ys (i+1)
   if xs.size != site.depth then throwError "invalid site depth"
-  match ← readTerm xs src with
+  match <- readTerm xs src with
   | .ok r => return if same e r then .error .unchanged else .ok r
   | .error error => return .error error
 
@@ -32,7 +33,7 @@ matchers: those in `after` but not in `before`. -/
 def helpers (p : Program) (block : List Name) (before after : Environment) :
     IO (Except Refusal (Array ConstantInfo)) := do
   let mut found := #[]
-  for {name, ..} in ← after.getLocalConstantInfos do
+  for {name, ..} in <- after.getLocalConstantInfos do
     let some helper := after.find? name | continue
     if (before.find? name).isSome then continue
     if (p.env.find? name).isSome then
@@ -55,19 +56,19 @@ def Program.edit (p : Program) (change : Edit) : IO (Except Refusal Program) := 
   let some info := p.target? n | throw (IO.userError "missing target")
   let some (root, setRoot) := rootOf? info change.site.root | throw (IO.userError "missing root")
   let block? := p.block? info
-  let (env, scope) ← p.siteScope info
-  let (result, after) ← runTerm env scope n info.levelParams (replace change.site change.reply root)
-  let replacement ← match result with
+  let (env, scope) <- p.siteScope info
+  let (result, after) <- runTerm env scope n info.levelParams (replace change.site change.reply root)
+  let replacement <- match result with
     | .ok e => pure e
     | .error refusal => return .error refusal
-  let added ← match ← helpers p (block?.getD []) env after with
+  let added <- match <- helpers p (block?.getD []) env after with
     | .ok added => pure added
     | .error refusal => return .error refusal
-  let index := p.locals.findIdx (· == p.boundary info)
-  let mut edited ← p.insert index added n
+  let index := p.locals.findIdx (fun n => n == p.boundary info)
+  let mut edited <- p.insert index added n
   edited := {edited with env := put edited.env (setRoot replacement)}
   if let some all := block? then
-    edited ← edited.reflag p all fun task => return (← runTerm env scope n info.levelParams task).1
-  return .ok (← edited.regenerateFrom (index + added.size))
+    edited <- edited.reflag p all fun task => return (<- runTerm env scope n info.levelParams task).1
+  return .ok (<- edited.regenerateFrom (index + added.size))
 
 end Worker
