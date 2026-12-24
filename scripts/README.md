@@ -1,6 +1,6 @@
 # Running on a rented GPU
 
-We rent one Vast.ai GPU, download Gemma once and reuse the instance for a series of builds and jobs. Run these commands from the repository root.
+We rent one Vast.ai GPU, download Gemma once and reuse the instance for a series of builds and jobs. The startup script checks the digest in [ollama.json](../ollama.json) and warms the model with the CLI's default context size. Run these commands from the repository root.
 
 ## Instance setup
 

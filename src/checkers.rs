@@ -13,7 +13,7 @@ use crate::{
     Result,
     coverage::{self, Coverage, Profiler},
     process::{self, Outcome, Record},
-    toolchain::{Binary, Release, Toolchain},
+    toolchain::{Binary, Release, Toolchains},
 };
 use Verdict::*;
 
@@ -243,12 +243,12 @@ pub struct Checkers {
 }
 
 impl Checkers {
-    pub fn new(toolchain: &Toolchain, timeout: Duration) -> Result<Self> {
-        let Toolchain {
+    pub fn new(toolchains: &Toolchains, timeout: Duration) -> Result<Self> {
+        let Toolchains {
             lean,
             nightly,
             kernel,
-        } = toolchain;
+        } = toolchains;
         let mut official = Program::new(&OFFICIAL, &kernel.program(OFFICIAL.program), lean)?;
         official.env.insert("LLVM_PROFILE_FILE", coverage::PROFILE);
         let mut comparisons = BTreeMap::new();

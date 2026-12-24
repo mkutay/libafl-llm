@@ -15,10 +15,11 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-MODEL = "gemma4:12b-it-q4_K_M"
-DIGEST = "6114515d63c17436a7c0417d82820ac65ad643e2806c5a3c89cb62846436ed0b"
-# Ollama reloads the model when num_ctx changes, so warm it with the fuzzer's default.
-NUM_CTX = 8192
+# Ollama reloads the model when num_ctx changes. Warm it with the CLI defaults.
+DEFAULTS = json.loads((Path(__file__).resolve().parents[1] / "ollama.json").read_text())
+MODEL = DEFAULTS["model"]
+DIGEST = DEFAULTS["digest"]
+NUM_CTX = DEFAULTS["num_ctx"]
 API = "http://127.0.0.1:11434/api/"
 RUNS = Path("runs")
 PROC = Path("/proc")

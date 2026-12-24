@@ -6,6 +6,7 @@ use std::{
     fs,
     path::Path,
     rc::Rc,
+    time::Duration,
 };
 
 use serde::Serialize;
@@ -19,7 +20,7 @@ use crate::{
     lean::{Frontend, Parents},
     seed::{self, LeanSource},
     sha256,
-    toolchain::Toolchain,
+    toolchain::Toolchains,
 };
 
 #[derive(Serialize)]
@@ -45,12 +46,16 @@ pub(super) fn setup(
 ) -> Result<Setup> {
     let candidates = seed::load(&harness.seeds, &harness.group)?;
     let controls = seed::load(&harness.controls, "")?;
-    let toolchain = Toolchain::open(&harness.lean, harness.nightly.as_deref(), &harness.kernel)?;
-    let checkers = Checkers::new(&toolchain, harness.checker_timeout)?;
+    let toolchains = Toolchains::open(&harness.lean, harness.nightly.as_deref(), &harness.kernel)?;
+    let checkers = Checkers::new(
+        &toolchains,
+        Duration::from_millis(harness.checker_timeout_ms),
+    )?;
     let model_digest = digest.map(|read| read()).transpose()?;
 
+    let worker_timeout = Duration::from_millis(harness.worker_timeout_ms);
     let mut parents = Parents {
-        frontend: Frontend::new(&toolchain.lean.directory, harness.worker_timeout)?,
+        frontend: Frontend::new(&toolchains.lean.directory, worker_timeout)?,
         entries: Default::default(),
     };
     let output = &harness.output;

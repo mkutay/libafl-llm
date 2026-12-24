@@ -1,22 +1,40 @@
 //! A client for a local Ollama server: one non-streaming generation per
 //! request for a Lean term, and the installed model's digest.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, sync::LazyLock, time::Duration};
 
+use clap::Args;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use ureq::{Agent, Body, http::Response};
 
 use crate::Result;
 
+/// Shared with the cloud warm-up. Only the cloud installation pins the digest.
+#[derive(Deserialize)]
+pub(crate) struct Defaults {
+    pub model: String,
+    num_ctx: NonZeroU32,
+}
+
+pub(crate) static DEFAULTS: LazyLock<Defaults> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../ollama.json")).expect("invalid ollama.json")
+});
+
 /// Sampling settings shared by all requests in a campaign.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Args, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Sampling {
+    /// Sampling temperature.
+    #[arg(long, default_value_t = 0.7)]
     pub temperature: f64,
+    /// Nucleus sampling probability.
+    #[arg(long, default_value_t = 0.9)]
     pub top_p: f64,
-    /// The context window, in tokens.
+    /// Context window in tokens.
+    #[arg(long, default_value_t = DEFAULTS.num_ctx)]
     pub num_ctx: NonZeroU32,
-    /// The most output tokens.
+    /// Maximum output tokens per reply. A reply that reaches it fails.
+    #[arg(long, default_value = "256")]
     pub num_predict: NonZeroU32,
 }
 

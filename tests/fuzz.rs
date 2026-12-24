@@ -7,7 +7,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 use libafl_llm::{
@@ -315,8 +314,8 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             nightly: Some(nightly),
             kernel,
             output: root.join("runs/run"),
-            checker_timeout: Duration::from_secs(5),
-            worker_timeout: Duration::from_secs(60),
+            checker_timeout_ms: 5_000,
+            worker_timeout_ms: 60_000,
         },
         arm,
         intents: Intent::ALL.to_vec(),
@@ -325,7 +324,7 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
         grow,
         model: "test-model".into(),
         ollama: "fixture".into(),
-        model_timeout: Duration::from_secs(15),
+        model_timeout_ms: 15_000,
         sampling: Sampling {
             temperature: 0.2,
             top_p: 0.8,

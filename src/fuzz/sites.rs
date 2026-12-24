@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fmt::Display, fs, io::Write, time::Instant};
 
+use clap::Args;
 use serde::Serialize;
 
 use super::{
@@ -16,11 +17,13 @@ use crate::{
 };
 
 /// Settings for checking eligible sites without a model, serialized into `run.json`.
-#[derive(Serialize)]
+#[derive(Args, Serialize)]
 pub struct SiteCheckConfig {
+    #[command(flatten)]
     #[serde(flatten)]
     pub harness: Harness,
-    /// Maximum wrappers per declaration and root.
+    /// Maximum wrappers per declaration and root. Use 0 for round trips only.
+    #[arg(long, value_name = "K", default_value_t = 1)]
     pub wrappers: usize,
 }
 

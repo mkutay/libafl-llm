@@ -65,10 +65,26 @@ fn invalid_arguments_fail_without_writing_files() {
     for (args, diagnostic) in [
         (&["misspelled"][..], "misspelled"),
         (&["fuzz", "--misspelled", "x"], "--misspelled"),
-        (&["fuzz", "--arm", "random"], "unknown arm"),
-        (&["fuzz", "--arm", "structured"], "unknown arm"),
-        (&["fuzz", "--intents", "same,,near"], "unknown intent"),
+        (&["fuzz", "--arm", "random"], "invalid value 'random'"),
+        (
+            &["fuzz", "--arm", "structured"],
+            "invalid value 'structured'",
+        ),
+        (
+            &["fuzz", "--intents", "same,,near"],
+            "a value is required for '--intents",
+        ),
         (&["fuzz", "--requests", "0"], "invalid value '0'"),
+        (&["fuzz", "--timeout-ms", "1.5"], "invalid value '1.5'"),
+        (&["fuzz", "--num-predict", "0"], "invalid value '0'"),
+        (
+            &["fuzz", "--arm", "typed", "--temperature", "NaN"],
+            "temperature must be finite",
+        ),
+        (
+            &["fuzz", "--arm", "typed", "--top-p", "1.1"],
+            "top-p must be between 0 and 1",
+        ),
         (&["fuzz", "--grow", "yes"], "invalid value 'yes'"),
         (
             &["fuzz", "--intents", "near", "--intents", "same"],
@@ -77,6 +93,7 @@ fn invalid_arguments_fail_without_writing_files() {
     ] {
         let output = command()
             .args(args)
+            .args(["--lean", "missing", "--output", "out"])
             .current_dir(directory.path())
             .output()
             .unwrap();

@@ -1,152 +1,19 @@
-use std::{
-    env,
-    num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
-    time::Duration,
-};
+use std::env;
 
-use clap::{ArgAction, Args, CommandFactory, Parser, builder::ArgPredicate};
+use clap::{CommandFactory, Parser};
 use libafl_llm::{
     Result,
-    arms::{Arm, Intent},
-    fuzz::{self, Config, Harness, SiteCheckConfig},
+    fuzz::{self, Config, SiteCheckConfig},
     mutator::Disposition,
-    ollama::Sampling,
 };
 
 #[derive(Parser)]
 #[command(about, flatten_help = true, disable_help_subcommand = true)]
 enum Cli {
     /// Calibrate the seeds and checkers, then mutate one local subterm per request.
-    Fuzz(FuzzArgs),
+    Fuzz(Config),
     /// Check eligible sites and sampled wrappers without a model.
-    CheckSites(CheckSitesArgs),
-}
-
-#[derive(Args)]
-struct FuzzArgs {
-    /// Context shown to the model (minimal or typed).
-    #[arg(long)]
-    arm: Arm,
-    #[command(flatten)]
-    harness: HarnessArgs,
-    /// Comma-separated intents. Repeat an intent to give it more weight.
-    #[arg(
-        long,
-        value_name = "LIST",
-        value_delimiter = ',',
-        action = ArgAction::Set,
-        default_value = "same,near,boundary"
-    )]
-    intents: Vec<Intent>,
-    /// Number of mutation requests.
-    #[arg(long, default_value = "100")]
-    requests: NonZeroU64,
-    /// Seed for the campaign's random choices.
-    #[arg(long, default_value_t = 1)]
-    seed: u64,
-    /// Admit accepted mutants that reach new kernel regions.
-    #[arg(long, action = ArgAction::Set, default_value_t = true)]
-    grow: bool,
-    /// Ollama model name.
-    #[arg(long, default_value = "gemma4:12b-it-q4_K_M")]
-    model: String,
-    /// Ollama server address.
-    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:11434")]
-    ollama: String,
-    /// Deadline for each Ollama request in milliseconds.
-    #[arg(long, default_value_t = 300_000)]
-    model_timeout_ms: u64,
-    /// Sampling temperature.
-    #[arg(long, default_value_t = 0.7)]
-    temperature: f64,
-    /// Nucleus sampling probability.
-    #[arg(long, default_value_t = 0.9)]
-    top_p: f64,
-    /// Context window in tokens.
-    #[arg(long, default_value = "8192")]
-    num_ctx: NonZeroU32,
-    /// Maximum output tokens per reply. A reply that reaches it fails.
-    #[arg(long, default_value = "256")]
-    num_predict: NonZeroU32,
-}
-
-#[derive(Args)]
-struct CheckSitesArgs {
-    #[command(flatten)]
-    harness: HarnessArgs,
-    /// Maximum wrappers per declaration and root. Use 0 for round trips only.
-    #[arg(long, value_name = "K", default_value_t = 1)]
-    wrappers: usize,
-}
-
-#[derive(Args)]
-struct HarnessArgs {
-    /// Directory of the Lean release that lean-toolchain names.
-    #[arg(
-        long,
-        value_name = "DIR",
-        env = "LIBAFL_LLM_LEAN",
-        hide_env_values = true
-    )]
-    lean: PathBuf,
-    /// Directory of a newer Lean release, such as a nightly, whose kernel joins the comparison.
-    #[arg(
-        long,
-        value_name = "DIR",
-        env = "LIBAFL_LLM_NIGHTLY",
-        hide_env_values = true
-    )]
-    nightly: Option<PathBuf>,
-    /// Directory of the instrumented kernel that scripts/build_kernel.py builds.
-    #[arg(
-        long,
-        value_name = "DIR",
-        env = "LIBAFL_LLM_KERNEL",
-        hide_env_values = true,
-        default_value = "target/kernel"
-    )]
-    kernel: PathBuf,
-    /// New directory for the run.
-    #[arg(long, value_name = "NEW_DIR")]
-    output: PathBuf,
-    /// JSON manifest of .lean files and their SHA-256 hashes. Defaults to the bundled seeds.
-    #[arg(long, value_name = "PATH")]
-    seeds: Option<PathBuf>,
-    /// Seed name prefix. Defaults to tutorial/ for bundled seeds and all names with --seeds.
-    #[arg(
-        long,
-        value_name = "PREFIX",
-        hide_default_value = true,
-        default_value = "tutorial/",
-        default_value_if("seeds", ArgPredicate::IsPresent, "")
-    )]
-    group: String,
-    /// Separate JSON manifest of Lean sources the checkers must reject.
-    #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
-    controls: PathBuf,
-    /// Deadline for each checker process in milliseconds.
-    #[arg(long, default_value_t = 30_000)]
-    timeout_ms: u64,
-    /// Deadline for each Lean worker request, such as finding a file's sites, in milliseconds.
-    #[arg(long, default_value_t = 60_000)]
-    worker_timeout_ms: u64,
-}
-
-impl HarnessArgs {
-    fn harness(self) -> Harness {
-        Harness {
-            seeds: self.seeds.unwrap_or_else(|| "seeds/seeds.json".into()),
-            group: self.group,
-            controls: self.controls,
-            lean: self.lean,
-            nightly: self.nightly,
-            kernel: self.kernel,
-            output: self.output,
-            checker_timeout: Duration::from_millis(self.timeout_ms),
-            worker_timeout: Duration::from_millis(self.worker_timeout_ms),
-        }
-    }
+    CheckSites(SiteCheckConfig),
 }
 
 fn main() {
@@ -163,36 +30,16 @@ fn run() -> Result<()> {
     }
 
     match Cli::parse() {
-        Cli::Fuzz(args) => campaign(args),
-        Cli::CheckSites(args) => {
-            let summary = fuzz::check_sites(&SiteCheckConfig {
-                harness: args.harness.harness(),
-                wrappers: args.wrappers,
-            })?;
-            println!("{summary}");
+        Cli::Fuzz(config) => campaign(&config),
+        Cli::CheckSites(config) => {
+            println!("{}", fuzz::check_sites(&config)?);
             Ok(())
         }
     }
 }
 
-fn campaign(args: FuzzArgs) -> Result<()> {
-    let summary = fuzz::run(&Config {
-        harness: args.harness.harness(),
-        arm: args.arm,
-        intents: args.intents,
-        requests: args.requests,
-        seed: args.seed,
-        grow: args.grow,
-        model: args.model,
-        ollama: args.ollama,
-        model_timeout: Duration::from_millis(args.model_timeout_ms),
-        sampling: Sampling {
-            temperature: args.temperature,
-            top_p: args.top_p,
-            num_ctx: args.num_ctx,
-            num_predict: args.num_predict,
-        },
-    })?;
+fn campaign(config: &Config) -> Result<()> {
+    let summary = fuzz::run(config)?;
     let totals = &summary.totals;
     let beyond = totals.coverage.new_regions_beyond_floor;
     let beyond = match summary.floor_incomplete_sites {
@@ -217,76 +64,82 @@ fn campaign(args: FuzzArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libafl_llm::arms::Intent;
+    use std::path::Path;
 
     fn parse(command: &str, options: &[&str]) -> Cli {
-        let required = "--lean lean --output out";
-        let argv = ["libafl-llm", command]
-            .into_iter()
-            .chain(required.split_whitespace())
-            .chain(options.iter().copied());
-        Cli::try_parse_from(argv).unwrap()
-    }
-
-    fn args(options: &[&str]) -> FuzzArgs {
-        let mut flags = vec!["--arm", "typed"];
-        flags.extend_from_slice(options);
-        let Cli::Fuzz(args) = parse("fuzz", &flags) else {
-            panic!()
-        };
-        args
-    }
-
-    fn check_args(options: &[&str]) -> CheckSitesArgs {
-        let Cli::CheckSites(args) = parse("check-sites", options) else {
-            panic!()
-        };
-        args
+        let mut args = vec!["libafl-llm", command, "--lean", "lean", "--output", "out"];
+        if command == "fuzz" {
+            args.extend(["--arm", "typed"]);
+        }
+        args.extend_from_slice(options);
+        Cli::try_parse_from(args).unwrap()
     }
 
     #[test]
-    fn custom_seeds_do_not_inherit_the_tutorial_filter() {
-        for command in [
-            |opts: &[&str]| args(opts).harness,
-            |opts: &[&str]| check_args(opts).harness,
-        ] {
-            assert_eq!(command(&[]).group, "tutorial/");
-            assert_eq!(command(&["--group", ""]).group, "");
-            assert_eq!(command(&["--seeds", "mine"]).group, "");
-            assert_eq!(
-                command(&["--seeds", "mine", "--group", "test"]).group,
-                "test"
-            );
-            assert_eq!(command(&[]).timeout_ms, 30_000);
-            assert_eq!(command(&[]).worker_timeout_ms, 60_000);
-            assert_eq!(command(&[]).controls, PathBuf::from("seeds/controls.json"));
-            let harness = command(&[
-                "--controls",
-                "bad",
-                "--timeout-ms",
-                "15",
-                "--worker-timeout-ms",
-                "300000",
+    fn both_commands_share_seed_selection_and_timeouts() {
+        for command in ["fuzz", "check-sites"] {
+            let harness = |options: &[&str]| match parse(command, options) {
+                Cli::Fuzz(c) => c.harness,
+                Cli::CheckSites(c) => c.harness,
+            };
+            let default = harness(&[]);
+            assert_eq!(default.seeds, Path::new("seeds/seeds.json"));
+            assert_eq!(default.controls, Path::new("seeds/controls.json"));
+            assert_eq!(default.group, "tutorial/");
+            assert_eq!(default.checker_timeout_ms, 30_000);
+            assert_eq!(default.worker_timeout_ms, 60_000);
+            assert_eq!(harness(&["--group", ""]).group, "");
+            assert_eq!(harness(&["--seeds", "seeds/seeds.json"]).group, "");
+            assert_eq!(harness(&["--seeds", "mine"]).group, "");
+            let custom = harness(&[
+                "--seeds=mine",
+                "--group=test",
+                "--controls=bad",
+                "--timeout-ms=15",
+                "--worker-timeout-ms=300000",
             ]);
-            assert_eq!(harness.controls, PathBuf::from("bad"));
-            assert_eq!(harness.timeout_ms, 15);
-            assert_eq!(harness.worker_timeout_ms, 300_000);
+            assert_eq!(custom.group, "test");
+            assert_eq!(custom.controls, Path::new("bad"));
+            assert_eq!(custom.checker_timeout_ms, 15);
+            assert_eq!(custom.worker_timeout_ms, 300_000);
         }
     }
 
     #[test]
     fn check_sites_defaults_to_one_wrapper_and_accepts_zero() {
-        assert_eq!(check_args(&[]).wrappers, 1);
-        assert_eq!(check_args(&["--wrappers", "0"]).wrappers, 0);
-        assert_eq!(check_args(&["--wrappers", "7"]).wrappers, 7);
+        let wrappers = |args: &[&str]| match parse("check-sites", args) {
+            Cli::CheckSites(c) => c.wrappers,
+            _ => unreachable!(),
+        };
+        assert_eq!(wrappers(&[]), 1);
+        assert_eq!(wrappers(&["--wrappers", "0"]), 0);
+        assert_eq!(wrappers(&["--wrappers", "7"]), 7);
     }
 
     #[test]
-    fn fixed_campaign_preserves_intent_order_and_weights() {
-        let args = args(&["--grow", "false", "--intents", "same,near,near,boundary"]);
-        assert!(!args.grow);
-        assert_eq!(
-            args.intents,
-            [Intent::Same, Intent::Near, Intent::Near, Intent::Boundary]
-        );
+    fn campaign_defaults_and_overrides() {
+        let config = |args: &[&str]| match parse("fuzz", args) {
+            Cli::Fuzz(c) => c,
+            _ => unreachable!(),
+        };
+        let default = config(&[]);
+        assert_eq!(default.model_timeout_ms, 300_000);
+        assert_eq!(default.intents, Intent::ALL);
+        assert_eq!(default.sampling.temperature, 0.7);
+        assert_eq!(default.sampling.top_p, 0.9);
+        assert_eq!(default.sampling.num_ctx.get(), 8192);
+        assert_eq!(default.sampling.num_predict.get(), 256);
+        let custom = config(&[
+            "--model-timeout-ms=25",
+            "--num-predict=512",
+            "--grow=false",
+            "--intents=same,near,near,boundary",
+        ]);
+        assert_eq!(custom.model_timeout_ms, 25);
+        assert_eq!(custom.sampling.num_predict.get(), 512);
+        assert!(!custom.grow);
+        use Intent::*;
+        assert_eq!(custom.intents, [Same, Near, Near, Boundary]);
     }
 }

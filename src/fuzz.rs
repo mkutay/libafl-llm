@@ -15,11 +15,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
 };
 
+use clap::{Args, builder::ArgPredicate};
 use libafl::Error;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use crate::{
     Result,
@@ -27,42 +27,69 @@ use crate::{
     lean::{Export, Parents},
 };
 
-/// The seeds, controls, toolchain and run directory that every command
-/// calibrates. The run directory is implicit and the programs are recorded
-/// with their hashes.
-#[derive(Clone, Serialize)]
+/// Shared settings for campaigns and site checks. Run records identify the
+/// programs by their hashes and record the worker timeout with the frontend.
+#[derive(Args, Clone, Serialize)]
 pub struct Harness {
-    /// JSON manifest of candidate Lean sources and their hashes.
-    pub seeds: PathBuf,
-    /// Select candidate names starting with this prefix.
-    pub group: String,
-    /// Manifest of independent Lean sources whose exports every checker must refuse.
-    pub controls: PathBuf,
-    /// Directory of the Lean release that `lean-toolchain` names.
+    /// Directory of the Lean release that lean-toolchain names.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "LIBAFL_LLM_LEAN",
+        hide_env_values = true
+    )]
     #[serde(skip)]
     pub lean: PathBuf,
-    /// Directory of a newer Lean release to compare its kernel.
+    /// Directory of a newer Lean release whose kernel joins the comparison.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "LIBAFL_LLM_NIGHTLY",
+        hide_env_values = true
+    )]
     #[serde(skip)]
     pub nightly: Option<PathBuf>,
-    /// Directory of the instrumented kernel from `scripts/build_kernel.py`.
+    /// Directory of the instrumented kernel built by scripts/build_kernel.py.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "LIBAFL_LLM_KERNEL",
+        hide_env_values = true,
+        default_value = "target/kernel"
+    )]
     #[serde(skip)]
     pub kernel: PathBuf,
-    /// A new directory for the run.
+    /// New directory for the run.
+    #[arg(long, value_name = "NEW_DIR")]
     #[serde(skip)]
     pub output: PathBuf,
-    /// The deadline for each checker process.
-    #[serde(rename = "checker_timeout_ms", serialize_with = "milliseconds")]
-    pub checker_timeout: Duration,
-    /// The deadline for each Lean worker request, recorded with the frontend.
+    // Resolve the conditional default before Clap fills in the default seeds path.
+    /// Seed name prefix. Defaults to tutorial/ for bundled seeds and all names with --seeds.
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        hide_default_value = true,
+        default_value = "tutorial/",
+        default_value_if("seeds", ArgPredicate::IsPresent, "")
+    )]
+    pub group: String,
+    /// JSON manifest of .lean files and their SHA-256 hashes.
+    #[arg(long, value_name = "PATH", default_value = "seeds/seeds.json")]
+    pub seeds: PathBuf,
+    /// Separate JSON manifest of Lean sources the checkers must reject.
+    #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
+    pub controls: PathBuf,
+    /// Deadline for each checker process in milliseconds.
+    #[arg(
+        long = "timeout-ms",
+        value_name = "TIMEOUT_MS",
+        default_value_t = 30_000
+    )]
+    pub checker_timeout_ms: u64,
+    /// Deadline for each Lean worker request in milliseconds.
+    #[arg(long, default_value_t = 60_000)]
     #[serde(skip)]
-    pub worker_timeout: Duration,
-}
-
-fn milliseconds<S: Serializer>(
-    value: &Duration,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    serializer.serialize_u128(value.as_millis())
+    pub worker_timeout_ms: u64,
 }
 
 /// Calibrated inputs and checker state shared by both commands.

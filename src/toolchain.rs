@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, canonical, process, sha256};
 
-/// The release that the worker and the seeds are written for.
-const PINNED: &str = include_str!("../lean-toolchain");
+/// Embed the release pin so the binary can check Lean outside the source tree.
+const PINNED_LEAN: &str = include_str!("../lean-toolchain");
 const DEADLINE: Duration = Duration::from_secs(60);
 
 /// A binary and its SHA-256, as a run records it.
@@ -58,13 +58,25 @@ impl Release {
         })
     }
 
+    fn check_version(&self) -> Result<()> {
+        let pinned = PINNED_LEAN.trim();
+        if pinned.strip_prefix("leanprover/lean4:v") != Some(self.version.as_str()) {
+            return Err(format!(
+                "{} is Lean {}, but lean-toolchain names {pinned}",
+                self.directory.display(),
+                self.version
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn program(&self, name: &str) -> PathBuf {
         self.directory.join("bin").join(name)
     }
 }
 
-/// An instrumented build of a release's kernel, described by the `kernel.json`
-/// that `scripts/build_kernel.py` writes beside it.
+/// An instrumented build of a release's kernel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kernel {
     #[serde(skip)]
@@ -89,49 +101,40 @@ impl Kernel {
         })
     }
 
+    fn check_commit(&self, lean: &Release) -> Result<()> {
+        if self.commit != lean.commit {
+            return Err(format!(
+                "{} was built from commit {}, but Lean {} is {}. Build it again with scripts/build_kernel.py",
+                self.directory.display(), self.commit, lean.version, lean.commit
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn program(&self, name: &str) -> PathBuf {
         self.directory.join(name)
     }
 }
 
-/// The pinned release with its instrumented kernel, and a newer release if the
-/// run compares their kernels.
-pub struct Toolchain {
+/// The instrumented kernel must match the pinned Lean release's commit.
+pub struct Toolchains {
     pub lean: Release,
     pub nightly: Option<Release>,
     pub kernel: Kernel,
 }
 
-impl Toolchain {
+impl Toolchains {
     pub fn open(lean: &Path, nightly: Option<&Path>, kernel: &Path) -> Result<Self> {
-        let this = Self {
-            lean: Release::open(lean)?,
+        let lean = Release::open(lean)?;
+        lean.check_version()?;
+        let kernel = Kernel::open(kernel)?;
+        kernel.check_commit(&lean)?;
+        Ok(Self {
+            lean,
+            kernel,
             nightly: nightly.map(Release::open).transpose()?,
-            kernel: Kernel::open(kernel)?,
-        };
-        let Release {
-            directory,
-            version,
-            commit,
-        } = &this.lean;
-        if PINNED.trim().strip_prefix("leanprover/lean4:v") != Some(version.as_str()) {
-            return Err(format!(
-                "{} is Lean {version}, but lean-toolchain names {}",
-                directory.display(),
-                PINNED.trim()
-            )
-            .into());
-        }
-        if this.kernel.commit != *commit {
-            return Err(format!(
-                "{} was built from commit {}, but Lean {version} is {commit}. \
-                 Build it again with scripts/build_kernel.py",
-                this.kernel.directory.display(),
-                this.kernel.commit
-            )
-            .into());
-        }
-        Ok(this)
+        })
     }
 }
 
@@ -157,14 +160,16 @@ mod tests {
     fn a_run_needs_the_pinned_release_and_a_kernel_built_from_it() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        let pinned = PINNED.trim().rsplit_once(":v").unwrap().1;
+        let pinned = PINNED_LEAN.trim().rsplit_once(":v").unwrap().1;
         let lean = release(root, "lean", pinned, "c0ffee");
         let newer = release(root, "newer", "99.0.0", "beef");
         let kernel = root.join("kernel");
         let error = |lean: &Path| {
-            let result = Toolchain::open(lean, None, &kernel);
+            // A missing nightly must not mask a problem with the pinned build.
+            let result = Toolchains::open(lean, Some(&root.join("missing")), &kernel);
             result.err().unwrap().to_string()
         };
+        assert!(error(&newer).contains("lean-toolchain names"));
         assert!(error(&lean).contains("scripts/build_kernel.py"));
 
         fs::create_dir(&kernel).unwrap();
@@ -173,12 +178,12 @@ mod tests {
             fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
         };
         built("beef");
-        assert!(error(&newer).contains("lean-toolchain names"));
         assert!(error(&lean).contains("was built from commit beef"));
 
         built("c0ffee");
-        let toolchain = Toolchain::open(&lean, Some(&newer), &kernel).unwrap();
-        assert_eq!(toolchain.lean.version, pinned);
-        assert_eq!(toolchain.nightly.unwrap().commit, "beef");
+        assert!(error(&lean).contains("missing"));
+        let toolchains = Toolchains::open(&lean, Some(&newer), &kernel).unwrap();
+        assert_eq!(toolchains.lean.version, pinned);
+        assert_eq!(toolchains.nightly.unwrap().commit, "beef");
     }
 }

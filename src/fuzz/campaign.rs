@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use clap::{ArgAction, Args};
 use libafl::{
     Error,
     corpus::{Corpus, InMemoryCorpus, Testcase},
@@ -33,36 +34,56 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AdmittedSeed, Harness, Kernels, Setup, calibration::setup, failure, floor::trivial_floor,
-    milliseconds, require_checker_setup, write_json,
+    require_checker_setup, write_json,
 };
 use crate::{
     Result,
     arms::{Arm, Intent},
     checkers::{Checked, Verdict},
     mutator::{Attempt, Journal, Local, Outcome},
-    ollama::{Ollama, Reply, Sampling},
+    ollama::{DEFAULTS, Ollama, Reply, Sampling},
     sha256,
     summary::{Known, Lead, Summary},
 };
 
 /// Campaign settings serialized into `run.json`.
-#[derive(Serialize)]
+#[derive(Args, Serialize)]
 pub struct Config {
+    /// Context shown to the model (minimal or typed).
+    #[arg(long, value_enum)]
+    pub arm: Arm,
+    #[command(flatten)]
     #[serde(flatten)]
     pub harness: Harness,
-    pub arm: Arm,
-    /// Repeated intents receive proportionally more weight.
+    /// Comma-separated intents. Repeat an intent to give it more weight.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "LIST",
+        value_delimiter = ',',
+        action = ArgAction::Set,
+        default_value = "same,near,boundary"
+    )]
     pub intents: Vec<Intent>,
+    /// Number of mutation requests.
+    #[arg(long, default_value = "100")]
     pub requests: NonZeroU64,
+    /// Seed for the campaign's random choices.
+    #[arg(long, default_value_t = 1)]
     pub seed: u64,
-    /// Disable growth to pair parents, sites and intents across arms.
+    /// Admit accepted mutants that reach new kernel regions.
+    #[arg(long, action = ArgAction::Set, default_value_t = true)]
     pub grow: bool,
+    /// Ollama model name.
+    #[arg(long, default_value = DEFAULTS.model.as_str())]
     pub model: String,
-    /// The Ollama server's `host:port`.
+    /// Ollama server address.
+    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:11434")]
     pub ollama: String,
-    /// The deadline for each Ollama request.
-    #[serde(rename = "model_timeout_ms", serialize_with = "milliseconds")]
-    pub model_timeout: Duration,
+    /// Deadline for each Ollama request in milliseconds.
+    #[arg(long, default_value_t = 300_000)]
+    pub model_timeout_ms: u64,
+    #[command(flatten)]
     pub sampling: Sampling,
 }
 
@@ -71,7 +92,7 @@ pub fn run(config: &Config) -> Result<Summary> {
     let ollama = Ollama::new(
         &config.ollama,
         &config.model,
-        config.model_timeout,
+        Duration::from_millis(config.model_timeout_ms),
         config.sampling,
     );
     run_with_model(
