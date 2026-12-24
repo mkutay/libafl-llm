@@ -406,7 +406,8 @@ def runTerm (env : Environment) (scope : Command.Scope) (name : Name) (params : 
      currNamespace := scope.currNamespace, openDecls := scope.openDecls} {env} {} {} {} {}
   return (result, state.env)
 
-/-- The expression at `root` of `info`, if it has one, and how to replace it. -/
+/-- The expression at `root` of `info`, if it has one, and how to replace it. A
+constructor states how many fields its type has. -/
 def rootOf? : ConstantInfo → Root → Option (Expr × (Expr → ConstantInfo))
   | .defnInfo d, .type => some (d.type, fun e => .defnInfo {d with type := e})
   | .defnInfo d, .value => some (d.value, fun e => .defnInfo {d with value := e})
@@ -416,7 +417,8 @@ def rootOf? : ConstantInfo → Root → Option (Expr × (Expr → ConstantInfo))
   | .opaqueInfo d, .value => some (d.value, fun e => .opaqueInfo {d with value := e})
   | .axiomInfo d, .type => some (d.type, fun e => .axiomInfo {d with type := e})
   | .inductInfo d, .type => some (d.type, fun e => .inductInfo {d with type := e})
-  | .ctorInfo d, .type => some (d.type, fun e => .ctorInfo {d with type := e})
+  | .ctorInfo d, .type => some (d.type, fun e =>
+      .ctorInfo {d with type := e, numFields := e.getNumHeadForalls - d.numParams})
   | _, _ => none
 
 def inspect (p : Program) : IO Json := do
@@ -457,7 +459,8 @@ def recursors (env : Kernel.Environment) (all : List Name) : Array Name :=
     | _ => names
   names.qsort Name.lt
 
-/-- The inductive block `all` as declared to the kernel, and its first type. -/
+/-- The inductive block `all` as its export declares it, so without metadata, and
+its first type. -/
 def block (env : Kernel.Environment) (all : List Name) :
     IO (InductiveVal × List InductiveType) := do
   let find (n : Name) : IO ConstantInfo := do
@@ -468,8 +471,8 @@ def block (env : Kernel.Environment) (all : List Name) :
     return v
   let first :: _ := vals | throw (IO.userError "empty inductive block")
   let types ← vals.mapM fun v => do
-    let ctors ← v.ctors.mapM fun c => return {name := c, type := (← find c).type}
-    return {name := v.name, type := v.type, ctors, isImpredicative := v.isImpredicative
+    let ctors ← v.ctors.mapM fun c => return {name := c, type := stripMetadata (← find c).type}
+    return {name := v.name, type := stripMetadata v.type, ctors, isImpredicative := v.isImpredicative
             isK := v.isK, hasProjections := v.hasProjections, hasEta := v.hasEta
             hasLargeElim := v.hasLargeElim}
   return (first, types)
@@ -498,23 +501,30 @@ def setFlags (env : Kernel.Environment) (t : InductiveType) : Kernel.Environment
       hasEta := t.hasEta, hasLargeElim := t.hasLargeElim}
   | _ => env
 
-/-- `env` with the recursors that the kernel generates for the block `all`, as
-`Lean.Replay` does when it checks the export. A recursor that the edited block no
-longer has stays, since later declarations may use it. If the kernel rejects the
-block, its old recursors stay and the checkers report the rejection. Also returns
-the recursors that the edited block adds. -/
-def regenerate (env : Kernel.Environment) (all : List Name) :
-    IO (Kernel.Environment × Array Name) := do
-  let (first, types) ← block env all
-  let old := recursors env all
+/-- `p` with the recursors that the kernel generates for the block `all`, as
+`Lean.Replay` does when it checks the export, or `none` if the kernel rejects the
+block. -/
+def Program.regenerate (p : Program) (all : List Name) : IO (Option Program) := do
+  let (first, types) ← block p.env all
+  let old := recursors p.env all
   let members := all ++ types.flatMap (·.ctors.map (·.name)) ++ old.toList
-  let cleared := members.foldl (init := env) fun e n =>
+  let cleared := members.foldl (init := p.env) fun e n =>
     {e with constants := {e.constants with map₂ := e.constants.map₂.erase n}}
   let decl := Declaration.inductDecl first.levelParams first.numParams types first.isUnsafe
-  let .ok regenerated := cleared.addDeclCore 0 0 decl none | return (env, #[])
-  let new := recursors regenerated all
-  let kept := (old.filter (!new.contains ·)).filterMap env.find?
-  return (kept.foldl Kernel.Environment.add regenerated, new.filter (!old.contains ·))
+  let .ok env := cleared.addDeclCore 0 0 decl none | return none
+  let new := recursors env all
+  -- A recursor that the block no longer has stays only for the constants that use it.
+  let used (r : Name) := p.locals.any fun n =>
+    !members.contains n && (env.find? n).any (·.getUsedConstantsAsSet.contains r)
+  let kept := (old.filter fun r => !new.contains r && used r).filterMap p.env.find?
+  -- New recursors follow the rest of the block.
+  let fresh := new.filter (!old.contains ·)
+  let after := p.locals.size - p.locals.reverse.findIdx members.contains
+  let start ← p.start first.name
+  return some {p with
+    env := kept.foldl Kernel.Environment.add env
+    locals := p.locals[:after].toArray ++ fresh ++ p.locals[after:].toArray
+    starts := fresh.foldl (·.insert · start) p.starts}
 
 structure Edit where
   parent : String
@@ -554,28 +564,26 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let start ← p.start n
   let starts := added.foldl (·.insert · start) p.starts
   env := env.add (setRoot replacement)
-  let some all := block? | return .ok {p with env, locals, starts}
   -- The flags of an ordinary `inductive` command follow the edit. Flags that the
   -- source states itself, with `Lean.addDecl`, stay, and so do those of a block that
   -- is too broken to infer them for.
-  let flagged? (env : Kernel.Environment) : IO (Option (List InductiveType)) := do
-    let (first, types) ← block env all
-    try some <$> Prod.fst <$> runTerm siteEnv scope n info.levelParams (inferFlags first.numParams types)
-    catch _ => return none
-  if (← flagged? p.env) == some (← block p.env all).2 then
-    env := ((← flagged? env).getD []).foldl setFlags env
-  let (regenerated, fresh) ← regenerate env all
-  -- New recursors follow the rest of the block.
-  let inBlock (m : Name) : Bool := match regenerated.find? m with
-    | some (.inductInfo v) => v.all == all
-    | some (.ctorInfo c) => all.contains c.induct
-    | some (.recInfo r) => r.all == all
-    | _ => false
-  let mut after := index
-  for i in [index:locals.size] do
-    if inBlock locals[i]! then after := i + 1
-  let locals := locals[:after].toArray ++ fresh ++ locals[after:].toArray
-  return .ok {p with env := regenerated, locals, starts := fresh.foldl (·.insert · start) starts}
+  if let some all := block? then
+    let flagged? (env : Kernel.Environment) : IO (Option (List InductiveType)) := do
+      let (first, types) ← block env all
+      try some <$> Prod.fst <$> runTerm siteEnv scope n info.levelParams (inferFlags first.numParams types)
+      catch _ => return none
+    if (← flagged? p.env) == some (← block p.env all).2 then
+      env := ((← flagged? env).getD []).foldl setFlags env
+  -- A block's recursors can depend on everything before it, for example on a type
+  -- through which it nests. The checkers stop at the first block that the kernel
+  -- rejects, and the kernel need not terminate on a block that nests through it.
+  let mut program := {p with env, locals, starts}
+  for m in locals[index:] do
+    if let some (.inductInfo v) := env.find? m then
+      if v.all.head? == some m then
+        let some next ← program.regenerate v.all | break
+        program := next
+  return .ok program
 
 structure State where
   current : Option Program := none
