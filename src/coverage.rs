@@ -29,11 +29,46 @@ pub type Region = (String, String, [u64; 4]);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
     /// Ascending indices into the region catalog, `regions.json`.
+    #[serde(with = "bitmap")]
     pub regions: Vec<u32>,
     /// The sum of every kernel code region's execution count.
     pub executions: u64,
     /// Whether the checker exited by itself. Otherwise the counts are partial.
     pub complete: bool,
+}
+
+/// Records a set of indices as a bitmap in hexadecimal, a tenth of the size of
+/// their list. Index `i` is bit `i % 8` of byte `i / 8`.
+mod bitmap {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(indices: &[u32], serializer: S) -> Result<S::Ok, S::Error> {
+        let size = indices.last().map_or(0, |last| last / 8 + 1);
+        let mut bytes = vec![0u8; size as usize];
+        for index in indices {
+            bytes[(index / 8) as usize] |= 1 << (index % 8);
+        }
+        let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        serializer.serialize_str(&digits)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
+        let digits = String::deserialize(deserializer)?;
+        let mut indices = Vec::new();
+        for (byte, pair) in (0u32..).zip(digits.as_bytes().chunks(2)) {
+            let bits = std::str::from_utf8(pair)
+                .ok()
+                .filter(|pair| pair.len() == 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| D::Error::custom("a bitmap is not hexadecimal"))?;
+            indices.extend(
+                (0..8)
+                    .filter(|bit| bits >> bit & 1 == 1)
+                    .map(|bit| byte * 8 + bit),
+            );
+        }
+        Ok(indices)
+    }
 }
 
 /// Whether a region only builds or catches a kernel exception, which is not
@@ -196,6 +231,30 @@ mod tests {
              "regions": [[1, 1, 1, 9, counts[2], 0, 0, 0]]},
         ]}]})
         .to_string()
+    }
+
+    #[test]
+    fn regions_are_recorded_as_a_bitmap() {
+        for (regions, digits) in [(vec![], ""), (vec![0, 3, 7, 17], "890002")] {
+            let coverage = Coverage {
+                regions,
+                executions: 9,
+                complete: true,
+            };
+            let record = json!({"regions": digits, "executions": 9, "complete": true});
+            assert_eq!(json!(coverage), record);
+            assert_eq!(
+                serde_json::from_value::<Coverage>(record).unwrap(),
+                coverage
+            );
+        }
+        for broken in ["8", "xx"] {
+            let record = json!({"regions": broken, "executions": 9, "complete": true});
+            assert!(
+                serde_json::from_value::<Coverage>(record).is_err(),
+                "{broken}"
+            );
+        }
     }
 
     #[test]
