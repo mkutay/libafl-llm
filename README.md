@@ -74,7 +74,7 @@ python3 scripts/build_kernel.py
 
 Install Ollama, start `ollama serve`, and run `ollama pull gemma4:12b-it-q4_K_M`.
 
-To run on a rented GPU instead, see [Cloud](#cloud).
+To run on a rented GPU instead, see the [cloud guide](scripts/README.md).
 
 ## Run
 
