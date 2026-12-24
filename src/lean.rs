@@ -42,15 +42,33 @@ const STACK: &str = "524288";
 pub struct Site {
     pub declaration: String,
     pub root: Root,
-    pub path: Vec<String>,
+    pub path: Vec<Step>,
     pub depth: u32,
 }
 
+/// The part of a declaration that an edit changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Root {
     Type,
     Value,
+}
+
+/// One step into a subterm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Step {
+    Function,
+    Argument,
+    LamType,
+    LamBody,
+    ForallType,
+    ForallBody,
+    LetType,
+    LetValue,
+    LetBody,
+    ProjStruct,
+    MdataExpr,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
