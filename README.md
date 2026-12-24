@@ -110,9 +110,7 @@ SSH uses `~/.ssh/id_ed25519`, or the key at `VAST_KEY`; add a key with a passphr
 
 ```sh
 scripts/vast.py up
-scripts/vast.py run typed-1 'target/release/libafl-llm fuzz --arm typed --lean "$LIBAFL_LLM_LEAN" \
-  --nanoda "$LIBAFL_LLM_NANODA" --con-leche "$LIBAFL_LLM_CON_LECHE" --llvm "$LIBAFL_LLM_LLVM" \
-  --output runs/typed-1'
+scripts/vast.py run typed-1 'target/release/libafl-llm fuzz --arm typed --output runs/typed-1'
 scripts/vast.py sync       # after edits, copy the tree and rebuild
 scripts/vast.py status
 scripts/vast.py stop       # optional break

@@ -222,7 +222,7 @@ def host(image: str, version: str, load: str, runner: Callable = subprocess.run)
     return (
         f"image: {image}\ncpu: {cpu}, {output('nproc')} threads, quota {limit}\n"
         f"memory: {memory:.1f} GiB\ngpu: {gpu}\n"
-        f"lean: {output(os.environ['LIBAFL_LLM_LEAN'], '--version')}\n"
+        f"lean: {output(os.environ['LIBAFL_LLM_LEAN'] + '/bin/lean', '--version')}\n"
         f"rust: {output('rustc', '--version')}\nollama: {version} {env}\n"
         f"model: {MODEL} {DIGEST}, {load}\n"
     )

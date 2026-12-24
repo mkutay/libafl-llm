@@ -17,7 +17,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -38,12 +38,6 @@ jobs:
             echo "$image exists, so it is not rebuilt"
             echo "exists=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Free disk space for the Lean build
-        if: steps.image.outputs.exists != 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - uses: docker/build-push-action@v7
         if: steps.image.outputs.exists != 'true'

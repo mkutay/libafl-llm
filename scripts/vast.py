@@ -44,6 +44,8 @@ SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 RETRIES = (10, 20, 40, 60)
 FILES = (".log", ".exit", ".sh", ".pid", ".source", ".host.txt")
 ACTIVE = "mkdir -p runs && touch runs/.active"
+# The instrumented kernel needs the same Lean release as the code that uses it.
+BUILD = "cargo build --release --locked && python3 scripts/build_kernel.py"
 JOB_STATE = """job_state() {
     local base="runs/$1" pid
     if [[ ! -s "$base.exit" ]] && pid=$(cat "$base.pid" 2>/dev/null) &&
@@ -456,7 +458,7 @@ class Session:
             lines.extend(
                 [
                     "rm -f runs/build.exit",
-                    "setsid nohup bash -c 'cargo build --release --locked; echo $? > runs/build.exit' >runs/build.log 2>&1 </dev/null 9>&- &",
+                    f"setsid nohup bash -c '{BUILD}; echo $? > runs/build.exit' >runs/build.log 2>&1 </dev/null 9>&- &",
                 ]
             )
         lines.append(f"echo {token} > runs/.launch")

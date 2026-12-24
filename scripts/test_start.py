@@ -169,12 +169,14 @@ class StartTests(unittest.TestCase):
         ollama.serve.return_value = "0.40"
         ollama.warm.return_value = "load 2 s"
         with patch.dict(
-            os.environ, {"LIBAFL_LLM_LEAN": "lean", "OLLAMA_NUM_PARALLEL": "1"}
+            os.environ, {"LIBAFL_LLM_LEAN": "/lean", "OLLAMA_NUM_PARALLEL": "1"}
         ):
             start.prepare("image-tag", 3, ollama, runner)
             Path("proc/55").mkdir()
             Path("proc/55/cmdline").write_bytes(b"python3\0scripts/start.py\0watch\0")
             start.prepare("image-tag", 3, ollama, runner)
+        programs = {call.args[0][0] for call in runner.call_args_list}
+        self.assertIn("/lean/bin/lean", programs)
         self.spawn.assert_called_once()
         self.assertTrue(Path("runs/start.done").exists())
         self.assertFalse(Path("runs/start.failed").exists())

@@ -118,6 +118,15 @@ class Runner:
         return result()
 
 
+class ImageTests(unittest.TestCase):
+    def test_the_image_holds_the_pinned_lean(self) -> None:
+        scripts = Path(__file__).parent
+        pin = (scripts.parent / "lean-toolchain").read_text().strip()
+        dockerfile = (scripts / "Dockerfile").read_text()
+        version = pin.removeprefix("leanprover/lean4:v")
+        self.assertIn(f"ARG LEAN_VERSION={version}\n", dockerfile)
+
+
 class SessionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
@@ -217,7 +226,10 @@ class SessionTests(unittest.TestCase):
         )
         launch = next(s for s in self.runner.scripts if "setsid" in s)
         self.assertIn("python3 scripts/start.py prepare --idle-hours 2", launch)
-        self.assertIn("cargo build --release --locked", launch)
+        self.assertIn(
+            "cargo build --release --locked && python3 scripts/build_kernel.py; echo $?",
+            launch,
+        )
         self.assertEqual(launch.count("setsid nohup"), 2)
         rsync = next(c for c in self.runner.calls if "--delete" in c)
         self.assertIn("--exclude=/runs/", rsync)
