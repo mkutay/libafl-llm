@@ -1,0 +1,114 @@
+"""Build the official checker of a Lean release with coverage of its kernel.
+
+Only the kernel's C++ is compiled, from the sources at the release's commit. The
+rest of `leanchecker` is linked from the libraries that come with the release."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+LEAN = "https://github.com/leanprover/lean4"
+HOOK = Path(__file__).with_name("coverage.c")
+SKIPPED = Path(__file__).with_name("coverage.list")
+TOOLS = ("llvm-profdata", "llvm-cov")
+# Lean's release options for C++ that `leanc --print-cflags`, meant for C, leaves out.
+RELEASE = ("-std=c++20", "-stdlib=libc++", "-O3", "-DNDEBUG", "-DLEAN_MULTI_THREAD")
+# The coverage map leaves out system headers, which here are all but the kernel's.
+COVERAGE = (
+    "-fcoverage-mapping",
+    "--system-header-prefix=",
+    "--no-system-header-prefix=kernel/",
+    f"-fprofile-list={SKIPPED}",
+)
+PROFILE = "-fprofile-instr-generate"
+# As `leanc` passes to Clang, since not every platform uses all of its flags.
+QUIET = "-Wno-unused-command-line-argument"
+
+
+def run(*command: object) -> str:
+    args = [str(arg) for arg in command]
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+def fetch(commit: str, checkout: Path) -> Path:
+    """Check out the kernel, and every header since it includes some of the others."""
+    git = ("git", "-C", checkout)
+    run("git", "init", "--quiet", checkout)
+    run(*git, "remote", "add", "origin", LEAN)
+    run(*git, "sparse-checkout", "set", "--no-cone", "/src/kernel/", "/src/**/*.h")
+    run(*git, "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", commit)
+    run(*git, "checkout", "--quiet", "FETCH_HEAD")
+    return checkout / "src"
+
+
+def build(lean: Path, clang: str, scratch: Path) -> Path:
+    commit = run(lean / "bin/lean", "--githash").strip()
+    leanc = lean / "bin/leanc"
+    cflags = run(leanc, "--print-cflags").split()
+    ldflags = run(leanc, "--print-ldflags").split()
+    source = fetch(commit, scratch / "lean4")
+    objects, kernel = scratch / "objects", scratch / "kernel"
+    objects.mkdir()
+    kernel.mkdir()
+
+    def compile(file: Path) -> Path:
+        flags = (*RELEASE, *COVERAGE, f"-I{source}")
+        if file == HOOK:
+            flags = ()
+        elif file.name == "environment.cpp":
+            flags = (*flags, "-Dlean_add_decl=kernel_add_decl")
+        output = objects / f"{file.name}.o"
+        run(clang, *cflags, QUIET, PROFILE, *flags, "-c", file, "-o", output)
+        return output
+
+    with ThreadPoolExecutor() as pool:
+        compiled = list(pool.map(compile, [*source.glob("kernel/*.cpp"), HOOK]))
+    # Lean links its own static checker, `leanchecker-paranoid`, like this.
+    checker = (lean / "lib/lean/libLeanChecker.a", "-linitialize_minimal")
+    libraries = (f"-L{lean / 'lib'}", *ldflags)
+    run(clang, PROFILE, "-o", kernel / "leanchecker", *compiled, *checker, *libraries)
+
+    for tool in TOOLS:
+        path = shutil.which(run(clang, f"-print-prog-name={tool}").strip())
+        if path is None:
+            raise SystemExit(f"{tool} is missing beside {clang}")
+        (kernel / tool).symlink_to(path)
+    version = run(clang, "--version").splitlines()[0]
+    record = {"commit": commit, "clang": version, "flags": [*cflags, *RELEASE]}
+    (kernel / "kernel.json").write_text(json.dumps(record, indent=2) + "\n")
+    return kernel
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    lean = os.environ.get("LIBAFL_LLM_LEAN")
+    parser.add_argument(
+        "--lean",
+        type=Path,
+        default=lean,
+        required=lean is None,
+        help="directory of the Lean release (default: $LIBAFL_LLM_LEAN)",
+    )
+    parser.add_argument("--clang", default="clang", help="default: %(default)s")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("target/kernel"),
+        help="directory to replace (default: %(default)s)",
+    )
+    args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the last good build until this one succeeds.
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
+        kernel = build(args.lean.resolve(), args.clang, Path(scratch))
+        shutil.rmtree(args.output, ignore_errors=True)
+        kernel.rename(args.output)
+
+
+if __name__ == "__main__":
+    main()
