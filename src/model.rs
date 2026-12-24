@@ -24,11 +24,6 @@ fn goal(intent: Intent) -> &'static str {
             "-- Replace the right-hand side of the example with a term at the boundary of one of the kernel's typing rules, such as universe levels (`max`, `imax`, `Prop` and `Type`), the impredicativity of `Prop`, elimination from a proposition into data, or projections.\n\
              -- Your replacement scores when whether the kernel accepts it depends on exactly how the kernel states the rule.\n"
         }
-        Intent::Cost => {
-            "-- Replace the right-hand side of the example with a term that has the same value but makes the kernel do more work to check it, for example by reducing a `let` or a function application, unfolding a definition, or computing with literals that this file already uses.\n\
-             -- Your replacement scores when the kernel accepts it after work that the original did not need.\n\
-             -- One such step is enough: a long or repetitive reply is cut off and scores nothing.\n"
-        }
     }
 }
 

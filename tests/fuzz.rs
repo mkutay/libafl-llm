@@ -1266,7 +1266,7 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         let root = tempfile::tempdir().unwrap();
         let seeds = [ONE_SITE, TWO_TARGETS];
         let mut config = config(root.path(), &seeds, arm, 8, false);
-        config.intents = vec![Intent::Same, Intent::Cost, Intent::Cost];
+        config.intents = vec![Intent::Same, Intent::Near, Intent::Near];
         // A different number of checker calls must not shift the next random draw.
         let text = if arm == Arm::Minimal {
             "List.nil"
@@ -1277,7 +1277,7 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         assert_eq!(summary.totals.verdicts.is_empty(), arm == Arm::Minimal);
         assert_eq!(summary.intents.len(), 2);
         assert_eq!(
-            summary.intents[&Intent::Same].requests + summary.intents[&Intent::Cost].requests,
+            summary.intents[&Intent::Same].requests + summary.intents[&Intent::Near].requests,
             8
         );
         attempts(&config)

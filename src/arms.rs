@@ -36,19 +36,16 @@ pub enum Intent {
     Near,
     /// A typing boundary, such as a universe level or projection.
     Boundary,
-    /// A definitionally equal term that takes more work to check.
-    Cost,
 }
 
 impl Intent {
-    pub const ALL: [Self; 4] = [Self::Same, Self::Near, Self::Boundary, Self::Cost];
+    pub const ALL: [Self; 3] = [Self::Same, Self::Near, Self::Boundary];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Same => "same",
             Self::Near => "near",
             Self::Boundary => "boundary",
-            Self::Cost => "cost",
         }
     }
 }
@@ -66,6 +63,6 @@ impl FromStr for Intent {
         Self::ALL
             .into_iter()
             .find(|intent| intent.name() == text)
-            .ok_or_else(|| format!("unknown intent {text}; use same, near, boundary or cost"))
+            .ok_or_else(|| format!("unknown intent {text}; use same, near or boundary"))
     }
 }

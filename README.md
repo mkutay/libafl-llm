@@ -11,7 +11,6 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 | `same`     | the same value by a route the kernel must check | new regions from accepted runs         |
 | `near`     | a nearly equal value                            | new checking regions                   |
 | `boundary` | a value at a typing rule's boundary             | new checking regions and verdicts      |
-| `cost`     | a value that costs more to check                | kernel work, checker time and timeouts |
 
 ## How it works
 

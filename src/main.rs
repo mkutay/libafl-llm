@@ -36,7 +36,7 @@ struct FuzzArgs {
         value_name = "LIST",
         value_delimiter = ',',
         action = ArgAction::Set,
-        default_value = "same,near,boundary,cost"
+        default_value = "same,near,boundary"
     )]
     intents: Vec<Intent>,
     /// Number of mutation requests.
@@ -281,11 +281,11 @@ mod tests {
 
     #[test]
     fn fixed_campaign_preserves_intent_order_and_weights() {
-        let args = args(&["--grow", "false", "--intents", "same,near,near,cost"]);
+        let args = args(&["--grow", "false", "--intents", "same,near,near,boundary"]);
         assert!(!args.grow);
         assert_eq!(
             args.intents,
-            [Intent::Same, Intent::Near, Intent::Near, Intent::Cost]
+            [Intent::Same, Intent::Near, Intent::Near, Intent::Boundary]
         );
     }
 }

@@ -28,7 +28,7 @@ fn help_describes_the_fuzz_command() {
         "seeds/controls.json",
         "--controls <PATH>",
         "--intents <LIST>",
-        "same,near,boundary,cost",
+        "same,near,boundary",
         "--grow <GROW>",
         "true, false",
         "gemma4:12b-it-q4_K_M",
