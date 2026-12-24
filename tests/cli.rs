@@ -2,15 +2,27 @@ use std::process::Command;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_libafl-llm");
 
+fn command() -> Command {
+    let mut command = Command::new(BINARY);
+    command
+        .env_remove("LIBAFL_LLM_LEAN")
+        .env_remove("LIBAFL_LLM_NIGHTLY")
+        .env_remove("LIBAFL_LLM_KERNEL");
+    command
+}
+
 #[test]
 fn help_describes_the_fuzz_command() {
-    let output = Command::new(BINARY).arg("--help").output().unwrap();
+    let output = command().arg("--help").output().unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     for text in [
         "libafl-llm fuzz",
         "--arm <ARM>",
         "minimal or typed",
+        "LIBAFL_LLM_LEAN",
+        "LIBAFL_LLM_NIGHTLY",
+        "LIBAFL_LLM_KERNEL",
         "--seeds <PATH>",
         ".lean files",
         "seeds/controls.json",
@@ -24,6 +36,27 @@ fn help_describes_the_fuzz_command() {
     ] {
         assert!(help.contains(text), "missing {text}");
     }
+}
+
+#[test]
+fn lean_can_come_from_the_environment() {
+    let mut check = command();
+    check.args(["check-sites", "--output", "x"]);
+    let output = check.output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("Usage:") && error.contains("--lean"),
+        "{error}"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing-lean");
+    let output = check.env("LIBAFL_LLM_LEAN", &missing).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(missing.to_str().unwrap()), "{error}");
+    assert!(!error.contains("Usage:"), "{error}");
 }
 
 #[test]
@@ -42,7 +75,7 @@ fn invalid_arguments_fail_without_writing_files() {
             "multiple times",
         ),
     ] {
-        let output = Command::new(BINARY)
+        let output = command()
             .args(args)
             .current_dir(directory.path())
             .output()

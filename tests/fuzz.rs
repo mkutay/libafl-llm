@@ -3,7 +3,6 @@
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    env::consts::DLL_SUFFIX,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -13,7 +12,7 @@ use std::{
 
 use libafl_llm::{
     arms::{Arm, Intent},
-    checkers::{Comparison, Verdict},
+    checkers::Verdict,
     fuzz::{self, Config, Harness, SiteCheckConfig},
     mutator::{Attempt, Disposition},
     ollama::{Reply, Sampling},
@@ -33,30 +32,42 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-// Only Nanoda accepts a let, so a single let tests disagreement and rechecks.
-// con-leche does not support axioms, as for non-standard axioms.
-fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-    let bin = root.join("bin");
-    let llvm = root.join("llvm");
-    let lib = root.join("lib/lean");
-    for directory in [&bin, &llvm, &lib] {
-        fs::create_dir_all(directory).unwrap();
-    }
-    fs::write(lib.join(format!("libleanshared{DLL_SUFFIX}")), "").unwrap();
-    script(&llvm.join("llvm-profdata"), r#"cp "$3" "$5""#);
-    script(&llvm.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
+const CHECKERS: [(&str, &str); 5] = [
+    ("official", "kernel/leanchecker"),
+    ("con-leche", "lean/bin/con-leche"),
+    ("con-ron", "lean/bin/con-ron"),
+    ("nightly", "nightly/bin/leanchecker"),
+    ("paranoid", "lean/bin/leanchecker-paranoid"),
+];
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const NIGHTLY_VERSION: &str = "4.39.0-nightly";
+const NIGHTLY_COMMIT: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+fn pinned_version() -> &'static str {
+    include_str!("../lean-toolchain")
+        .trim()
+        .strip_prefix("leanprover/lean4:v")
+        .unwrap()
+}
+
+fn lean(bin: &Path, version: &str, commit: &str) {
     script(
         &bin.join("lean"),
-        r#"case "$1" in
---version) echo 'Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)' ;;
--o) test "$2" = Bridge.olean ;;
--s) test "$2 $3 $4" = "131072 --run Main.lean" || exit 3
-exec python3 -u "$0.py" "$0.json"
-;;
+        &format!(
+            r#"case "$*" in
+--short-version) echo '{version}' ;;
+--githash) echo '{commit}' ;;
+"-o Bridge.olean Bridge.lean") exit 0 ;;
+"-s 524288 --run Main.lean") [ "$#" -eq 4 ] || exit 3; exec python3 -u "$0.py" "$0.json" ;;
 *) exit 1 ;;
-esac"#,
+esac"#
+        ),
     );
-    // Route JSON commands to the supplied fixtures. No term or export parsing.
+}
+
+// Route JSON commands to the supplied fixtures. No term or export parsing.
+fn worker(bin: &Path) {
     fs::write(
         bin.join("lean.py"),
         r#"
@@ -96,43 +107,74 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
+}
+
+// Only nightly accepts a let, so a single let tests disagreement and rechecks.
+const LEANCHECKER: &str = r#"[ "$#" -eq 2 ] && [ "$*" = "--from-export input.ndjson" ] || exit 2
+if [ "$(tail -n 1 input.ndjson)" = "{" ]; then
+    echo "uncaught exception: line 2: expected ',' or '}' (byte 1)" >&2
+    exit 1
+fi
+if grep -Eq "$reject" input.ndjson; then
+    printf "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n"
+    exit 1
+fi
+echo 'Lean default kernel accepts the solution'"#;
+
+fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let release = root.join("lean");
+    let nightly = root.join("nightly");
+    let kernel = root.join("kernel");
+    let bin = release.join("bin");
+    let newer = nightly.join("bin");
+    for directory in [&bin, &newer, &kernel] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    lean(&bin, pinned_version(), COMMIT);
+    lean(&newer, NIGHTLY_VERSION, NIGHTLY_COMMIT);
+    worker(&bin);
+
+    let standard = format!("reject='REJECT|letE'\n{LEANCHECKER}");
+    script(&bin.join("leanchecker-paranoid"), &standard);
     script(
-        &bin.join("leanchecker"),
-        &format!(
-            r#"{PROFILE}
-[ "$1 $2" = "--from-export input.ndjson" ] || exit 2
-if tail -n 1 input.ndjson | grep -qx '{{'; then echo 'uncaught exception: Invalid JSON' >&2; exit 1; fi
-if grep -q -e REJECT -e letE input.ndjson; then printf "Lean default kernel rejects the solution: while replaying declaration 'f':\n(kernel) type mismatch\n"; exit 1; fi
-echo 'Lean default kernel accepts the solution'"#
-        ),
+        &newer.join("leanchecker"),
+        &format!("reject=REJECT\n{LEANCHECKER}"),
     );
     script(
-        &bin.join("con-leche"),
-        r#"[ "$#" -eq 3 ] && [ "$1 $2 $3" = "--verified --jobs=1 input.ndjson" ] || exit 3
-if tail -n 1 input.ndjson | grep -qx '{'; then echo 'con-leche: input.ndjson:2: parse error' >&2; exit 3; fi
-if grep -q -e REJECT -e letE input.ndjson; then echo 'con-leche: invalid: type mismatch' >&2; exit 1; fi
-if grep -q '"axiom"' input.ndjson; then echo 'con-leche: not implemented yet' >&2; exit 2; fi
-echo 'con-leche: accepted 1 declarations (--verified)'"#,
+        &kernel.join("leanchecker"),
+        &format!("{PROFILE}\n{standard}"),
     );
-    script(
-        &bin.join("nanoda"),
-        r#"if [ "$1" = --help ]; then echo 'nanoda_bin 0.4.33'; exit 0; fi
-[ "$1" = nanoda.json ] || exit 3
-if tail -n 1 input.ndjson | grep -qx '{'; then echo 'Error: EOF while parsing' >&2; exit 1; fi
-if grep -q REJECT input.ndjson; then printf "\nthread 'thread_0' panicked at src/tc.rs:1006:71:\nassertion failed\n" >&2; exit 101; fi
-echo 'Checked 1 declarations with no errors'"#,
-    );
-    (
-        bin.join("lean"),
-        bin.join("nanoda"),
-        bin.join("con-leche"),
-        llvm,
-    )
+    for (name, rejection) in [("con-leche", "invalid"), ("con-ron", "rejected")] {
+        script(
+            &bin.join(name),
+            &format!(
+                r#"[ "$#" -eq 3 ] && [ "$*" = "--verified --jobs=1 input.ndjson" ] || exit 3
+if [ "$(tail -n 1 input.ndjson)" = "{{" ]; then
+    echo "{name}: invalid: input.ndjson:2: expected ','" >&2
+    exit 1
+fi
+if grep -q -e REJECT -e letE input.ndjson; then
+    echo '{name}: {rejection}: type mismatch' >&2
+    exit 1
+fi
+if [ "{name}" = con-leche ] && grep -q '"axiom"' input.ndjson; then
+    echo 'con-leche: not implemented yet: an axiom' >&2
+    exit 2
+fi
+echo '{name}: accepted 1 declarations (--verified)'"#
+            ),
+        );
+    }
+    script(&kernel.join("llvm-profdata"), r#"cp "$3" "$5""#);
+    script(&kernel.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
+    let record = json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"]});
+    fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
+    (release, nightly, kernel)
 }
 
 // Fixtures name the worker's canned answers for one source. Their export
 // bytes are opaque to the stub worker and the Rust campaign.
-const HEADER: &str = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
+const HEADER: &str = "{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n";
 /// One declaration with one site.
 const ONE_SITE: &str = "Prop";
 /// As `ONE_SITE`, but the con-leche stub declines exports that mention axioms.
@@ -228,7 +270,7 @@ fn reply(text: &str) -> Reply {
 }
 
 fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> Config {
-    let (lean, nanoda, con_leche, llvm) = checkers(root);
+    let (lean, nightly, kernel) = checkers(root);
     let candidates = root.join("seeds");
     fs::create_dir(&candidates).unwrap();
     let mut exports = BTreeMap::new();
@@ -239,16 +281,14 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
     }
     let controls = root.join("controls");
     fs::create_dir(&controls).unwrap();
-    let reject = r#"{"meta":{"format":{"version":"3.1.0"}}}
-{"REJECT":true}
-"#;
+    let reject = format!("{HEADER}{{\"REJECT\":true}}\n");
     let bad = "def bad : Prop := Type\n";
     fs::write(controls.join("bad.lean"), bad).unwrap();
     let mut control = fixture("reject");
     control["bytes"] = json!(reject);
     exports.insert(bad.to_owned(), control);
     fs::write(
-        root.join("bin/lean.json"),
+        lean.join("bin/lean.json"),
         serde_json::to_vec(&exports).unwrap(),
     )
     .unwrap();
@@ -258,12 +298,8 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             group: "seed-".into(),
             controls,
             lean,
-            comparisons: [
-                (Comparison::Nanoda, nanoda),
-                (Comparison::ConLeche, con_leche),
-            ]
-            .into(),
-            llvm,
+            nightly: Some(nightly),
+            kernel,
             output: root.join("runs/run"),
             checker_timeout: Duration::from_secs(5),
             worker_timeout: Duration::from_secs(60),
@@ -314,14 +350,12 @@ fn fail_on_check(path: &Path, check: usize, failure: &str) {
     script(
         path,
         &format!(
-            r#"if [ "$1" != --help ]; then
-    count=0
-    [ ! -f checker-calls ] || read -r count < checker-calls
-    count=$((count + 1))
-    printf '%s\n' "$count" > checker-calls
-    if [ "$count" -eq {check} ]; then
-        {failure}
-    fi
+            r#"count=0
+[ ! -f checker-calls ] || read -r count < checker-calls
+count=$((count + 1))
+printf '%s\n' "$count" > checker-calls
+if [ "$count" -eq {check} ]; then
+    {failure}
 fi
 {body}"#
         ),
@@ -336,19 +370,21 @@ fn checker_calls(config: &Config) -> usize {
         .unwrap()
 }
 
-const CON_LECHE_SETUP_ERROR: &str = "echo 'con-leche: unknown option' >&2; exit 3";
+const CON_LECHE_SETUP_ERROR: &str = r#"echo 'con-leche: unknown option "--fast"' >&2; exit 3"#;
 
 fn site_command(config: &Config) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_libafl-llm"));
-    command.arg("check-sites");
+    command
+        .env_remove("LIBAFL_LLM_LEAN")
+        .env_remove("LIBAFL_LLM_NIGHTLY")
+        .env_remove("LIBAFL_LLM_KERNEL")
+        .arg("check-sites");
+    if let Some(nightly) = &config.harness.nightly {
+        command.arg("--nightly").arg(nightly);
+    }
     for (flag, path) in [
         ("--lean", &config.harness.lean),
-        ("--nanoda", &config.harness.comparisons[&Comparison::Nanoda]),
-        (
-            "--con-leche",
-            &config.harness.comparisons[&Comparison::ConLeche],
-        ),
-        ("--llvm", &config.harness.llvm),
+        ("--kernel", &config.harness.kernel),
         ("--output", &config.harness.output),
         ("--seeds", &config.harness.seeds),
         ("--controls", &config.harness.controls),
@@ -427,7 +463,9 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
             "accepted"
         };
         assert_eq!(checked["official"]["verdict"], verdict);
-        assert_eq!(checked["comparisons"]["nanoda"]["verdict"], "accepted");
+        assert_eq!(checked["comparisons"]["con-ron"]["verdict"], verdict);
+        assert_eq!(checked["comparisons"]["nightly"]["verdict"], "accepted");
+        assert_eq!(checked["comparisons"]["paranoid"]["verdict"], verdict);
         if source == AXIOM {
             assert!(checked["comparisons"].get("con-leche").is_none());
         } else {
@@ -444,8 +482,10 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         totals["verdicts"],
         json!({
             "official": {"accepted": 3, "rejected": 1},
-            "nanoda": {"accepted": 4},
-            "con-leche": {"accepted": 2, "rejected": 1}
+            "con-leche": {"accepted": 2, "rejected": 1},
+            "con-ron": {"accepted": 3, "rejected": 1},
+            "nightly": {"accepted": 4},
+            "paranoid": {"accepted": 3, "rejected": 1}
         })
     );
     assert_eq!(totals["leads"], 1);
@@ -483,7 +523,7 @@ fn round_trip_errors_are_reported_after_checking_every_site() {
     assert_eq!(totals["wrappers"], json!({}));
     assert_eq!(
         totals["verdicts"],
-        json!({"official": {}, "nanoda": {}, "con-leche": {}})
+        json!({"official": {}, "con-leche": {}, "con-ron": {}, "nightly": {}, "paranoid": {}})
     );
 }
 
@@ -507,7 +547,7 @@ fn wrapper_setup_errors_stop_the_site_check() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[SITE_SAMPLE], Arm::Typed, 1, false);
     fail_on_check(
-        &config.harness.comparisons[&Comparison::ConLeche],
+        &config.harness.lean.join("bin/con-leche"),
         4,
         CON_LECHE_SETUP_ERROR,
     );
@@ -522,13 +562,18 @@ fn wrapper_setup_errors_stop_the_site_check() {
     assert!(!config.harness.output.join("check.json").exists());
 }
 
+fn assert_binary(record: &Value, path: &Path) {
+    assert_eq!(record["path"], json!(path.canonicalize().unwrap()));
+    assert_eq!(record["sha256"], sha256(&fs::read(path).unwrap()));
+}
+
 #[test]
 fn run_records_the_configuration_and_toolchain() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 4);
+    assert_eq!(run["schema_version"], 5);
     assert_eq!(run["seeds"], json!(config.harness.seeds));
     assert_eq!(run["group"], config.harness.group);
     assert_eq!(run["controls"], json!(config.harness.controls));
@@ -543,13 +588,20 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["grow"], false);
     assert_eq!(run["seed"], config.seed);
     assert_eq!(run["frontend"]["timeout_ms"], 60_000);
+    assert_binary(
+        &run["frontend"]["binary"],
+        &config.harness.lean.join("bin/lean"),
+    );
+    let release = config.harness.lean.canonicalize().unwrap();
     assert_eq!(
-        run["frontend"]["binary"]["sha256"],
-        sha256(&fs::read(&config.harness.lean).unwrap())
+        run["frontend"]["env"],
+        json!({"LEAN_SYSROOT": release, "LEAN_PATH": "."})
     );
     for field in [
         "output",
         "lean",
+        "nightly",
+        "kernel",
         "comparisons",
         "llvm",
         "timeout",
@@ -567,40 +619,42 @@ fn run_records_the_configuration_and_toolchain() {
         run["sampling"],
         json!({"temperature": 0.2, "top_p": 0.8, "num_ctx": 4096, "num_predict": 256})
     );
-    let official = &run["checkers"]["official"];
-    assert_eq!(
-        official["version"],
-        "Lean (version 4.36.0, commit ecf6e526fbab154bce752432c3d71a80f757bacf)"
-    );
-    assert_eq!(official["args"], json!(["--from-export", "input.ndjson"]));
-    assert_eq!(official["env"]["LLVM_PROFILE_FILE"], "official.profraw");
-    let nanoda = &run["checkers"]["nanoda"];
-    assert_eq!(nanoda["version"], "0.4.33");
-    assert_eq!(nanoda["args"], json!(["nanoda.json"]));
-    assert_eq!(nanoda["config"]["export_file_path"], "input.ndjson");
-    assert_eq!(nanoda["config"]["num_threads"], 1);
-    assert_eq!(nanoda["config"]["stack_size_bytes"], 32 * 1024 * 1024);
-    let con_leche = &run["checkers"]["con-leche"];
-    assert_eq!(con_leche["version"], Value::Null);
-    assert_eq!(
-        con_leche["expected_revision"],
-        "b46cb0e6138d975e657857526839a3c7d8a1df20"
-    );
-    assert_eq!(
-        con_leche["args"],
-        json!(["--verified", "--jobs=1", "input.ndjson"])
-    );
-    for tool in ["llvm-profdata", "llvm-cov"] {
-        let path = config.harness.llvm.join(tool).canonicalize().unwrap();
-        let digest = sha256(&fs::read(&path).unwrap());
-        let field = tool.replace('-', "_");
-        assert_eq!(run["coverage"][&field], json!(path));
-        assert_eq!(run["coverage"][format!("{field}_sha256")], digest);
+    let checkers = &run["checkers"];
+    assert_eq!(checkers.as_object().unwrap().len(), CHECKERS.len());
+    for (name, path) in CHECKERS {
+        let checker = &checkers[name];
+        assert_binary(checker, &root.path().join(path));
+        let (version, commit) = if name == "nightly" {
+            (NIGHTLY_VERSION, NIGHTLY_COMMIT)
+        } else {
+            (pinned_version(), COMMIT)
+        };
+        assert_eq!(checker["version"], version, "{name}");
+        assert_eq!(checker["commit"], commit, "{name}");
+        let args = match name {
+            "con-leche" | "con-ron" => json!(["--verified", "--jobs=1", "input.ndjson"]),
+            _ => json!(["--from-export", "input.ndjson"]),
+        };
+        assert_eq!(checker["args"], args, "{name}");
+        let env = if name == "official" {
+            json!({"LLVM_PROFILE_FILE": "official.profraw"})
+        } else {
+            json!({})
+        };
+        assert_eq!(checker["env"], env, "{name}");
     }
+    for tool in ["llvm-profdata", "llvm-cov"] {
+        let field = tool.replace('-', "_");
+        assert_binary(&run["coverage"][field], &config.harness.kernel.join(tool));
+    }
+    assert_eq!(
+        run["coverage"]["kernel"],
+        json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"]})
+    );
 
     let calibration = output(&config, "calibration.json");
     assert_eq!(
-        fs::read_to_string(root.path().join("bin/starts")).unwrap(),
+        fs::read_to_string(config.harness.lean.join("bin/starts")).unwrap(),
         "worker\n"
     );
     assert_eq!(
@@ -613,6 +667,13 @@ fn run_records_the_configuration_and_toolchain() {
     );
     assert_eq!(calibration["controls"][0]["name"], "bad");
     assert_eq!(calibration["controls"][1]["name"], "malformed");
+    for (index, verdict) in [(0, "rejected"), (1, "parse_error")] {
+        let checked = &calibration["controls"][index]["checked"];
+        assert_eq!(checked["official"]["verdict"], verdict);
+        for (name, _) in &CHECKERS[1..] {
+            assert_eq!(checked["comparisons"][name]["verdict"], verdict, "{name}");
+        }
+    }
     assert_eq!(
         calibration["seeds"][0]["sha256"],
         sha256(export_bytes(ONE_SITE).as_bytes())
@@ -702,6 +763,9 @@ fn every_model_request_is_accounted_for() {
     assert!(!prompt.contains("JSON"));
 }
 
+const ALL_ACCEPTED: &str =
+    "official=Accepted/con-leche=Accepted/con-ron=Accepted/nightly=Accepted/paranoid=Accepted";
+
 #[test]
 fn coverage_distinguishes_acceptance_from_checking() {
     let root = tempfile::tempdir().unwrap();
@@ -711,8 +775,8 @@ fn coverage_distinguishes_acceptance_from_checking() {
     assert_eq!(
         summary["verdicts"],
         json!({
-            "official=Accepted/nanoda=Accepted/con-leche=Accepted": 1,
-            "official=Rejected/nanoda=Accepted/con-leche=Rejected": 1
+            ALL_ACCEPTED: 1,
+            "official=Rejected/con-leche=Rejected/con-ron=Rejected/nightly=Accepted/paranoid=Rejected": 1
         })
     );
     assert_eq!(
@@ -806,7 +870,7 @@ fn a_rejected_floor_wrapper_settles_its_site() {
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
     // The wrapper of the only site exports a `let`, which the official stub
     // rejects. The unchanged reply checks nothing.
-    let table = root.path().join("bin/lean.json");
+    let table = config.harness.lean.join("bin/lean.json");
     let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
     exports["def seed0 : Type := Prop\n"]["replies"]["let y := (Prop); @y"] =
         json!({"bytes": format!("{}{{\"letE\":true}}\n", export_bytes(ONE_SITE))});
@@ -828,7 +892,11 @@ fn an_unfinished_floor_check_leaves_the_floor_incomplete() {
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
     // Calls 1 to 3 check the controls and the seed. The unchanged reply checks
     // nothing, so call 4 checks the floor's only wrapper.
-    fail_on_check(&root.path().join("bin/leanchecker"), 4, "kill -KILL $$");
+    fail_on_check(
+        &config.harness.kernel.join("leanchecker"),
+        4,
+        "kill -KILL $$",
+    );
     let summary = replay(&config, &["Prop"]).unwrap();
     let floor = output(&config, "floor.json");
     assert_eq!(floor["sites"][0]["disposition"], "checked");
@@ -847,7 +915,7 @@ fn a_coverage_error_records_the_failed_attempt() {
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
     // Controls and seed produce profiles. The first mutant exits without one.
     fail_on_check(
-        &root.path().join("bin/leanchecker"),
+        &config.harness.kernel.join("leanchecker"),
         4,
         "echo 'Lean default kernel accepts the solution'; exit 0",
     );
@@ -899,7 +967,7 @@ fn setup_errors_stop_calibration_and_keep_the_failed_input() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path(), &[ONE_SITE, IDENTITY], Arm::Minimal, 1, false);
         fail_on_check(
-            &config.harness.comparisons[&Comparison::ConLeche],
+            &config.harness.lean.join("bin/con-leche"),
             check,
             CON_LECHE_SETUP_ERROR,
         );
@@ -922,24 +990,15 @@ fn setup_errors_stop_calibration_and_keep_the_failed_input() {
 
 #[test]
 fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
-    for (name, binary, failure, comparisons) in [
-        (
-            "official",
-            "leanchecker",
-            "echo 'uncaught exception: permission denied' >&2; exit 1",
-            0,
-        ),
-        (
-            "nanoda",
-            "nanoda",
-            "echo 'Error: failed to open configuration file: fixture' >&2; exit 1",
-            1,
-        ),
-        ("con-leche", "con-leche", CON_LECHE_SETUP_ERROR, 2),
-    ] {
+    for (comparisons, (name, binary)) in CHECKERS.into_iter().enumerate() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 2, true);
-        fail_on_check(&root.path().join("bin").join(binary), 4, failure);
+        let failure = match name {
+            "con-leche" => CON_LECHE_SETUP_ERROR,
+            "con-ron" => "echo 'con-ron: input.ndjson: No such file or directory' >&2; exit 3",
+            _ => "echo 'uncaught exception: permission denied (error code: 13)' >&2; exit 1",
+        };
+        fail_on_check(&root.path().join(binary), 4, failure);
         let error = replay(&config, &[BETA]).unwrap_err().to_string();
         assert!(error.contains(&format!("{name} setup error")), "{error}");
         let log = attempts(&config);
@@ -952,6 +1011,8 @@ fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
         let checked = attempt.checked.as_ref().unwrap();
         assert_eq!(checked.verdicts().last(), Some((name, Verdict::SetupError)));
         assert_eq!(checked.comparisons.len(), comparisons);
+        let names = CHECKERS[..=comparisons].iter().map(|&(name, _)| name);
+        assert!(checked.results().map(|(name, _)| name).eq(names));
         assert!(!config.harness.output.join("leads.json").exists());
         assert!(!config.harness.output.join("summary.json").exists());
     }
@@ -964,7 +1025,7 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
         let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
         let check = 4 + repeat;
         fail_on_check(
-            &config.harness.comparisons[&Comparison::ConLeche],
+            &config.harness.lean.join("bin/con-leche"),
             check,
             CON_LECHE_SETUP_ERROR,
         );
@@ -993,29 +1054,26 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
 
 #[test]
 fn only_configured_comparisons_participate() {
-    for with_nanoda in [false, true] {
+    for with_nightly in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
-        config
-            .harness
-            .comparisons
-            .retain(|&kind, _| with_nanoda && kind == Comparison::Nanoda);
+        let expected: &[&str] = if with_nightly {
+            &["con-leche", "con-ron", "nightly", "paranoid"]
+        } else {
+            config.harness.nightly = None;
+            &["con-leche", "con-ron", "paranoid"]
+        };
         let summary = replay(&config, &[LET]).unwrap();
         let run = output(&config, "run.json");
-        assert_eq!(
-            run["checkers"].as_object().unwrap().len(),
-            1 + config.harness.comparisons.len()
-        );
+        let checkers = run["checkers"].as_object().unwrap();
+        assert_eq!(checkers.len(), 1 + expected.len());
+        assert!(checkers.contains_key("official"));
+        assert!(expected.iter().all(|name| checkers.contains_key(*name)));
         let log = attempts(&config);
         let checked = log[0].checked.as_ref().unwrap();
         assert_eq!(checked.official.verdict, Verdict::Rejected);
-        assert!(
-            checked
-                .comparisons
-                .keys()
-                .eq(config.harness.comparisons.keys())
-        );
-        assert_eq!(summary.reproduced_leads, usize::from(with_nanoda));
+        assert!(checked.comparisons.keys().eq(expected.iter().copied()));
+        assert_eq!(summary.reproduced_leads, usize::from(with_nightly));
         let seconds: f64 = checked.results().map(|(_, result)| result.seconds).sum();
         assert!((summary.totals.checker_seconds - seconds).abs() < 1e-9);
         assert_eq!(summary.intents.len(), 1);
@@ -1054,10 +1112,7 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     let config = config(root.path(), &[ONE_OF_TWO], Arm::Typed, 3, true);
     // Both applications are accepted, but only the first reaches a new region.
     let summary = replay(&config, &[LET, BETA, NESTED]).unwrap();
-    assert_eq!(
-        summary.totals.verdicts["official=Accepted/nanoda=Accepted/con-leche=Accepted"],
-        2
-    );
+    assert_eq!(summary.totals.verdicts[ALL_ACCEPTED], 2);
     assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
     let log = attempts(&config);
     assert!(log[1].admitted);
@@ -1077,25 +1132,31 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
         seed["checked"]["comparisons"]["con-leche"]["verdict"],
         "unsupported"
     );
-    let nanoda_only = |checked: &Value| {
+    let accepting_comparisons = |checked: &Value| {
         let names = checked["comparisons"].as_object().unwrap().keys();
-        assert!(names.eq(["nanoda"]), "{checked}");
+        assert!(names.eq(["con-ron", "nightly", "paranoid"]), "{checked}");
     };
     for attempt in attempts(&config) {
-        nanoda_only(&json!(attempt.checked.unwrap()));
+        accepting_comparisons(&json!(attempt.checked.unwrap()));
     }
-    nanoda_only(&output(&config, "floor.json")["sites"][0]["checked"]);
-    // Nanoda's acceptance of the let is still a disagreement.
+    accepting_comparisons(&output(&config, "floor.json")["sites"][0]["checked"]);
+    // Nightly still accepts the let.
     let leads = output(&config, "leads.json");
     assert_eq!(leads.as_array().unwrap().len(), 1);
     for repeat in leads[0]["repeats"].as_array().unwrap() {
-        nanoda_only(repeat);
+        accepting_comparisons(repeat);
     }
     assert_eq!(
         summary.totals.verdicts,
         BTreeMap::from([
-            ("official=Accepted/nanoda=Accepted".into(), 1),
-            ("official=Rejected/nanoda=Accepted".into(), 1),
+            (
+                "official=Accepted/con-ron=Accepted/nightly=Accepted/paranoid=Accepted".into(),
+                1
+            ),
+            (
+                "official=Rejected/con-ron=Rejected/nightly=Accepted/paranoid=Rejected".into(),
+                1
+            ),
         ])
     );
 }
@@ -1114,23 +1175,24 @@ fn an_admitted_mutant_is_compared_like_its_parent() {
     assert_eq!(Some(&log[1].parent), log[0].mutant.as_ref());
     for attempt in &log {
         let checked = attempt.checked.as_ref().unwrap();
-        assert!(checked.comparisons.keys().eq([&Comparison::Nanoda]));
+        assert!(
+            checked
+                .comparisons
+                .keys()
+                .eq(["con-ron", "nightly", "paranoid"])
+        );
     }
 }
 
 #[test]
-fn the_bundled_nanoda_is_rejected_before_calibration() {
+fn a_different_lean_version_stops_the_run_before_calibration() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
-    script(
-        &config.harness.comparisons[&Comparison::Nanoda],
-        r#"[ "$1" = --help ] || exit 3
-echo 'nanoda_bin 0.4.17'"#,
-    );
-
-    let error = fuzz::run(&config).unwrap_err().to_string();
-    assert!(error.contains("nanoda_bin 0.4.33"), "{error}");
-    assert!(error.contains("nanoda_bin 0.4.17"), "{error}");
+    lean(&config.harness.lean.join("bin"), "99.0.0", COMMIT);
+    let error = replay(&config, &[]).unwrap_err().to_string();
+    assert!(error.contains("is Lean 99.0.0"), "{error}");
+    assert!(error.contains("lean-toolchain names"), "{error}");
+    assert!(error.contains(pinned_version()), "{error}");
     assert!(!config.harness.output.exists());
 }
 
@@ -1139,7 +1201,7 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, true);
     script(
-        &root.path().join("bin/leanchecker"),
+        &config.harness.kernel.join("leanchecker"),
         &format!("{PROFILE}\necho 'Lean default kernel accepts the solution'"),
     );
     let error = replay(&config, &[]).unwrap_err().to_string();
@@ -1147,17 +1209,25 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
     let report = output(&config, "calibration.json");
     assert_eq!(report["controls"].as_array().unwrap().len(), 2);
     assert_eq!(report["seeds"], json!([]));
-    assert_eq!(
-        config
-            .harness
-            .output
-            .join("inputs")
-            .read_dir()
-            .unwrap()
-            .count(),
-        0
-    );
+    let inputs = config.harness.output.join("inputs");
+    assert_eq!(inputs.read_dir().unwrap().count(), 0);
     assert!(!config.harness.output.join("attempts.jsonl").exists());
+}
+
+#[test]
+fn a_panic_does_not_count_as_refusing_a_control() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, true);
+    fail_on_check(
+        &config.harness.lean.join("bin/con-ron"),
+        1,
+        r#"echo "thread 'check-0' (7) panicked at src/lib.rs:1:2:" >&2; exit 101"#,
+    );
+    let error = replay(&config, &[]).unwrap_err().to_string();
+    assert!(error.contains("oracle control"), "{error}");
+    let control = &output(&config, "calibration.json")["controls"][0]["checked"];
+    assert_eq!(control["comparisons"]["con-ron"]["verdict"], "panic");
+    assert_eq!(control["comparisons"]["paranoid"]["verdict"], "rejected");
 }
 
 #[test]
@@ -1222,7 +1292,7 @@ fn a_source_error_stops_before_any_model_request() {
 fn a_failed_inspection_keeps_the_checked_seed_in_the_calibration_log() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    let table = root.path().join("bin/lean.json");
+    let table = config.harness.lean.join("bin/lean.json");
     let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
     exports["def seed0 : Type := Prop\n"]["inspect"] = json!({"error": "no sites"});
     fs::write(&table, serde_json::to_vec(&exports).unwrap()).unwrap();

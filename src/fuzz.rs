@@ -10,7 +10,7 @@ pub use sites::{SiteCheck, SiteCheckConfig, check_sites};
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     fmt::Display,
     fs,
     path::{Path, PathBuf},
@@ -23,13 +23,13 @@ use serde::{Serialize, Serializer};
 
 use crate::{
     Result,
-    checkers::{Checked, Checkers, Comparison, Verdict},
+    checkers::{Checked, Checkers, Verdict},
     lean::{Export, Parents},
 };
 
-/// The seeds, controls, checkers and run directory that every command
-/// calibrates. The run directory is implicit and the tool paths are recorded
-/// with the corresponding binary hashes.
+/// The seeds, controls, toolchain and run directory that every command
+/// calibrates. The run directory is implicit and the programs are recorded
+/// with their hashes.
 #[derive(Clone, Serialize)]
 pub struct Harness {
     /// Lean source file, directory or manifest of candidates.
@@ -38,15 +38,15 @@ pub struct Harness {
     pub group: String,
     /// Independent Lean sources whose exports every checker must refuse.
     pub controls: PathBuf,
-    /// `lean` from a `KERNEL_COVERAGE` build; see [`crate::checkers::LEAN_REVISION`].
+    /// Directory of the Lean release that `lean-toolchain` names.
     #[serde(skip)]
     pub lean: PathBuf,
-    /// Executables to compare with the official kernel.
+    /// Directory of a newer Lean release to compare its kernel.
     #[serde(skip)]
-    pub comparisons: BTreeMap<Comparison, PathBuf>,
-    /// Directory of the LLVM tools matching the Clang that built Lean.
+    pub nightly: Option<PathBuf>,
+    /// Directory of the instrumented kernel from `scripts/build_kernel.py`.
     #[serde(skip)]
-    pub llvm: PathBuf,
+    pub kernel: PathBuf,
     /// A new directory for the run.
     #[serde(skip)]
     pub output: PathBuf,
@@ -81,7 +81,7 @@ struct AdmittedSeed {
 
 /// The comparison checkers that accepted each corpus entry, by SHA-256: the
 /// ones that check the entry's mutants.
-type Compared = HashMap<String, BTreeSet<Comparison>>;
+type Compared = HashMap<String, BTreeSet<String>>;
 
 /// Runs the configured checkers on each input.
 struct Kernels {

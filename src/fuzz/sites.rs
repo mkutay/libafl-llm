@@ -32,7 +32,7 @@ pub struct SiteCheck {
     pub round_trips: BTreeMap<Disposition, usize>,
     pub wrappers_sampled: usize,
     pub wrappers: BTreeMap<Disposition, usize>,
-    pub verdicts: BTreeMap<&'static str, BTreeMap<Verdict, usize>>,
+    pub verdicts: BTreeMap<String, BTreeMap<Verdict, usize>>,
     pub leads: usize,
     pub seconds: f64,
 }
@@ -65,7 +65,7 @@ impl SiteCheck {
                 require_checker_setup(checked, "while checking a site wrapper")?;
                 self.leads += usize::from(checked.lead());
                 for (name, verdict) in checked.verdicts() {
-                    let counts = self.verdicts.entry(name).or_default();
+                    let counts = self.verdicts.entry(name.to_owned()).or_default();
                     *counts.entry(verdict).or_default() += 1;
                 }
             }
@@ -146,11 +146,13 @@ pub fn check_sites(config: &SiteCheckConfig) -> Result<SiteCheck> {
     } = setup(config, &config.harness, None)?;
     let output = &config.harness.output;
     let mut log = fs::File::create(output.join("sites.jsonl"))?;
-    let checkers = std::iter::once("official")
-        .chain(config.harness.comparisons.keys().map(|kind| kind.name()));
     let mut totals = SiteCheck {
         admitted_seeds: seeds.len(),
-        verdicts: checkers.map(|name| (name, BTreeMap::new())).collect(),
+        verdicts: kernels
+            .checkers
+            .names()
+            .map(|name| (name.to_owned(), BTreeMap::new()))
+            .collect(),
         ..SiteCheck::default()
     };
     for AdmittedSeed { name, export } in seeds {

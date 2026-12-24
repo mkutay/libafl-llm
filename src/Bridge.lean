@@ -70,7 +70,7 @@ def Program.siteScope (p : Program) (info : ConstantInfo) : IO (Environment × C
   p.scope (p.boundary info) types
 
 /-- Whether the export starts from the local constant `info`: it is neither unsafe
-nor partial, which Nanoda and con-leche decline, and its name without any private
+nor partial, which con-leche and con-ron decline, and its name without any private
 prefix is not internal. Lean generates internal declarations for its own use, such
 as `_sunfold` and macro rules, which can use much of the `Lean` library; the export
 holds them only if a root uses them. -/
@@ -91,7 +91,7 @@ structure Source where
 
 -- Cache only the state before the first command. Even files with the same
 -- declarations must elaborate independently, with their own import headers.
-abbrev Headers := IO.Ref (Std.HashMap (Bool × Array Import) Environment)
+abbrev Headers := IO.Ref (Std.HashMap (Array Import) Environment)
 
 def checkMessages (messages : MessageLog) : IO Unit := do
   if messages.hasErrors then
@@ -125,16 +125,18 @@ def load (headers : Headers) (src : Source) : IO Program := do
   let ctx := Parser.mkInputContext src.text (src.name ++ ".lean")
   let (header, parser, messages) ← Parser.parseHeader ctx
   checkMessages messages
-  let key := (HeaderSyntax.isModule header, HeaderSyntax.imports header)
+  let imports := HeaderSyntax.imports header
   let opts := ({} : Options).setBool `Elab.async false
-  let base ← match (← headers.get)[key]? with
+  let base ← match (← headers.get)[imports]? with
     | some env => pure env
     | none => do
       -- Lean resets this flag after each import. All headers load serially.
       unsafe enableInitializersExecution
-      let (env, msgs) ← processHeader header opts messages ctx (mainModule := `Seed)
+      -- A file that starts with `module` would import theorems without their proofs.
+      let (env, msgs) ← processHeaderCore 0 imports (isModule := false) opts messages ctx
+        (mainModule := `Seed)
       checkMessages msgs
-      headers.modify (·.insert key env)
+      headers.modify (·.insert imports env)
       pure env
   let initial := Command.mkState base {} opts
   let state ← IO.processCommandsIncrementally ctx parser initial none
@@ -455,33 +457,63 @@ def recursors (env : Kernel.Environment) (all : List Name) : Array Name :=
     | _ => names
   names.qsort Name.lt
 
-/-- `env` with `changed` in place of a type or constructor of the inductive block
-`all`, and with the recursors that the kernel generates for the edited block, as
-`Lean.Replay` does when it checks the export. A recursor that the edited block
-no longer has stays, since later declarations may use it. If the kernel rejects
-the block, its old recursors stay and the checkers report the rejection. Also
-returns the recursors that the edited block adds. -/
-def regenerate (env : Kernel.Environment) (all : List Name) (changed : ConstantInfo) :
-    IO (Kernel.Environment × Array Name) := do
-  let env := env.add changed
+/-- The inductive block `all` as declared to the kernel, and its first type. -/
+def block (env : Kernel.Environment) (all : List Name) :
+    IO (InductiveVal × List InductiveType) := do
   let find (n : Name) : IO ConstantInfo := do
     let some c := env.find? n | throw (IO.userError s!"missing {n}")
     return c
-  let some first := all.head? | throw (IO.userError "empty inductive block")
-  let .inductInfo block ← find first | throw (IO.userError s!"{first} is not an inductive type")
-  let mut types := []
-  for t in all.reverse do
+  let vals ← all.mapM fun t => do
     let .inductInfo v ← find t | throw (IO.userError s!"{t} is not an inductive type")
-    let ctors ← v.ctors.mapM fun c => return ({name := c, type := (← find c).type} : Constructor)
-    types := ({name := t, type := v.type, ctors} : InductiveType) :: types
+    return v
+  let first :: _ := vals | throw (IO.userError "empty inductive block")
+  let types ← vals.mapM fun v => do
+    let ctors ← v.ctors.mapM fun c => return {name := c, type := (← find c).type}
+    return {name := v.name, type := v.type, ctors, isImpredicative := v.isImpredicative
+            isK := v.isK, hasProjections := v.hasProjections, hasEta := v.hasEta
+            hasLargeElim := v.hasLargeElim}
+  return (first, types)
+
+/-- `types` with the flags that the `inductive` command gives them. They claim
+features, such as structure eta, that the kernel checks each type may have. -/
+def inferFlags (numParams : Nat) (types : List InductiveType) :
+    TermElabM (List InductiveType) :=
+  withLocalDeclsD (types.toArray.map fun t => (t.name, fun _ => pure t.type)) fun block => do
+    -- Lean infers flags while the types of the block are still local variables.
+    let abstracted (e : Expr) := e.replace fun
+      | .const n _ => (types.findIdx? (·.name == n)).map (block[·]!)
+      | _ => none
+    let plain := types.map fun t => {
+      name := t.name, type := t.type
+      ctors := t.ctors.map fun c => {c with type := abstracted c.type}
+      isImpredicative := false, isK := false, hasProjections := false, hasEta := false
+      hasLargeElim := false}
+    let flagged ← Command.inferInductiveFlags numParams block plain
+    return flagged.zipWith (fun f t => {f with ctors := t.ctors}) types
+
+def setFlags (env : Kernel.Environment) (t : InductiveType) : Kernel.Environment :=
+  match env.find? t.name with
+  | some (.inductInfo v) => env.add <| .inductInfo {v with
+      isImpredicative := t.isImpredicative, isK := t.isK, hasProjections := t.hasProjections
+      hasEta := t.hasEta, hasLargeElim := t.hasLargeElim}
+  | _ => env
+
+/-- `env` with the recursors that the kernel generates for the block `all`, as
+`Lean.Replay` does when it checks the export. A recursor that the edited block no
+longer has stays, since later declarations may use it. If the kernel rejects the
+block, its old recursors stay and the checkers report the rejection. Also returns
+the recursors that the edited block adds. -/
+def regenerate (env : Kernel.Environment) (all : List Name) :
+    IO (Kernel.Environment × Array Name) := do
+  let (first, types) ← block env all
   let old := recursors env all
   let members := all ++ types.flatMap (·.ctors.map (·.name)) ++ old.toList
   let cleared := members.foldl (init := env) fun e n =>
     {e with constants := {e.constants with map₂ := e.constants.map₂.erase n}}
-  let decl := Declaration.inductDecl block.levelParams block.numParams types block.isUnsafe
+  let decl := Declaration.inductDecl first.levelParams first.numParams types first.isUnsafe
   let .ok regenerated := cleared.addDeclCore 0 0 decl none | return (env, #[])
   let new := recursors regenerated all
-  let kept ← (old.filter (!new.contains ·)).mapM find
+  let kept := (old.filter (!new.contains ·)).filterMap env.find?
   return (kept.foldl Kernel.Environment.add regenerated, new.filter (!old.contains ·))
 
 structure Edit where
@@ -494,7 +526,7 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let n := change.site.declaration
   let some info := p.target? n | throw (IO.userError "missing target")
   let some (root, setRoot) := rootOf? info change.site.root | throw (IO.userError "missing root")
-  let block := p.block? info
+  let block? := p.block? info
   let (siteEnv, scope) ← p.siteScope info
   let (result, replyEnv) ← runTerm siteEnv scope n info.levelParams
     (replace change.site change.reply root)
@@ -513,7 +545,7 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
     -- An auxiliary axiom, such as the one that `native_decide` adds, states the
     -- reply's claim without a proof for the kernel to check.
     if declaration matches .axiomInfo _ then return .error (.invalid "auxiliary axiom")
-    if block.any (·.any declaration.getUsedConstantsAsSet.contains) then
+    if block?.any (·.any declaration.getUsedConstantsAsSet.contains) then
       return .error (.outOfScope "auxiliary declaration uses its own inductive block")
     env := env.add declaration
     added := added.push aux.name
@@ -521,9 +553,18 @@ def edit (p : Program) (change : Edit) : IO (Except Refusal Program) := do
   let locals := p.locals[:index].toArray ++ added ++ p.locals[index:].toArray
   let start ← p.start n
   let starts := added.foldl (·.insert · start) p.starts
-  let changed := setRoot replacement
-  let some all := block | return .ok {p with env := env.add changed, locals, starts}
-  let (regenerated, fresh) ← regenerate env all changed
+  env := env.add (setRoot replacement)
+  let some all := block? | return .ok {p with env, locals, starts}
+  -- The flags of an ordinary `inductive` command follow the edit. Flags that the
+  -- source states itself, with `Lean.addDecl`, stay, and so do those of a block that
+  -- is too broken to infer them for.
+  let flagged? (env : Kernel.Environment) : IO (Option (List InductiveType)) := do
+    let (first, types) ← block env all
+    try some <$> Prod.fst <$> runTerm siteEnv scope n info.levelParams (inferFlags first.numParams types)
+    catch _ => return none
+  if (← flagged? p.env) == some (← block p.env all).2 then
+    env := ((← flagged? env).getD []).foldl setFlags env
+  let (regenerated, fresh) ← regenerate env all
   -- New recursors follow the rest of the block.
   let inBlock (m : Name) : Bool := match regenerated.find? m with
     | some (.inductInfo v) => v.all == all

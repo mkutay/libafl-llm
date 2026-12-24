@@ -9,7 +9,6 @@ use clap::{ArgAction, Args, CommandFactory, Parser, builder::ArgPredicate};
 use libafl_llm::{
     Result,
     arms::{Arm, Intent},
-    checkers::Comparison,
     fuzz::{self, Config, Harness, SiteCheckConfig},
     mutator::Disposition,
     ollama::Sampling,
@@ -83,18 +82,31 @@ struct CheckSitesArgs {
 
 #[derive(Args)]
 struct HarnessArgs {
-    /// Lean executable from a KERNEL_COVERAGE build.
-    #[arg(long, value_name = "PATH")]
+    /// Directory of the Lean release that lean-toolchain names.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "LIBAFL_LLM_LEAN",
+        hide_env_values = true
+    )]
     lean: PathBuf,
-    /// nanoda_bin 0.4.33 at revision 7aa17cf.
-    #[arg(long, value_name = "PATH")]
-    nanoda: PathBuf,
-    /// con-leche at revision b46cb0e, run with --verified --jobs=1.
-    #[arg(long, value_name = "PATH")]
-    con_leche: PathBuf,
-    /// Directory of llvm-profdata and llvm-cov matching the Clang that built Lean.
-    #[arg(long, value_name = "DIR")]
-    llvm: PathBuf,
+    /// Directory of a newer Lean release, such as a nightly, whose kernel joins the comparison.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "LIBAFL_LLM_NIGHTLY",
+        hide_env_values = true
+    )]
+    nightly: Option<PathBuf>,
+    /// Directory of the instrumented kernel that scripts/build_kernel.py builds.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "LIBAFL_LLM_KERNEL",
+        hide_env_values = true,
+        default_value = "target/kernel"
+    )]
+    kernel: PathBuf,
     /// New directory for the run.
     #[arg(long, value_name = "NEW_DIR")]
     output: PathBuf,
@@ -128,12 +140,8 @@ impl HarnessArgs {
             group: self.group,
             controls: self.controls,
             lean: self.lean,
-            comparisons: [
-                (Comparison::Nanoda, self.nanoda),
-                (Comparison::ConLeche, self.con_leche),
-            ]
-            .into(),
-            llvm: self.llvm,
+            nightly: self.nightly,
+            kernel: self.kernel,
             output: self.output,
             checker_timeout: Duration::from_millis(self.timeout_ms),
             worker_timeout: Duration::from_millis(self.worker_timeout_ms),
@@ -210,7 +218,7 @@ mod tests {
     use super::*;
 
     fn parse(command: &str, options: &[&str]) -> Cli {
-        let required = "--lean lean --nanoda nanoda --con-leche con-leche --llvm llvm --output out";
+        let required = "--lean lean --output out";
         let argv = ["libafl-llm", command]
             .into_iter()
             .chain(required.split_whitespace())

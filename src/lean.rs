@@ -1,7 +1,7 @@
 //! The persistent Lean frontend owns the expressions and their scopes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -14,10 +14,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::{Result, canonical, checkers::Binary, process, seed::Source, sha256};
+use crate::{Result, canonical, process, seed::Source, sha256, toolchain::Binary};
 
 const SOURCE: &str = include_str!("Bridge.lean");
 const MAIN: &str = "import Bridge\ndef main : IO Unit := Bridge.run\n";
+/// The worker's stack in KB. The deepest seed terms overflow 192 MB.
+const STACK: &str = "524288";
 
 /// A path from a declaration's type or value to one occurrence.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -106,7 +108,8 @@ struct Worker {
 impl Worker {
     fn start(lean: &Path, env: &[(&str, &str)], dir: &Path) -> Result<Self> {
         let mut child = Command::new(lean)
-            .args(["-s", "131072", "--run", "Main.lean"])
+            .args(["-s", STACK, "--run", "Main.lean"])
+            .env_clear()
             .envs(env.iter().copied())
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -170,26 +173,27 @@ pub struct Frontend {
     recipes: HashMap<String, Recipe>,
     loaded: HashSet<String>,
     pending: Option<Recipe>,
-    lean: PathBuf,
+    release: PathBuf,
     dir: TempDir,
     timeout: Duration,
 }
 
 impl Frontend {
-    pub fn new(lean: &Path, timeout: Duration) -> Result<Self> {
+    /// Compiles the worker with the Lean release in `release`.
+    pub fn new(release: &Path, timeout: Duration) -> Result<Self> {
         let this = Self {
             worker: None,
             recipes: HashMap::new(),
             loaded: HashSet::new(),
             pending: None,
-            lean: canonical(lean)?,
+            release: canonical(release)?,
             dir: tempfile::tempdir()?,
             timeout,
         };
         fs::write(this.dir.path().join("Bridge.lean"), SOURCE)?;
         fs::write(this.dir.path().join("Main.lean"), MAIN)?;
         let run = process::run(
-            &this.lean,
+            &this.lean(),
             &["-o", "Bridge.olean", "Bridge.lean"],
             &this.env()?,
             this.dir.path(),
@@ -207,29 +211,26 @@ impl Frontend {
 
     pub(crate) fn describe(&self) -> Result<serde_json::Value> {
         Ok(serde_json::json!({
-            "binary": Binary::of(&self.lean)?,
+            "binary": Binary::of(&self.lean())?,
+            "env": BTreeMap::from(self.env()?),
             "source_sha256": sha256(SOURCE.as_bytes()),
             "timeout_ms": self.timeout.as_millis(),
         }))
     }
 
-    fn env(&self) -> Result<[(&str, &str); 3]> {
-        let root = self
-            .lean
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::to_str)
-            .ok_or("expected a UTF-8 path to bin/lean")?;
-        Ok([
-            ("LEAN_SYSROOT", root),
-            ("LEAN_PATH", "."),
-            ("LLVM_PROFILE_FILE", "/dev/null"),
-        ])
+    fn lean(&self) -> PathBuf {
+        self.release.join("bin/lean")
+    }
+
+    /// Where Lean finds its own modules and the compiled worker.
+    fn env(&self) -> Result<[(&str, &str); 2]> {
+        let release = self.release.to_str().ok_or("non-UTF-8 path to Lean")?;
+        Ok([("LEAN_SYSROOT", release), ("LEAN_PATH", ".")])
     }
 
     fn query(&mut self, query: impl Serialize) -> Result<Answer> {
         if self.worker.is_none() {
-            self.worker = Some(Worker::start(&self.lean, &self.env()?, self.dir.path())?);
+            self.worker = Some(Worker::start(&self.lean(), &self.env()?, self.dir.path())?);
         }
         match self.worker.as_ref().unwrap().exchange(query, self.timeout) {
             Ok(Answer::Error(error)) => Err(error.into()),
@@ -362,17 +363,19 @@ mod tests {
 
     use super::*;
 
-    fn stub(body: &str) -> (TempDir, PathBuf) {
-        let tools = tempfile::tempdir().unwrap();
-        let lean = tools.path().join("lean");
+    /// A release whose `bin/lean` is the script `body`.
+    fn release(body: &str) -> TempDir {
+        let release = tempfile::tempdir().unwrap();
+        let lean = release.path().join("bin/lean");
+        fs::create_dir(release.path().join("bin")).unwrap();
         fs::write(&lean, body).unwrap();
         fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
-        (tools, lean)
+        release
     }
 
     #[test]
     fn timed_out_worker_is_reaped_before_another_query() {
-        let (_tools, lean) = stub(
+        let release = release(
             r#"#!/bin/sh
 if [ "$1" = -o ]; then exit 0; fi
 read -r request
@@ -383,7 +386,7 @@ fi
 echo '{"sites":{"targets":0,"sites":0,"eligible":[]}}'
 "#,
         );
-        let mut frontend = Frontend::new(&lean, Duration::from_secs(3)).unwrap();
+        let mut frontend = Frontend::new(release.path(), Duration::from_secs(3)).unwrap();
         frontend.timeout = Duration::from_millis(500);
         let err = frontend.query(Query::Inspect(())).err().unwrap();
         assert!(err.to_string().contains("timed out"), "{err}");
@@ -431,8 +434,8 @@ for line in sys.stdin:
 
     #[test]
     fn a_restarted_worker_replays_and_verifies_the_parents_of_an_edit() {
-        let (_tools, lean) = stub(REPLAYING);
-        let mut frontend = Frontend::new(&lean, Duration::from_secs(5)).unwrap();
+        let release = release(REPLAYING);
+        let mut frontend = Frontend::new(release.path(), Duration::from_secs(5)).unwrap();
         let source = Source {
             name: "a".into(),
             text: "def a := 1".into(),

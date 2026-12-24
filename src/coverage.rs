@@ -12,7 +12,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, canonical, checkers::Binary, process};
+use crate::{
+    Result, process,
+    toolchain::{Binary, Kernel},
+};
 
 /// The checker's `LLVM_PROFILE_FILE`.
 pub const PROFILE: &str = "official.profraw";
@@ -33,53 +36,34 @@ pub struct Coverage {
     pub complete: bool,
 }
 
-/// Exclude exception handling from checking coverage. The `lean_add_decl`
-/// wrapper also contains the instrumentation that flushes rejected profiles.
+/// Whether a region only builds or catches a kernel exception, which is not
+/// checking.
 pub fn reports(region: &Region) -> bool {
-    region.0 == "kernel_exception.h"
-        || region.1.contains("exception")
-        || region.1 == "lean_add_decl"
+    region.0 == "kernel_exception.h" || region.1.contains("exception")
 }
 
-/// The coverage tools and the instrumented kernel library.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Tools {
-    pub llvm_profdata: PathBuf,
-    pub llvm_cov: PathBuf,
-    pub llvm_profdata_sha256: String,
-    pub llvm_cov_sha256: String,
-    pub library: Binary,
-}
-
-/// Converts the official checker's profiles with `llvm-profdata` and `llvm-cov`.
+/// Converts the official checker's profiles, as a run records it.
+#[derive(Serialize)]
 pub struct Profiler {
-    profdata: PathBuf,
-    cov: PathBuf,
-    library: PathBuf,
+    llvm_profdata: Binary,
+    llvm_cov: Binary,
+    kernel: Kernel,
+    /// The instrumented checker, whose code maps counters to regions.
+    #[serde(skip)]
+    checker: PathBuf,
+    #[serde(skip)]
     catalog: OnceCell<Vec<Region>>,
 }
 
 impl Profiler {
-    /// Uses the LLVM tools in `llvm` on the instrumented kernel `library`.
-    pub fn new(llvm: &Path, library: &Path) -> Result<Self> {
+    /// Uses the checker and the LLVM tools of the instrumented `kernel`.
+    pub fn new(kernel: &Kernel) -> Result<Self> {
         Ok(Self {
-            profdata: canonical(&llvm.join("llvm-profdata"))?,
-            cov: canonical(&llvm.join("llvm-cov"))?,
-            library: canonical(library)?,
+            llvm_profdata: Binary::of(&kernel.program("llvm-profdata"))?,
+            llvm_cov: Binary::of(&kernel.program("llvm-cov"))?,
+            checker: kernel.program("leanchecker"),
+            kernel: kernel.clone(),
             catalog: OnceCell::new(),
-        })
-    }
-
-    /// The tools and the kernel library, as a run records them.
-    pub fn describe(&self) -> Result<Tools> {
-        let profdata = Binary::of(&self.profdata)?;
-        let cov = Binary::of(&self.cov)?;
-        Ok(Tools {
-            llvm_profdata: profdata.path,
-            llvm_cov: cov.path,
-            llvm_profdata_sha256: profdata.sha256,
-            llvm_cov_sha256: cov.sha256,
-            library: Binary::of(&self.library)?,
         })
     }
 
@@ -101,20 +85,15 @@ impl Profiler {
     pub fn read(&self, dir: &Path, complete: bool) -> Result<Option<Coverage>> {
         if !dir.join(PROFILE).exists() {
             if complete {
-                return Err("the official checker wrote no coverage profile; \
-                            it must come from a KERNEL_COVERAGE build"
-                    .into());
+                return Err("the official checker wrote no coverage profile".into());
             }
             return Ok(None);
         }
-        tool(
-            &self.profdata,
-            &["merge", "-sparse", PROFILE, "-o", INDEXED],
-            dir,
-        )?;
-        let library = self.library.to_str().ok_or("non-UTF-8 library path")?;
+        let merge = ["merge", "-sparse", PROFILE, "-o", INDEXED];
+        tool(&self.llvm_profdata.path, &merge, dir)?;
+        let checker = self.checker.to_str().ok_or("non-UTF-8 checker path")?;
         let profile = format!("-instr-profile={INDEXED}");
-        let export = tool(&self.cov, &["export", library, &profile], dir)?;
+        let export = tool(&self.llvm_cov.path, &["export", checker, &profile], dir)?;
         fs::remove_file(dir.join(PROFILE))?;
         fs::remove_file(dir.join(INDEXED))?;
 
@@ -143,7 +122,7 @@ impl Profiler {
 }
 
 /// Runs an LLVM tool and returns its output. Any diagnostic, such as a
-/// profile that does not match the library, is an error.
+/// profile that does not match the checker, is an error.
 fn tool(program: &Path, args: &[&str], dir: &Path) -> Result<String> {
     let run = process::run(program, args, &[], dir, TOOL_TIMEOUT)?;
     if run.exit_code != Some(0) || !run.stderr.trim().is_empty() {
@@ -188,9 +167,9 @@ fn decode(export: &str) -> Result<BTreeMap<Region, u64>> {
                 .ok()
                 .and_then(|file| function.filenames.get(file))
                 .ok_or("llvm-cov region names no file")?;
-            let (_, path) = path.rsplit_once("/kernel/").ok_or_else(|| {
-                format!("{path} is outside the kernel; build Lean with KERNEL_COVERAGE")
-            })?;
+            let (_, path) = path
+                .rsplit_once("/kernel/")
+                .ok_or_else(|| format!("{path} is outside the kernel"))?;
             let span = [line, column, end_line, end_column];
             let region = (path.to_owned(), function.name.clone(), span);
             let total = counts.entry(region).or_insert(0u64);
@@ -228,7 +207,6 @@ mod tests {
             "type_checker.cpp",
             "catch_kernel_exceptions"
         )));
-        assert!(reports(&region("environment.cpp", "lean_add_decl")));
         assert!(!reports(&region("type_checker.cpp", "whnf_core")));
     }
 
@@ -260,31 +238,19 @@ mod tests {
     /// Stub tools: `llvm-profdata` copies the raw profile and `llvm-cov`
     /// prints it, so a raw profile is an export.
     fn profiler(root: &Path) -> Profiler {
-        let llvm = root.join("llvm");
-        fs::create_dir(&llvm).unwrap();
+        let kernel = root.join("kernel");
+        fs::create_dir(&kernel).unwrap();
         for (tool, body) in [
             ("llvm-profdata", r#"cp "$3" "$5""#),
             ("llvm-cov", r#"cat "${3#-instr-profile=}""#),
         ] {
-            let path = llvm.join(tool);
+            let path = kernel.join(tool);
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        fs::write(root.join("library"), "").unwrap();
-        Profiler::new(&llvm, &root.join("library")).unwrap()
-    }
-
-    #[test]
-    fn tool_metadata_requires_both_llvm_hashes() {
-        let root = tempfile::tempdir().unwrap();
-        let tools = profiler(root.path()).describe().unwrap();
-        let record = serde_json::to_value(tools).unwrap();
-        serde_json::from_value::<Tools>(record.clone()).unwrap();
-        for hash in ["llvm_profdata_sha256", "llvm_cov_sha256"] {
-            let mut incomplete = record.clone();
-            incomplete.as_object_mut().unwrap().remove(hash);
-            assert!(serde_json::from_value::<Tools>(incomplete).is_err());
-        }
+        let record = json!({"commit": "c0ffee", "clang": "18", "flags": []});
+        fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
+        Profiler::new(&Kernel::open(&kernel).unwrap()).unwrap()
     }
 
     #[test]

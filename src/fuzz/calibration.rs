@@ -15,10 +15,11 @@ use super::{AdmittedSeed, Compared, Harness, Kernels, Setup, require_checker_set
 use crate::{
     Result,
     checkers::{Checkers, Verdict},
-    coverage::Tools,
+    coverage::Profiler,
     lean::{Frontend, Parents},
     seed::{self, Source},
     sha256,
+    toolchain::Toolchain,
 };
 
 #[derive(Serialize)]
@@ -32,7 +33,7 @@ struct RunRecord<'a, C> {
     model_digest: Option<&'a str>,
     frontend: Value,
     checkers: &'a Checkers,
-    coverage: Tools,
+    coverage: &'a Profiler,
     version: &'static str,
 }
 
@@ -44,28 +45,24 @@ pub(super) fn setup(
 ) -> Result<Setup> {
     let candidates = seed::load(&harness.seeds, &harness.group)?;
     let controls = seed::load(&harness.controls, "")?;
-    let checkers = Checkers::new(
-        &harness.lean,
-        &harness.comparisons,
-        &harness.llvm,
-        harness.checker_timeout,
-    )?;
+    let toolchain = Toolchain::open(&harness.lean, harness.nightly.as_deref(), &harness.kernel)?;
+    let checkers = Checkers::new(&toolchain, harness.checker_timeout)?;
     let model_digest = digest.map(|read| read()).transpose()?;
 
     let mut parents = Parents {
-        frontend: Frontend::new(&harness.lean, harness.worker_timeout)?,
+        frontend: Frontend::new(&toolchain.lean.directory, harness.worker_timeout)?,
         entries: Default::default(),
     };
     let output = &harness.output;
     let record = RunRecord {
-        schema_version: 4,
+        schema_version: 5,
         config,
         seed_revision: candidates.revision.as_deref(),
         control_revision: controls.revision.as_deref(),
         model_digest: model_digest.as_deref(),
         frontend: parents.frontend.describe()?,
         checkers: &checkers,
-        coverage: checkers.profiler.describe()?,
+        coverage: &checkers.profiler,
         version: env!("CARGO_PKG_VERSION"),
     };
     create_run_dir(output)?;
@@ -158,9 +155,7 @@ fn validate_checkers(
             let checked = checkers.check(&export.bytes, work, &all)?;
             row["checked"] = json!(checked);
             require_checker_setup(&checked, format_args!("on control {}", fixture.name))?;
-            sound &= checked
-                .verdicts()
-                .all(|(_, v)| matches!(v, Verdict::Rejected | Verdict::Panic));
+            sound &= checked.verdicts().all(|(_, v)| v == Verdict::Rejected);
             Ok(export)
         })?;
         // A valid header followed by a broken row must be a parse error everywhere.

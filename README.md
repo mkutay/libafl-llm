@@ -15,10 +15,10 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 
 ## How it works
 
-1. **Load and check the seeds.** A persistent Lean worker elaborates each seed file and exports its declarations with their dependencies. Negative controls and a malformed export test the checkers first. A seed joins the corpus if the official kernel accepts it and it has at least one site; Nanoda and con-leche may decline it.
+1. **Load and check the seeds.** A persistent Lean worker elaborates each seed file and exports its declarations with their dependencies. Negative controls and a malformed export test the checkers first. A seed joins the corpus if the official kernel accepts it and it has at least one site; the other checkers may decline it.
 2. **Choose a site.** A site is a subterm whose type Lean knows, in the type or value of a declaration that the file defines. We keep only the sites that Lean prints and reads back unchanged. Requests take the corpus entries in turn and draw one of the entry's declarations, then one of its sites, uniformly. With a fixed corpus and the same `--seed`, both arms get the same visits.
 3. **Ask and apply.** The model sees a Lean example with the edit goal in a comment, then returns one term. The worker elaborates it with everything in scope where the edited declaration starts, but without giving Lean the expected type, so near misses still reach the kernel. Invalid, out-of-scope, unchanged and duplicate replies are recorded but not checked. The worker then replaces the subterm in place and copies only the path to it, so other uses of shared terms stay unchanged.
-4. **Check and record.** The official kernel, and Nanoda and con-leche if they accepted the parent, check identical bytes. The edited declaration keeps its place, so every later declaration is checked against it too. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. Disagreements, timeouts, signals, parse panics and unexplained outcomes become leads, which we check twice more.
+4. **Check and record.** The official kernel, and every other checker that accepted the parent, check identical bytes. The others are con-leche, its Rust sibling con-ron, the official kernel with a hardened allocator and, if you have one, the kernel of a nightly. The edited declaration keeps its place, so every later declaration is checked against it too. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. Disagreements, timeouts, signals, panics and unexplained outcomes become leads, which we check twice more.
 
 ### What the model sees
 
@@ -64,21 +64,13 @@ A region is a span of C++ under `src/kernel/` in the Lean code.
 
 ## Setup
 
-Use Rust 1.93.1+ and Clang. From the directory containing `libafl-llm/`, build the [Lean 4.36.0 kernel](https://github.com/mkutay/lean4/blob/ecf6e526fbab154bce752432c3d71a80f757bacf/doc/make/index.md) with coverage and install Nanoda 0.4.33.
+Use Rust 1.93.1+, Python 3.12+ and Clang. Download [Lean 4.38.0-rc2](https://github.com/leanprover/lean4/releases/tag/v4.38.0-rc2), which includes the other checkers, and a [nightly](https://github.com/leanprover/lean4-nightly/releases) if you want to compare its kernel too. Then build the official kernel with coverage, which takes a few seconds.
 
 ```sh
-git clone --branch kernel-coverage https://github.com/mkutay/lean4 &&
-  git -C lean4 checkout --detach ecf6e526fbab154bce752432c3d71a80f757bacf &&
-  cmake -S lean4 --preset release -DKERNEL_COVERAGE=ON \
-    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ &&
-  cmake --build lean4/build/release --parallel 8
-
-cargo install --locked --git https://github.com/ammkrn/nanoda_lib \
-  --rev 7aa17cf6d5aca6a298db935f5a317076db2d1e25 \
-  --root nanoda --bin nanoda_bin nanoda_lib
+export LIBAFL_LLM_LEAN=~/lean-4.38.0-rc2-darwin_aarch64
+export LIBAFL_LLM_NIGHTLY=~/lean-4.39.0-nightly-2026-12-23-darwin_aarch64 # optional
+python3 scripts/build_kernel.py
 ```
-
-Use `bin/con-leche` from the Lean 4.36.0 release. If you use Elan, install the release with `elan toolchain install v4.36.0` and find the binary with `ELAN_TOOLCHAIN=v4.36.0 elan which con-leche`.
 
 Install Ollama, start `ollama serve`, and run `ollama pull gemma4:12b-it-q4_K_M`.
 
@@ -86,22 +78,15 @@ To run on a rented GPU instead, see [Cloud](#cloud).
 
 ## Run
 
-Run from `libafl-llm/` with your con-leche path and the LLVM tools that match the Clang used to build Lean.
+Run from `libafl-llm/`, with the variables above set.
 
 ```sh
-llvm_bin=$(llvm-config --bindir) # for linux
-llvm_bin=$(dirname "$(xcrun --find llvm-cov)") # for mac
-cargo run --release --locked -- fuzz --arm typed \
-  --lean ../lean4/build/release/stage1/bin/lean \
-  --nanoda ../nanoda/bin/nanoda_bin \
-  --con-leche ../lean-4.36.0-darwin_aarch64/bin/con-leche \
-  --llvm "$llvm_bin" \
-  --output runs/typed
+cargo run --release --locked -- fuzz --arm typed --output runs/typed
 ```
 
 For information on more config, run `cargo run -- fuzz --help`. By default we use the tutorials in [seeds.json](seeds/seeds.json); `--group` and `--seeds` choose others. Only use sources you trust, since Lean runs commands such as `run_cmd` while elaborating them.
 
-To check the Lean worker without Ollama, run `check-sites` with the options above except `--arm`. It reads every eligible site back and, by default, wraps one site per declaration and root in a `let` and checks the export (`--wrappers 0` skips this).
+To check the Lean worker without Ollama, run `check-sites` with the same options except `--arm`. It reads every eligible site back and, by default, wraps one site per declaration and root in a `let` and checks the export (`--wrappers 0` skips this).
 
 The directory provided in `--output` receives the recorded run if everything succeeds and any preliminary results on error. The analyse script is found in the `scripts` directory.
 
@@ -147,8 +132,8 @@ Storage bills from creation, the GPU while it runs and downloads by the GB; the 
 
 ## Limits
 
-- **Where edits can go.** We edit the types and values of the definitions, theorems, opaque constants, axioms, inductive types and constructors that a file declares, including private ones and generated ones such as `casesOn`, but not names that Lean keeps for internal use, such as `_sunfold` or macro rules. After an edit to an inductive type, the kernel regenerates its recursors, as the official checker does when it reads the export; if it rejects the edited block, the export keeps the old ones. Declarations that Lean derived from the block, such as `casesOn`, stay as they were, so they are checked against the edit. In each type and value we visit at most 2,048 subterms and keep at most 128 sites, and we skip terms over 1,200 bytes (600 for an expected type, 400 for a binder or dependency type). The `typed` prompt lists at most 12 constants.
+- **Where edits can go.** We edit the types and values of the definitions, theorems, opaque constants, axioms, inductive types and constructors that a file declares, including private ones and generated ones such as `casesOn`, but not names that Lean keeps for internal use, such as `_sunfold` or macro rules. After an edit to an inductive type, Lean infers the flags of its block again, such as `isK`, and the kernel regenerates its recursors, as the official checker does when it reads the export; if it rejects the edited block, the export keeps the old ones. Declarations that Lean derived from the block, such as `casesOn`, stay as they were, so they are checked against the edit. In each type and value we visit at most 2,048 subterms and keep at most 128 sites, and we skip terms over 1,200 bytes (600 for an expected type, 400 for a binder or dependency type). The `typed` prompt lists at most 12 constants.
 - **What Lean accepts.** Replies are ordinary Lean terms, notation and `match` included. They see the instances, notation, namespace and open declarations that Lean had at the start of the edited declaration's command, so an `open … in` or the namespace of a dotted name such as `def Foo.bar` does not apply. A reply is invalid if it leaves a `_` unsolved, uses `sorry`, adds an axiom (as `native_decide` does), fails to elaborate or runs out of heartbeats, and out of scope if it names an identifier, constant or universe that is not in scope.
-- **What coverage means.** We measure only the official kernel. Coverage includes kernel code reached while reading exports; a rejected run stops at the rejected declaration. Timed-out runs have no complete profile and do not count.
+- **What coverage means.** We measure only the official kernel, without two of its hash tables whose work depends on memory addresses. Coverage includes kernel code reached while reading exports; a rejected run stops at the rejected declaration. Timed-out runs have no complete profile and do not count.
 - **Process limits.** Checkers have a 30-second deadline by default (`--timeout-ms`), and the Lean worker 60 seconds for each request (`--worker-timeout-ms`); slower hosts need more for the largest `perf/` seeds. Output size and child processes are not bounded.
-- **How to read results.** Acceptance, rejection, setup or parse errors, unsupported input, panics, signals, timeouts and unknown outcomes are recorded separately. A lead does not prove a kernel bug, and agreement does not prove soundness. Lean 4.36.0 has a known universe-normalisation gap around `imax 1 (u+1)`, and con-leche treats theorem bodies as opaque. A `let` inside an inductive type splits the checkers: the official kernel rejects one around a constructor's return type or an occurrence of the block's types, where con-leche unfolds it and accepts, and con-leche rejects the official recursor rules when a recursive field's type contains one. Arena's expected labels apply only to the original programs, not their mutants.
+- **How to read results.** Acceptance, rejection, setup or parse errors, unsupported input, panics, signals, timeouts and unknown outcomes are recorded separately. A lead does not prove a kernel bug, and agreement does not prove soundness. Some disagreements are known: the official kernel rejects a `let` around the parameters of an inductive type, which con-leche and con-ron unfold and accept, and those two reject three seeds about universe levels. Arena's expected labels apply only to the original programs, not their mutants.

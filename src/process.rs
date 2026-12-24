@@ -34,9 +34,9 @@ pub struct Record {
     pub stderr: String,
 }
 
-/// Runs `program` in `directory` with extra environment variables, killing it
-/// after `timeout`. Output goes to temporary files, so a large output cannot
-/// block the child on a full pipe.
+/// Runs `program` in `directory` with only the given environment variables,
+/// killing it after `timeout`. Output goes to temporary files, so a large
+/// output cannot block the child on a full pipe.
 pub fn run(
     program: &Path,
     args: &[&str],
@@ -49,6 +49,7 @@ pub fn run(
     let mut command = Command::new(canonical(program)?);
     command
         .args(args)
+        .env_clear()
         .envs(env.iter().copied())
         .current_dir(canonical(directory)?)
         .stdin(Stdio::null())

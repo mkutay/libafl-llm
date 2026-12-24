@@ -16,6 +16,7 @@ pub mod ollama;
 mod process;
 pub mod seed;
 pub mod summary;
+pub mod toolchain;
 
 use std::{
     fs,
