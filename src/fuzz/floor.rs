@@ -11,9 +11,9 @@ use serde::Serialize;
 use super::{Kernels, require_checker_setup, write_json};
 use crate::{
     Result,
-    checkers::{Checked, Verdict},
+    checkers::Verdict,
     lean::{Frontend, Parents, Prepared, Site},
-    mutator::{Attempt, Disposition, edit},
+    mutator::{Attempt, Outcome, edit},
     sha256,
     summary::TrivialFloor,
 };
@@ -36,7 +36,6 @@ struct Floor<'a> {
     sites: Vec<FloorSite<'a>>,
 }
 
-/// The wrapper of one visited site, checked as a reply would be.
 #[derive(Serialize)]
 struct FloorSite<'a> {
     parent: &'a str,
@@ -45,14 +44,12 @@ struct FloorSite<'a> {
     wrapper: Wrapper,
 }
 
+/// The wrapper of one site, checked as a reply would be.
 #[derive(Serialize)]
 pub(super) struct Wrapper {
     reply: String,
-    pub(super) disposition: Disposition,
-    error: Option<String>,
-    /// The SHA-256 of the wrapped export, saved in `inputs/`.
-    mutant: Option<String>,
-    pub(super) checked: Option<Checked>,
+    #[serde(flatten)]
+    pub(super) outcome: Outcome,
 }
 
 impl Kernels {
@@ -64,27 +61,17 @@ impl Kernels {
         prepared: &Prepared,
     ) -> Result<Wrapper> {
         let reply = wrapper(&prepared.original);
-        match edit(frontend, parent, &prepared.site, &reply) {
-            Err((disposition, error)) => Ok(Wrapper {
-                reply,
-                disposition,
-                error,
-                mutant: None,
-                checked: None,
-            }),
+        let outcome = match edit(frontend, parent, &prepared.site, &reply) {
+            Err(outcome) => outcome,
             Ok(bytes) => {
-                let hash = sha256(&bytes);
-                fs::write(output.join("inputs").join(format!("{hash}.ndjson")), &bytes)?;
-                let checked = self.check(&bytes, parent)?;
-                Ok(Wrapper {
-                    reply,
-                    disposition: Disposition::Checked,
-                    error: None,
-                    mutant: Some(hash),
-                    checked: Some(checked),
-                })
+                let mutant = sha256(&bytes);
+                let path = output.join("inputs").join(format!("{mutant}.ndjson"));
+                fs::write(path, &bytes)?;
+                let checked = Box::new(self.check(&bytes, parent)?);
+                Outcome::Checked { mutant, checked }
             }
-        }
+        };
+        Ok(Wrapper { reply, outcome })
     }
 }
 
@@ -105,18 +92,18 @@ pub(super) fn trivial_floor(
     let mut incomplete_sites = 0;
     let mut visited = HashSet::new();
     let mut sites = Vec::new();
-    for attempt in attempts {
-        if !visited.insert((&attempt.parent, &attempt.site)) {
+    for Attempt { request, .. } in attempts {
+        if !visited.insert((&request.parent, &request.site)) {
             continue;
         }
         let prepared = parents
             .entries
-            .get(&attempt.parent)
-            .and_then(|targets| targets.iter().flatten().find(|p| p.site == attempt.site))
+            .get(&request.parent)
+            .and_then(|targets| targets.iter().flatten().find(|p| p.site == request.site))
             .ok_or("a visited site was not prepared")?;
         let wrapper =
-            executor.check_wrapper(&mut parents.frontend, output, &attempt.parent, prepared)?;
-        let settled = match &wrapper.checked {
+            executor.check_wrapper(&mut parents.frontend, output, &request.parent, prepared)?;
+        let settled = match wrapper.outcome.checked() {
             Some(checked) => {
                 require_checker_setup(checked, "while checking the trivial floor")?;
                 match (checked.official.verdict, &checked.coverage) {
@@ -131,8 +118,8 @@ pub(super) fn trivial_floor(
         };
         incomplete_sites += usize::from(!settled);
         sites.push(FloorSite {
-            parent: &attempt.parent,
-            site: &attempt.site,
+            parent: &request.parent,
+            site: &request.site,
             wrapper,
         });
     }

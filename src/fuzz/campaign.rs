@@ -39,7 +39,7 @@ use crate::{
     Result,
     arms::{Arm, Intent},
     checkers::{Checked, Verdict},
-    mutator::{Attempt, Journal, Local},
+    mutator::{Attempt, Journal, Local, Outcome},
     ollama::{Ollama, Reply, Sampling},
     sha256,
     summary::{Known, Lead, Summary},
@@ -237,17 +237,18 @@ fn recheck<'a>(
     leads: &mut Vec<Lead<'a>>,
 ) -> Result<()> {
     let mutant = sha256(bytes);
-    let attempt = attempts
+    let (request, checked) = attempts
         .iter()
-        .find(|attempt| attempt.mutant.as_deref() == Some(mutant.as_str()))
-        .ok_or("a lead has no attempt")?;
-    let checked = attempt
-        .checked
-        .as_ref()
-        .ok_or("a lead has no checker results")?;
+        .find_map(|attempt| match &attempt.outcome {
+            Outcome::Checked { mutant: m, checked } if *m == mutant => {
+                Some((&attempt.request, checked))
+            }
+            _ => None,
+        })
+        .ok_or("a lead has no checked attempt")?;
     let index = leads.len();
     leads.push(Lead {
-        request: attempt.request,
+        request: request.number,
         mutant,
         checked,
         repeats: Vec::new(),
@@ -255,10 +256,10 @@ fn recheck<'a>(
     });
     let lead = &mut leads[index];
     for number in 1..=2 {
-        let repeat = executor.check(bytes, &attempt.parent)?;
+        let repeat = executor.check(bytes, &request.parent)?;
         let setup = require_checker_setup(
             &repeat,
-            format_args!("on repeat {number} of request {}", attempt.request),
+            format_args!("on repeat {number} of request {}", request.number),
         );
         lead.repeats.push(repeat);
         setup?;

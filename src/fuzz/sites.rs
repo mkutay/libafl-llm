@@ -12,7 +12,7 @@ use crate::{
     Result,
     checkers::Verdict,
     lean::{Frontend, Prepared, Root, Site},
-    mutator::{Disposition, edit},
+    mutator::{Disposition, Outcome, edit},
 };
 
 /// Settings for checking eligible sites without a model, serialized into `run.json`.
@@ -56,12 +56,15 @@ impl SiteCheck {
         self.eligible_sites += 1;
         *self
             .round_trips
-            .entry(row.round_trip.disposition)
+            .entry(row.round_trip.disposition())
             .or_default() += 1;
         if let Some(wrapper) = &row.wrapper {
             self.wrappers_sampled += 1;
-            *self.wrappers.entry(wrapper.disposition).or_default() += 1;
-            if let Some(checked) = &wrapper.checked {
+            *self
+                .wrappers
+                .entry(wrapper.outcome.disposition())
+                .or_default() += 1;
+            if let Some(checked) = wrapper.outcome.checked() {
                 require_checker_setup(checked, "while checking a site wrapper")?;
                 self.leads += usize::from(checked.lead());
                 for (name, verdict) in checked.verdicts() {
@@ -94,25 +97,16 @@ struct SiteRow<'a> {
     parent: &'a str,
     seed: &'a str,
     site: &'a Site,
-    round_trip: RoundTrip,
+    round_trip: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     wrapper: Option<Wrapper>,
 }
 
-#[derive(Serialize)]
-struct RoundTrip {
-    disposition: Disposition,
-    error: Option<String>,
-}
-
-fn round_trip(frontend: &mut Frontend, parent: &str, prepared: &Prepared) -> RoundTrip {
-    match edit(frontend, parent, &prepared.site, &prepared.original) {
-        Err((disposition, error)) => RoundTrip { disposition, error },
-        Ok(_) => RoundTrip {
-            disposition: Disposition::Failed,
-            error: Some("the original term produced an export".into()),
-        },
-    }
+/// What becomes of the site's original term as a reply.
+fn round_trip(frontend: &mut Frontend, parent: &str, prepared: &Prepared) -> Outcome {
+    edit(frontend, parent, &prepared.site, &prepared.original)
+        .err()
+        .unwrap_or_else(|| Outcome::failed("the original term produced an export"))
 }
 
 fn sample_indices(n: usize, k: usize) -> impl Iterator<Item = usize> {

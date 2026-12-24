@@ -30,7 +30,7 @@ def diagnostics(samples: list[tuple[float, int | None, str | None]]) -> dict:
 def analyze(directory: Path) -> dict:
     run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
     version = run.get("schema_version")
-    if version not in (2, 3, 4, 5):
+    if version not in range(2, 7):
         raise ValueError(f"unsupported run schema version {version}")
 
     samples, intents = [], defaultdict(list)
@@ -38,7 +38,7 @@ def analyze(directory: Path) -> dict:
         for line in lines:
             attempt = json.loads(line)
             group = intents[attempt["intent"]]
-            if (checked := attempt["checked"]) is not None:
+            if checked := attempt.get("checked"):
                 sample = measurements(checked)
                 samples.append(sample)
                 group.append(sample)

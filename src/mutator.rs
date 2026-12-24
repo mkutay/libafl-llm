@@ -33,44 +33,98 @@ use crate::{
     sha256,
 };
 
-/// What became of one request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Disposition {
-    /// The model reply or a later step failed. See the attempt's error.
-    Failed,
+/// What became of a reply. A mutant is the SHA-256 of its export, which is
+/// saved in `inputs/` once checked.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum Outcome {
+    /// The model request or a later step failed.
+    Failed {
+        error: String,
+        /// The mutant whose check failed, with the results that came before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mutant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked: Option<Box<Checked>>,
+    },
     /// The reply does not elaborate as one supported Lean term.
-    Invalid,
+    Invalid { error: String },
     /// The term names a variable, constant or universe that is not in scope.
-    OutOfScope,
+    OutOfScope { error: String },
     /// The term equals the original subterm up to binder names.
     Unchanged,
     /// The mutant was already checked in this run.
-    Duplicate,
+    Duplicate { mutant: String },
     /// A new mutant, checked by the official kernel and by the comparison
     /// checkers that accepted its parent.
+    Checked {
+        mutant: String,
+        checked: Box<Checked>,
+    },
+}
+
+/// The kind of an `Outcome`, for counting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Failed,
+    Invalid,
+    OutOfScope,
+    Unchanged,
+    Duplicate,
     Checked,
 }
 
+impl Outcome {
+    pub(crate) fn failed(error: impl ToString) -> Self {
+        Self::Failed {
+            error: error.to_string(),
+            mutant: None,
+            checked: None,
+        }
+    }
+
+    pub fn disposition(&self) -> Disposition {
+        match self {
+            Self::Failed { .. } => Disposition::Failed,
+            Self::Invalid { .. } => Disposition::Invalid,
+            Self::OutOfScope { .. } => Disposition::OutOfScope,
+            Self::Unchanged => Disposition::Unchanged,
+            Self::Duplicate { .. } => Disposition::Duplicate,
+            Self::Checked { .. } => Disposition::Checked,
+        }
+    }
+
+    /// The checkers' results, if the check finished.
+    pub fn checked(&self) -> Option<&Checked> {
+        match self {
+            Self::Checked { checked, .. } => Some(checked),
+            _ => None,
+        }
+    }
+}
+
+/// The export of `parent` with `reply` at `site`, or why there is none.
 pub(crate) fn edit(
     frontend: &mut Frontend,
     parent: &str,
     site: &Site,
     reply: &str,
-) -> std::result::Result<Vec<u8>, (Disposition, Option<String>)> {
+) -> std::result::Result<Vec<u8>, Outcome> {
     match frontend.edit(parent, site, model::term_text(reply)) {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(Refusal::Invalid(error))) => Err((Disposition::Invalid, Some(error))),
-        Ok(Err(Refusal::OutOfScope(error))) => Err((Disposition::OutOfScope, Some(error))),
-        Ok(Err(Refusal::Unchanged)) => Err((Disposition::Unchanged, None)),
-        Err(error) => Err((Disposition::Failed, Some(error.to_string()))),
+        Ok(Err(Refusal::Invalid(error))) => Err(Outcome::Invalid { error }),
+        Ok(Err(Refusal::OutOfScope(error))) => Err(Outcome::OutOfScope { error }),
+        Ok(Err(Refusal::Unchanged)) => Err(Outcome::Unchanged),
+        Err(error) => Err(Outcome::failed(error)),
     }
 }
 
-/// One request, written as one line of `attempts.jsonl`.
+/// One request to the model for a new term at a site.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Attempt {
-    pub request: usize,
+pub struct Request {
+    #[serde(rename = "request")]
+    pub number: usize,
     /// The SHA-256 of the parent export.
     pub parent: String,
     pub site: Site,
@@ -83,56 +137,51 @@ pub struct Attempt {
     pub tokens: Option<[u64; 2]>,
     /// Time spent preparing the prompt, requesting a replacement and parsing the reply.
     pub seconds: f64,
-    pub disposition: Disposition,
-    pub error: Option<String>,
-    /// The SHA-256 of the mutant, saved in `inputs/` when checked.
-    pub mutant: Option<String>,
-    pub checked: Option<Checked>,
-    /// Whether the mutant joined the corpus.
-    pub admitted: bool,
 }
 
-impl Attempt {
-    /// Record the model response before parsing so failed replies count too.
-    fn record_reply(&mut self, reply: Result<Reply>, frontend: &mut Frontend) -> Option<Vec<u8>> {
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => return self.refuse(Disposition::Failed, error),
-        };
+impl Request {
+    /// Records the reply before parsing it, so that failed ones count too.
+    fn apply(
+        &mut self,
+        reply: Result<Reply>,
+        frontend: &mut Frontend,
+    ) -> std::result::Result<Vec<u8>, Outcome> {
+        let reply = reply.map_err(Outcome::failed)?;
         self.tokens = reply.tokens();
         let truncated = reply.truncated();
         let text = self.reply.insert(reply.text);
         if !reply.done {
-            return self.refuse(
-                Disposition::Failed,
-                "the model returned an incomplete reply",
-            );
+            return Err(Outcome::failed("the model returned an incomplete reply"));
         }
         if truncated {
-            return self.refuse(Disposition::Failed, "the reply reached the token limit");
+            return Err(Outcome::failed("the reply reached the token limit"));
         }
-        match edit(frontend, &self.parent, &self.site, text) {
-            Ok(bytes) => Some(bytes),
-            Err((disposition, error)) => {
-                self.disposition = disposition;
-                self.error = error;
-                None
-            }
-        }
+        edit(frontend, &self.parent, &self.site, text)
     }
+}
 
-    fn refuse<T>(&mut self, disposition: Disposition, error: impl ToString) -> Option<T> {
-        self.disposition = disposition;
-        self.error = Some(error.to_string());
-        None
-    }
+/// A finished request, written as one line of `attempts.jsonl`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Attempt {
+    #[serde(flatten)]
+    pub request: Request,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    /// Whether the mutant joined the corpus.
+    pub admitted: bool,
+}
+
+/// A new mutant that the checkers have not finished with.
+struct Pending {
+    request: Request,
+    mutant: String,
+    checked: Option<Box<Checked>>,
 }
 
 /// The attempts of a run, each written to `attempts.jsonl` as it finishes.
 pub(crate) struct Journal {
     file: File,
-    /// The request being processed, including any checker work.
-    pending: Option<Attempt>,
+    pending: Option<Pending>,
     attempts: Vec<Attempt>,
 }
 
@@ -149,31 +198,55 @@ impl Journal {
         &self.attempts
     }
 
-    /// The SHA-256 of the parent of the request being processed.
+    /// The SHA-256 of the pending mutant's parent.
     pub(crate) fn pending_parent(&self) -> Option<&str> {
-        self.pending.as_ref().map(|attempt| attempt.parent.as_str())
+        self.pending.as_ref().map(|p| p.request.parent.as_str())
     }
 
-    /// Attaches the checkers' verdicts to the pending attempt.
+    /// Attaches the checkers' results to the pending mutant.
     pub(crate) fn checked(&mut self, checked: &Checked) {
-        if let Some(attempt) = &mut self.pending {
-            attempt.checked = Some(checked.clone());
+        if let Some(pending) = &mut self.pending {
+            pending.checked = Some(Box::new(checked.clone()));
         }
     }
 
     pub(crate) fn fail_pending(&mut self, error: &Error) -> std::result::Result<(), Error> {
-        if let Some(attempt) = &mut self.pending {
-            attempt.disposition = Disposition::Failed;
-            attempt.error = Some(error.to_string());
-        }
-        self.finish(false)
-    }
-
-    fn finish(&mut self, admitted: bool) -> std::result::Result<(), Error> {
-        let Some(mut attempt) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             return Ok(());
         };
-        attempt.admitted = admitted;
+        let outcome = Outcome::Failed {
+            error: error.to_string(),
+            mutant: Some(pending.mutant),
+            checked: pending.checked,
+        };
+        self.finish(pending.request, outcome, false)
+    }
+
+    /// Finishes the pending mutant, once LibAFL has judged it.
+    fn finish_pending(&mut self, admitted: bool) -> std::result::Result<(), Error> {
+        let Some(Pending {
+            request,
+            mutant,
+            checked,
+        }) = self.pending.take()
+        else {
+            return Ok(());
+        };
+        let checked = checked.ok_or_else(|| Error::illegal_state("a mutant was not checked"))?;
+        self.finish(request, Outcome::Checked { mutant, checked }, admitted)
+    }
+
+    fn finish(
+        &mut self,
+        request: Request,
+        outcome: Outcome,
+        admitted: bool,
+    ) -> std::result::Result<(), Error> {
+        let attempt = Attempt {
+            request,
+            outcome,
+            admitted,
+        };
         let mut line = serde_json::to_vec(&attempt).map_err(failure)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
@@ -225,8 +298,8 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             self.output.join("prompts").join(format!("{hash}.txt")),
             &prompt,
         )?;
-        let mut attempt = Attempt {
-            request: self.journal.borrow().attempts.len(),
+        let mut request = Request {
+            number: self.journal.borrow().attempts.len(),
             parent,
             site: prepared.site.clone(),
             seed,
@@ -235,40 +308,30 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             reply: None,
             tokens: None,
             seconds: 0.0,
-            disposition: Disposition::Failed,
-            error: None,
-            mutant: None,
-            checked: None,
-            admitted: false,
         };
-        let replacement =
-            attempt.record_reply((self.generate)(&prompt, seed), &mut parents.frontend);
-        attempt.seconds = started.elapsed().as_secs_f64();
+        let export = request.apply((self.generate)(&prompt, seed), &mut parents.frontend);
+        request.seconds = started.elapsed().as_secs_f64();
         let mut journal = self.journal.borrow_mut();
-        let attempt = journal.pending.insert(attempt);
-        if let Some(bytes) = replacement {
-            let hash = sha256(&bytes);
-            let new = self.seen.insert(hash.clone());
-            if new {
-                fs::write(
-                    self.output.join("inputs").join(format!("{hash}.ndjson")),
-                    &bytes,
-                )?;
-                *input = BytesInput::new(bytes);
+        let outcome = match export {
+            Ok(bytes) => {
+                let mutant = sha256(&bytes);
+                if self.seen.insert(mutant.clone()) {
+                    let path = self.output.join("inputs").join(format!("{mutant}.ndjson"));
+                    journal.pending = Some(Pending {
+                        request,
+                        mutant,
+                        checked: None,
+                    });
+                    fs::write(path, &bytes)?;
+                    *input = BytesInput::new(bytes);
+                    return Ok(MutationResult::Mutated);
+                }
+                Outcome::Duplicate { mutant }
             }
-            attempt.mutant = Some(hash);
-            attempt.disposition = if new {
-                Disposition::Checked
-            } else {
-                Disposition::Duplicate
-            };
-        }
-        if attempt.disposition == Disposition::Checked {
-            Ok(MutationResult::Mutated)
-        } else {
-            journal.finish(false)?;
-            Ok(MutationResult::Skipped)
-        }
+            Err(outcome) => outcome,
+        };
+        journal.finish(request, outcome, false)?;
+        Ok(MutationResult::Skipped)
     }
 
     fn post_exec(
@@ -276,6 +339,8 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         _state: &mut S,
         corpus_id: Option<CorpusId>,
     ) -> std::result::Result<(), Error> {
-        self.journal.borrow_mut().finish(corpus_id.is_some())
+        self.journal
+            .borrow_mut()
+            .finish_pending(corpus_id.is_some())
     }
 }

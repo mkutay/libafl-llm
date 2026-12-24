@@ -105,7 +105,10 @@ impl Summary {
     ) -> Self {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for attempt in attempts {
-            groups.entry(attempt.intent).or_default().push(attempt);
+            groups
+                .entry(attempt.request.intent)
+                .or_default()
+                .push(attempt);
         }
         Self {
             totals: totals(attempts, known, catalog),
@@ -134,18 +137,26 @@ fn totals<'a>(
 ) -> Totals {
     let mut totals = Totals::default();
     let (mut accepted, mut reached) = (BTreeSet::new(), BTreeSet::new());
-    for attempt in attempts {
+    for Attempt {
+        request,
+        outcome,
+        admitted,
+    } in attempts
+    {
         totals.requests += 1;
-        totals.admitted += usize::from(attempt.admitted);
-        *totals.dispositions.entry(attempt.disposition).or_default() += 1;
-        totals.request_seconds += attempt.seconds;
-        if let Some([prompt, output]) = attempt.tokens {
+        totals.admitted += usize::from(*admitted);
+        *totals
+            .dispositions
+            .entry(outcome.disposition())
+            .or_default() += 1;
+        totals.request_seconds += request.seconds;
+        if let Some([prompt, output]) = request.tokens {
             totals.prompt_tokens += prompt;
             totals.output_tokens += output;
         } else {
             totals.requests_missing_tokens += 1;
         }
-        let Some(checked) = &attempt.checked else {
+        let Some(checked) = outcome.checked() else {
             continue;
         };
         let names = checked

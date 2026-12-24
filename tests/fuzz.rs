@@ -12,9 +12,9 @@ use std::{
 
 use libafl_llm::{
     arms::{Arm, Intent},
-    checkers::Verdict,
+    checkers::{Checked, Verdict},
     fuzz::{self, Config, Harness, SiteCheckConfig},
-    mutator::{Attempt, Disposition},
+    mutator::{Attempt, Disposition, Outcome},
     ollama::{Reply, Sampling},
     sha256,
     summary::Summary,
@@ -344,6 +344,32 @@ fn attempts(config: &Config) -> Vec<Attempt> {
         .collect()
 }
 
+/// The mutant of a checked or repeated attempt.
+fn mutant(attempt: &Attempt) -> &String {
+    match &attempt.outcome {
+        Outcome::Checked { mutant, .. } | Outcome::Duplicate { mutant } => mutant,
+        outcome => panic!("{outcome:?}"),
+    }
+}
+
+/// The error and partial results of a mutant whose check failed.
+fn failed_check<'a>(config: &Config, attempt: &'a Attempt) -> (&'a String, Option<&'a Checked>) {
+    let Outcome::Failed {
+        error,
+        mutant: Some(mutant),
+        checked,
+    } = &attempt.outcome
+    else {
+        panic!("{:?}", attempt.outcome);
+    };
+    let input = config
+        .harness
+        .output
+        .join(format!("inputs/{mutant}.ndjson"));
+    assert!(input.exists());
+    (error, checked.as_deref())
+}
+
 fn output(config: &Config, name: &str) -> Value {
     serde_json::from_slice(&fs::read(config.harness.output.join(name)).unwrap()).unwrap()
 }
@@ -446,10 +472,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         assert_eq!(row["seed"], format!("seed-{seed:04}"));
         assert_eq!(row["site"]["declaration"], declaration);
         assert_eq!(row["site"]["root"], root);
-        assert_eq!(
-            row["round_trip"],
-            json!({"disposition": "unchanged", "error": null})
-        );
+        assert_eq!(row["round_trip"], json!({"disposition": "unchanged"}));
         let Some(original) = original else {
             assert!(row.get("wrapper").is_none());
             continue;
@@ -457,7 +480,6 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         let wrapper = &row["wrapper"];
         assert_eq!(wrapper["reply"], format!("let y := ({original} :); @y"));
         assert_eq!(wrapper["disposition"], "checked");
-        assert_eq!(wrapper["error"], Value::Null);
         let hash = wrapper["mutant"].as_str().unwrap();
         let bytes = fs::read(config.harness.output.join(format!("inputs/{hash}.ndjson"))).unwrap();
         assert_eq!(sha256(&bytes), hash);
@@ -578,7 +600,7 @@ fn run_records_the_configuration_and_toolchain() {
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 5);
+    assert_eq!(run["schema_version"], 6);
     assert_eq!(run["seeds"], json!(config.harness.seeds));
     assert_eq!(run["group"], config.harness.group);
     assert_eq!(run["controls"], json!(config.harness.controls));
@@ -732,24 +754,27 @@ fn every_model_request_is_accounted_for() {
     assert_eq!(log.len(), expected.len());
     for (i, (attempt, sent)) in log.iter().zip(expected).enumerate() {
         let (hash, seed, text, outcome, tokens) = sent;
-        assert_eq!(attempt.request, i);
-        assert_eq!(attempt.prompt, hash);
-        assert_eq!(attempt.seed, seed);
-        assert_eq!(attempt.reply, text);
-        assert_eq!(attempt.disposition, outcome);
-        assert_eq!(attempt.checked.is_some(), outcome == Checked);
-        assert_eq!(attempt.tokens, tokens);
-        assert_eq!(attempt.parent, log[0].parent);
+        let request = &attempt.request;
+        assert_eq!(request.number, i);
+        assert_eq!(request.prompt, hash);
+        assert_eq!(request.seed, seed);
+        assert_eq!(request.reply, text);
+        assert_eq!(attempt.outcome.disposition(), outcome);
+        assert_eq!(request.tokens, tokens);
+        assert_eq!(request.parent, log[0].request.parent);
         if outcome == Checked {
-            let hash = attempt.mutant.as_ref().unwrap();
+            let hash = mutant(attempt);
             let input = config.harness.output.join(format!("inputs/{hash}.ndjson"));
             assert_eq!(sha256(&fs::read(input).unwrap()), *hash);
         }
     }
-    let error = |i: usize| log[i].error.as_deref().unwrap();
+    let error = |i: usize| match &log[i].outcome {
+        Outcome::Failed { error, .. } | Outcome::OutOfScope { error } => error.as_str(),
+        outcome => panic!("{outcome:?}"),
+    };
     assert_eq!(error(3), "Unknown identifier `List.nil`");
     assert_eq!(error(4), "generation failed");
-    assert_eq!(log[5].mutant, log[0].mutant);
+    assert_eq!(mutant(&log[5]), mutant(&log[0]));
     assert_eq!(error(6), "the reply reached the token limit");
     assert_eq!(error(7), "the model returned an incomplete reply");
 
@@ -761,9 +786,9 @@ fn every_model_request_is_accounted_for() {
     let path = config
         .harness
         .output
-        .join(format!("prompts/{}.txt", log[0].prompt));
+        .join(format!("prompts/{}.txt", log[0].request.prompt));
     let prompt = fs::read_to_string(path).unwrap();
-    assert_eq!(sha256(prompt.as_bytes()), log[0].prompt);
+    assert_eq!(sha256(prompt.as_bytes()), log[0].request.prompt);
     assert!(prompt.contains("#check (Type)\n\nexample :=\n  Prop\n"));
     assert!(!prompt.contains("JSON"));
 }
@@ -806,10 +831,10 @@ fn coverage_distinguishes_acceptance_from_checking() {
         json!(["type_checker.cpp", "check", [2, 1, 2, 9]])
     );
     let log = attempts(&config);
-    let profile = log[0].checked.as_ref().unwrap().coverage.as_ref().unwrap();
+    let profile = log[0].outcome.checked().unwrap().coverage.as_ref().unwrap();
     assert_eq!(profile.regions, [0, 1]);
     assert_eq!(profile.executions, 2);
-    let disagreement = log[1].checked.as_ref().unwrap();
+    let disagreement = log[1].outcome.checked().unwrap();
     assert_eq!(
         disagreement.kernel_error.as_deref(),
         Some("(kernel) type mismatch")
@@ -825,8 +850,9 @@ fn the_trivial_floor_wraps_each_visited_site_once() {
     let log = attempts(&config);
     let mut visited = Vec::new();
     for attempt in &log {
-        if !visited.contains(&(&attempt.parent, &attempt.site)) {
-            visited.push((&attempt.parent, &attempt.site));
+        let visit = (&attempt.request.parent, &attempt.request.site);
+        if !visited.contains(&visit) {
+            visited.push(visit);
         }
     }
     let floor = output(&config, "floor.json");
@@ -928,11 +954,11 @@ fn a_coverage_error_records_the_failed_attempt() {
     assert!(error.contains("wrote no coverage profile"), "{error}");
     let log = attempts(&config);
     assert_eq!(log.len(), 1);
-    assert_eq!(log[0].disposition, Disposition::Failed);
-    assert_eq!(log[0].reply.as_deref(), Some(BETA));
-    assert_eq!(log[0].tokens, Some([10, 3]));
-    assert_eq!(log[0].error.as_ref(), Some(&error));
-    assert!(log[0].checked.is_none());
+    assert_eq!(log[0].request.reply.as_deref(), Some(BETA));
+    assert_eq!(log[0].request.tokens, Some([10, 3]));
+    let (reason, checked) = failed_check(&config, &log[0]);
+    assert_eq!(*reason, error);
+    assert!(checked.is_none());
     assert_eq!(output(&config, "regions.json").as_array().unwrap().len(), 3);
 }
 
@@ -1009,11 +1035,11 @@ fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
         let log = attempts(&config);
         assert_eq!(log.len(), 1);
         let attempt = &log[0];
-        assert_eq!(attempt.disposition, Disposition::Failed);
-        assert_eq!(attempt.tokens, Some([10, 3]));
-        assert_eq!(attempt.error.as_ref(), Some(&error));
+        assert_eq!(attempt.request.tokens, Some([10, 3]));
         assert!(!attempt.admitted);
-        let checked = attempt.checked.as_ref().unwrap();
+        let (reason, checked) = failed_check(&config, attempt);
+        assert_eq!(*reason, error);
+        let checked = checked.unwrap();
         assert_eq!(checked.verdicts().last(), Some((name, Verdict::SetupError)));
         assert_eq!(checked.comparisons.len(), comparisons);
         let names = CHECKERS[..=comparisons].iter().map(|&(name, _)| name);
@@ -1042,10 +1068,9 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
         assert_eq!(checker_calls(&config), check);
         let log = attempts(&config);
         assert_eq!(log.len(), 1);
-        assert_eq!(log[0].disposition, Disposition::Checked);
         let leads = output(&config, "leads.json");
         let lead = &leads[0];
-        assert_eq!(lead["checked"], json!(log[0].checked));
+        assert_eq!(lead["checked"], json!(log[0].outcome.checked().unwrap()));
         assert_eq!(lead["reproduced"], false);
         let repeats = lead["repeats"].as_array().unwrap();
         assert_eq!(repeats.len(), repeat);
@@ -1075,7 +1100,7 @@ fn only_configured_comparisons_participate() {
         assert!(checkers.contains_key("official"));
         assert!(expected.iter().all(|name| checkers.contains_key(*name)));
         let log = attempts(&config);
-        let checked = log[0].checked.as_ref().unwrap();
+        let checked = log[0].outcome.checked().unwrap();
         assert_eq!(checked.official.verdict, Verdict::Rejected);
         assert!(checked.comparisons.keys().eq(expected.iter().copied()));
         assert_eq!(summary.reproduced_leads, usize::from(with_nightly));
@@ -1099,7 +1124,7 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
     assert_eq!(summary.corpus, 2);
     let log = attempts(&config);
     let first = sha256(export_bytes(ONE_SITE).as_bytes());
-    assert_eq!(log.iter().filter(|a| a.parent == first).count(), 3);
+    assert_eq!(log.iter().filter(|a| a.request.parent == first).count(), 3);
     let report = output(&config, "calibration.json");
     let rows = report["seeds"].as_array().unwrap();
     assert_eq!(rows[0]["admitted"], true);
@@ -1121,8 +1146,8 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
     let log = attempts(&config);
     assert!(log[1].admitted);
-    assert_eq!(Some(&log[2].parent), log[1].mutant.as_ref());
-    assert_eq!(log[2].site.declaration, "first");
+    assert_eq!(&log[2].request.parent, mutant(&log[1]));
+    assert_eq!(log[2].request.site.declaration, "first");
 }
 
 #[test]
@@ -1142,7 +1167,7 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
         assert!(names.eq(["con-ron", "nightly", "paranoid"]), "{checked}");
     };
     for attempt in attempts(&config) {
-        accepting_comparisons(&json!(attempt.checked.unwrap()));
+        accepting_comparisons(&json!(attempt.outcome.checked().unwrap()));
     }
     accepting_comparisons(&output(&config, "floor.json")["sites"][0]["checked"]);
     // Nightly still accepts the let.
@@ -1177,9 +1202,9 @@ fn an_admitted_mutant_is_compared_like_its_parent() {
     assert_eq!(summary.corpus, 2);
     let log = attempts(&config);
     assert!(log[0].admitted);
-    assert_eq!(Some(&log[1].parent), log[0].mutant.as_ref());
+    assert_eq!(&log[1].request.parent, mutant(&log[0]));
     for attempt in &log {
-        let checked = attempt.checked.as_ref().unwrap();
+        let checked = attempt.outcome.checked().unwrap();
         assert!(
             checked
                 .comparisons
@@ -1257,7 +1282,7 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
         );
         attempts(&config)
             .into_iter()
-            .map(|a| (a.parent, a.site, a.seed, a.intent))
+            .map(|Attempt { request: r, .. }| (r.parent, r.site, r.seed, r.intent))
             .collect::<Vec<_>>()
     };
     let minimal = visits(Arm::Minimal);

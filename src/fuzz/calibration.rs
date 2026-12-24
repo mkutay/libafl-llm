@@ -55,7 +55,7 @@ pub(super) fn setup(
     };
     let output = &harness.output;
     let record = RunRecord {
-        schema_version: 5,
+        schema_version: 6,
         config,
         seed_revision: candidates.revision.as_deref(),
         control_revision: controls.revision.as_deref(),
