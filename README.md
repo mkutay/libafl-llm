@@ -83,7 +83,16 @@ Run from `libafl-llm/`, with the variables above set.
 cargo run --release --locked -- fuzz --arm typed --output runs/typed
 ```
 
-For information on more config, run `cargo run -- fuzz --help`. By default we use the tutorials in [seeds.json](seeds/seeds.json); `--group` and `--seeds` choose others. Only use sources you trust, since Lean runs commands such as `run_cmd` while elaborating them.
+Run `cargo run -- fuzz --help` for all options. By default we use the tutorials in [seeds.json](seeds/seeds.json). Use `--group` to select a name prefix. An explicit `--seeds` selects the whole manifest unless you also pass `--group`.
+
+Both `--seeds` and `--controls` take JSON manifests that pin each Lean file by SHA-256. To use your own sources, pass one or more files or directories to [manifest.py](scripts/manifest.py). It includes the immediate `.lean` files in each directory. Put the manifest beside or above the files and regenerate it after edits. Add `--revision` if you know the upstream revision.
+
+```sh
+python3 scripts/manifest.py my-seeds --output my-seeds/seeds.json
+cargo run --release --locked -- check-sites --seeds my-seeds/seeds.json --output runs/check-custom
+```
+
+Only use sources you trust, since Lean runs commands such as `run_cmd` while elaborating them.
 
 To check the Lean worker without Ollama, run `check-sites` with the same options except `--arm`. It reads every eligible site back and, by default, wraps one site per declaration and root in a `let` and checks the export (`--wrappers 0` skips this). The worker's own tests run with `lake test` in `worker/`, using the `lake` in the release.
 

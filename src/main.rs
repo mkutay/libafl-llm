@@ -110,7 +110,7 @@ struct HarnessArgs {
     /// New directory for the run.
     #[arg(long, value_name = "NEW_DIR")]
     output: PathBuf,
-    /// Lean source file, directory of .lean files or a pinned JSON manifest. Defaults to the bundled seeds.
+    /// JSON manifest of .lean files and their SHA-256 hashes. Defaults to the bundled seeds.
     #[arg(long, value_name = "PATH")]
     seeds: Option<PathBuf>,
     /// Seed name prefix. Defaults to tutorial/ for bundled seeds and all names with --seeds.
@@ -122,7 +122,7 @@ struct HarnessArgs {
         default_value_if("seeds", ArgPredicate::IsPresent, "")
     )]
     group: String,
-    /// Separate file, directory or manifest of Lean sources the checkers must reject.
+    /// Separate JSON manifest of Lean sources the checkers must reject.
     #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
     controls: PathBuf,
     /// Deadline for each checker process in milliseconds.
@@ -161,6 +161,7 @@ fn run() -> Result<()> {
         Cli::command().print_help()?;
         return Ok(());
     }
+
     match Cli::parse() {
         Cli::Fuzz(args) => campaign(args),
         Cli::CheckSites(args) => {

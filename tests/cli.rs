@@ -24,7 +24,7 @@ fn help_describes_the_fuzz_command() {
         "LIBAFL_LLM_NIGHTLY",
         "LIBAFL_LLM_KERNEL",
         "--seeds <PATH>",
-        ".lean files",
+        "JSON manifest of .lean files",
         "seeds/controls.json",
         "--controls <PATH>",
         "--intents <LIST>",

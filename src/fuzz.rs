@@ -32,11 +32,11 @@ use crate::{
 /// with their hashes.
 #[derive(Clone, Serialize)]
 pub struct Harness {
-    /// Lean source file, directory or manifest of candidates.
+    /// JSON manifest of candidate Lean sources and their hashes.
     pub seeds: PathBuf,
     /// Select candidate names starting with this prefix.
     pub group: String,
-    /// Independent Lean sources whose exports every checker must refuse.
+    /// Manifest of independent Lean sources whose exports every checker must refuse.
     pub controls: PathBuf,
     /// Directory of the Lean release that `lean-toolchain` names.
     #[serde(skip)]

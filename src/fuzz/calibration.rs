@@ -17,7 +17,7 @@ use crate::{
     checkers::{Checkers, Verdict},
     coverage::Profiler,
     lean::{Frontend, Parents},
-    seed::{self, Source},
+    seed::{self, LeanSource},
     sha256,
     toolchain::Toolchain,
 };
@@ -138,7 +138,7 @@ fn logged<T>(
 
 /// Require rejection of the negative controls and a parse error on a broken row.
 fn validate_checkers(
-    fixtures: &[Source],
+    fixtures: &[LeanSource],
     frontend: &mut Frontend,
     checkers: &Checkers,
     work: &Path,
@@ -187,7 +187,7 @@ fn validate_checkers(
 /// accepts, whatever the comparison checkers say. Those that accept it too
 /// check its mutants.
 fn calibrate_seeds(
-    candidates: Vec<Source>,
+    candidates: Vec<LeanSource>,
     checkers: &Checkers,
     output: &Path,
     log: &mut Vec<Value>,

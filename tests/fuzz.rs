@@ -274,21 +274,30 @@ fn reply(text: &str) -> Reply {
     }
 }
 
+fn write_manifest(path: &Path, sources: impl IntoIterator<Item = (String, String)>) {
+    let mut files = BTreeMap::new();
+    for (file, text) in sources {
+        fs::write(path.parent().unwrap().join(&file), &text).unwrap();
+        files.insert(file, sha256(text.as_bytes()));
+    }
+    fs::write(path, json!({"files": files}).to_string()).unwrap();
+}
+
 fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> Config {
     let (lean, nightly, kernel) = checkers(root);
-    let candidates = root.join("seeds");
-    fs::create_dir(&candidates).unwrap();
+    let candidates = root.join("seeds.json");
+    let mut sources = Vec::new();
     let mut exports = BTreeMap::new();
     for (i, bytes) in seeds.iter().enumerate() {
         let text = format!("def seed{i} : Type := Prop\n");
-        fs::write(candidates.join(format!("seed-{i:04}.lean")), &text).unwrap();
+        sources.push((format!("seed-{i:04}.lean"), text.clone()));
         exports.insert(text, fixture(bytes));
     }
-    let controls = root.join("controls");
-    fs::create_dir(&controls).unwrap();
+    write_manifest(&candidates, sources);
+    let controls = root.join("controls.json");
     let reject = format!("{HEADER}{{\"REJECT\":true}}\n");
     let bad = "def bad : Prop := Type\n";
-    fs::write(controls.join("bad.lean"), bad).unwrap();
+    write_manifest(&controls, [("bad.lean".into(), bad.into())]);
     let mut control = fixture("reject");
     control["bytes"] = json!(reject);
     exports.insert(bad.to_owned(), control);
@@ -604,6 +613,8 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["seeds"], json!(config.harness.seeds));
     assert_eq!(run["group"], config.harness.group);
     assert_eq!(run["controls"], json!(config.harness.controls));
+    assert_eq!(run["seed_revision"], Value::Null);
+    assert_eq!(run["control_revision"], Value::Null);
     assert_eq!(run["model"], config.model);
     assert_eq!(run["model_digest"], "stub");
     assert_eq!(run["ollama"], config.ollama);
@@ -1308,7 +1319,10 @@ fn a_run_without_eligible_sites_stops_before_any_request() {
 fn a_source_error_stops_before_any_model_request() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    fs::write(config.harness.seeds.join("seed-0000.lean"), "def broken :=").unwrap();
+    write_manifest(
+        &config.harness.seeds,
+        [("seed-0000.lean".into(), "def broken :=".into())],
+    );
     let err = replay(&config, &[]).unwrap_err().to_string();
     assert!(err.contains("seed-0000.lean: invalid source"), "{err}");
     let row = &output(&config, "calibration.json")["seeds"][0];

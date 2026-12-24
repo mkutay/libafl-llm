@@ -14,7 +14,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::{Result, canonical, process, seed::Source, sha256, toolchain::Binary};
+use crate::{Result, canonical, process, seed::LeanSource, sha256, toolchain::Binary};
 
 macro_rules! package {
     ($($file:literal),* $(,)?) => {
@@ -91,7 +91,7 @@ struct Edit {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Recipe {
-    Source(Source),
+    Source(LeanSource),
     Edit(Edit),
 }
 
@@ -302,7 +302,7 @@ impl Frontend {
         }
     }
 
-    pub fn export(&mut self, source: &Source) -> Result<Export> {
+    pub fn export(&mut self, source: &LeanSource) -> Result<Export> {
         match self.produce(Recipe::Source(source.clone())) {
             Ok(Ok(bytes)) => Ok(Export {
                 sha256: sha256(&bytes),
@@ -487,7 +487,7 @@ for line in sys.stdin:
     fn a_restarted_worker_replays_and_verifies_the_parents_of_an_edit() {
         let release = release(REPLAYING);
         let mut frontend = Frontend::new(release.path(), Duration::from_secs(5)).unwrap();
-        let source = Source {
+        let source = LeanSource {
             name: "a".into(),
             text: "def a := 1".into(),
             sha256: String::new(),
