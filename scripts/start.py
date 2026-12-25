@@ -217,7 +217,7 @@ def host(image: str, version: str, load: str, runner: Callable = subprocess.run)
     env = " ".join(
         f"{k}={os.environ[k]}"
         for k in sorted(os.environ)
-        if k.startswith("OLLAMA_")
+        if k.startswith(("OLLAMA_", "LLAMA_ARG_"))
         and not any(s in k for s in ("KEY", "TOKEN", "PASSWORD", "SECRET"))
     )
     return (

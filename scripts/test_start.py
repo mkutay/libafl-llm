@@ -161,9 +161,8 @@ class StartTests(unittest.TestCase):
         ollama.spawn = self.spawn
         ollama.serve.return_value = "0.40"
         ollama.warm.return_value = "load 2 s"
-        with patch.dict(
-            os.environ, {"LIBAFL_LLM_LEAN": "/lean", "OLLAMA_NUM_PARALLEL": "1"}
-        ):
+        env = {"OLLAMA_NUM_PARALLEL": "1", "LLAMA_ARG_THREADS": "4"}
+        with patch.dict(os.environ, {"LIBAFL_LLM_LEAN": "/lean"} | env):
             start.prepare("image-tag", 3, ollama, runner)
             Path("proc/55").mkdir()
             Path("proc/55/cmdline").write_bytes(b"python3\0scripts/start.py\0watch\0")
@@ -178,7 +177,7 @@ class StartTests(unittest.TestCase):
             "image-tag",
             "Test CPU",
             "2.0 GiB",
-            "OLLAMA_NUM_PARALLEL=1",
+            "LLAMA_ARG_THREADS=4 OLLAMA_NUM_PARALLEL=1",
             start.DIGEST,
             "load 2 s",
         ):

@@ -53,11 +53,13 @@ RUN curl -fsSL https://sh.rustup.rs \
 COPY --from=lean /opt/lean /opt/lean
 COPY --from=lean /opt/lean-nightly /opt/lean-nightly
 COPY --from=ollama /opt/ollama /opt/ollama
-# Ollama serves one request at a time, since batching requests together changes
-# replies, and keeps the model loaded.
+# A request's seed fixes its reply only if Ollama serves one request at a time and
+# its llama-server saves no contexts to resume from. Saving them also takes most of
+# a request's time. Few threads, since they spin while the GPU works.
 ENV LIBAFL_LLM_LEAN=/opt/lean LIBAFL_LLM_NIGHTLY=/opt/lean-nightly \
-    OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=-1
+    OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=-1 \
+    LLAMA_ARG_CTX_CHECKPOINTS=0 LLAMA_ARG_CACHE_RAM=0 LLAMA_ARG_THREADS=4
 # Vast's SSH sessions do not get the image's environment, so login shells read it from here.
-RUN { env | grep -E '^(RUSTUP_HOME|CARGO_HOME|LIBAFL_LLM_[A-Z_]+|OLLAMA_[A-Z_]+)=' | sed 's/^/export /' \
+RUN { env | grep -E '^(RUSTUP_HOME|CARGO_HOME|(LIBAFL_LLM|OLLAMA|LLAMA_ARG)_[A-Z_]+)=' | sed 's/^/export /' \
       && echo 'export PATH="/opt/cargo/bin:/opt/ollama/bin:/usr/lib/llvm-18/bin:$PATH"'; } > /etc/profile.d/libafl-llm.sh
 WORKDIR /opt/libafl-llm
