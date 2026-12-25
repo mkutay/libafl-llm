@@ -11,6 +11,7 @@ and the SHA-256 of each local file.
 | Manifest | Contents | Expected official kernel verdict |
 | --- | --- | --- |
 | [seeds.json](seeds.json) | 91 tutorials, 97 tests of the kernel changes in Lean 4.38, 45 performance tests, 14 other tests and 4 bugs | Accept |
+| [renovation-binders.json](renovation-binders.json) | The 67 of those tests of Lean 4.38 that have a site with a binder in scope | Accept |
 | [controls.json](controls.json) | 6 negative controls | Reject |
 
 ## How the files were adapted
