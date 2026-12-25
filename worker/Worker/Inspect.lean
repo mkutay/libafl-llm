@@ -27,39 +27,19 @@ def binderText (n : Name) (bi : BinderInfo) (ty : String) : String :=
     | .instImplicit => ("[", "]")
   s!" {l}{n} : {ty}{r}"
 
-def universes (ps : List Name) (indent := "") : String :=
-  if ps.isEmpty then "" else indent ++ "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
+def universes (ps : List Name) : String :=
+  if ps.isEmpty then "" else "universe " ++ String.intercalate " " (ps.map toString) ++ "\n"
 
-/-- Byte limits of prompt fields: a term, an expected type, and a binder or
-dependency type. -/
+/-- Byte limits of prompt fields: a term, an expected type and the type of a binder. -/
 def termBytes : Nat := 1200
 def expectedBytes : Nat := 600
-def contextBytes : Nat := 400
-/-- The most constants whose signatures `typed` shows. -/
-def maxSignatures : Nat := 12
+def binderBytes : Nat := 400
 /-- Bounds on the walk of one type or value: the subterms it visits, the eligible
 sites it keeps, the length of a site's path and the binders in scope. -/
 def maxVisits : Nat := 2048
 def maxEligible : Nat := 128
 def maxPath : Nat := 256
 def maxBinders : Nat := 64
-
-/-- The signatures of the first `maxSignatures` constants that `es` use, in order of
-use. -/
-def signatures (es : Array Expr) : TermElabM String := do
-  let mut seen : NameSet := {}
-  let mut out := ""
-  for n in es.flatMap Expr.getUsedConstants do
-    if seen.size == maxSignatures || seen.contains n then continue
-    seen := seen.insert n
-    let some info := (<- getEnv).find? n | continue
-    let some ty <- observing? (withLCtx {} #[] (printExpr info.type contextBytes)) | continue
-    let ps := info.levelParams
-    let levels := if ps.isEmpty then "" else ".{" ++ String.intercalate ", " (ps.map toString) ++ "}"
-    -- As `printExpr` would print the constant.
-    let name <- unresolveNameGlobal n (fullNames := true)
-    out := out ++ "section\n" ++ universes ps "  " ++ s!"  #check (@{name}{levels} : {ty})\nend\n\n"
-  return out
 
 def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
   let raw <- printExpr (e.instantiateRev xs) termBytes
@@ -72,11 +52,10 @@ def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prep
   for x in xs do
     let decl <- x.fvarId!.getDecl
     names := names.push decl.userName
-    binders := binders ++ binderText decl.userName decl.binderInfo (<- printExpr decl.type contextBytes)
-  let context <- signatures #[e, expected]
+    binders := binders ++ binderText decl.userName decl.binderInfo (<- printExpr decl.type binderBytes)
   let declarations := universes ps ++ (if binders.isEmpty then "" else "variable" ++ binders ++ "\n")
   let ty <- printExpr expected expectedBytes
-  let context := context ++ declarations ++ "\n-- Expected type of the replacement\n#check (" ++ ty ++ ")\n\n"
+  let context := declarations ++ "\n-- Expected type of the replacement\n#check (" ++ ty ++ ")\n\n"
   return {site, original, universes := ps, locals := names, context}
 
 /-- `x` with its own heartbeat budget, or `none` with the state restored if it

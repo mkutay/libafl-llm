@@ -38,13 +38,9 @@ example :=
   x1 N.zero
 ```
 
-The `typed` prompt replaces the two scope lines with the following Lean declarations and checks.
+The `typed` prompt replaces the two scope lines with the following Lean declarations and check.
 
 ```lean
-section
-  #check (@N.zero : N)
-end
-
 universe u
 variable {x1 : N → Sort u}
 
@@ -103,7 +99,7 @@ The directory provided in `--output` receives the recorded run if everything suc
 
 ## Limits
 
-- **Where edits can go.** We edit the types and values of the definitions, theorems, opaque constants, axioms, inductive types and constructors that a file declares, including private ones and generated ones such as `casesOn`, but not names that Lean keeps for internal use, such as `_sunfold` or macro rules. After an edit to an inductive type, Lean infers the flags of its block again, such as `isK`. After any edit, the kernel regenerates the recursors of the edited and later inductive types, as the official checker does when it reads the export; if it rejects a block, the export keeps the old ones. Declarations that Lean derived from an edited block, such as `casesOn`, stay as they were, so they are checked against the edit. In each type and value we visit at most 2,048 subterms and keep at most 128 sites, and we skip terms over 1,200 bytes (600 for an expected type, 400 for a binder or dependency type). The `typed` prompt lists at most 12 constants.
+- **Where edits can go.** We edit the types and values of the definitions, theorems, opaque constants, axioms, inductive types and constructors that a file declares, including private ones and generated ones such as `casesOn`, but not names that Lean keeps for internal use, such as `_sunfold` or macro rules. After an edit to an inductive type, Lean infers the flags of its block again, such as `isK`. After any edit, the kernel regenerates the recursors of the edited and later inductive types, as the official checker does when it reads the export; if it rejects a block, the export keeps the old ones. Declarations that Lean derived from an edited block, such as `casesOn`, stay as they were, so they are checked against the edit. In each type and value we visit at most 2,048 subterms and keep at most 128 sites, and we skip terms over 1,200 bytes (600 for an expected type, 400 for the type of a binder).
 - **What Lean accepts.** Replies are ordinary Lean terms, notation and `match` included. A term followed by its type, `e : T`, reads as `(e : T)`. They see the instances, notation, namespace and open declarations that Lean had at the start of the edited declaration's command, so an `open … in` or the namespace of a dotted name such as `def Foo.bar` does not apply. A reply is invalid if it leaves a `_` unsolved, uses `sorry`, adds an axiom (as `native_decide` does), fails to elaborate or runs out of heartbeats, and out of scope if it names an identifier, constant or universe that is not in scope.
 - **What coverage means.** We measure only the official kernel, without two of its hash tables whose work depends on memory addresses. Coverage includes kernel code reached while reading exports; a rejected run stops at the rejected declaration. Timed-out runs have no complete profile and do not count.
 - **Process limits.** Checkers have a 30-second deadline by default (`--timeout-ms`), and the Lean worker 60 seconds for each request (`--worker-timeout-ms`); slower hosts need more for the largest `perf/` seeds. Output size and child processes are not bounded.

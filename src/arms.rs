@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum Arm {
     /// The original subterm and the names of the locals in scope.
     Minimal,
-    /// Also include the expected type and the types of locals and dependencies.
+    /// Also include the expected type and the types of the locals.
     Typed,
 }
 
