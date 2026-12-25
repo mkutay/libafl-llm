@@ -31,12 +31,21 @@ def classify (msg : MessageData) : TermElabM Refusal := do
     .outOfScope text
   else .invalid text
 
+/-- Parses `src` as one term. Models often add its type, as in `e : T`, which Lean
+reads only in parentheses. -/
+def parseTerm (env : Environment) (src : String) : Option Syntax :=
+  match Parser.runParserCategory env `term src with
+  | .ok stx => some stx
+  | .error _ =>
+    (Parser.runParserCategory env `term s!"({src}\n)").toOption.filter
+      (fun stx => stx.isOfKind ``Parser.Term.typeAscription)
+
 /-- Elaborates `src` under the locals `xs` with no expected type: the checkers
 decide whether it fits the site. Lean binds an undeclared universe name as it
 would an auto-bound one, but no undeclared local, so the scope check below
 refuses both. Exceeding a limit makes the term invalid. -/
 def readTerm (xs : Array Expr) (src : String) : TermElabM (Except Refusal Expr) := do
-  let .ok stx := Parser.runParserCategory (<- getEnv) `term src
+  let some stx := parseTerm (<- getEnv) src
     | return .error (.invalid "expected one Lean term")
   let params <- getLevelNames
   let elaborate : TermElabM (Except Refusal Expr) := withReader (fun ctx => {ctx with

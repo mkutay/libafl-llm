@@ -10,6 +10,7 @@ namespace Tests
   let site : Array Step := #[.lamBody, .lamBody]
   let cases := [("x2", "accepted"), ("(fun y => y) x2", "unchanged"), ("x1", "rejected"),
     ("match x2 with | y => y", "accepted"), ("let z := x2; z", "accepted"),
+    ("x2 : x1", "accepted"), ("x1 : Type", "rejected"), ("x2 : Type", "invalid"), ("x2) (x2", "invalid"),
     ("x2 +", "invalid"), ("sorry", "invalid"), ("(_ : x1)", "invalid"),
     ("x3", "out of scope"), ("(fun (_ : Sort w) => x2) PUnit.{w}", "out of scope"), ("choose x1 x2", "out of scope")]
   for (reply, expected) in cases do
