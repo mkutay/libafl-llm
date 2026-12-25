@@ -10,9 +10,15 @@ from manifest import manifest
 class ManifestTests(unittest.TestCase):
     def test_reproduces_the_bundled_manifests(self) -> None:
         root = Path(__file__).resolve().parents[1] / "seeds"
-        controls = root / "controls"
-        groups = [d for d in root.iterdir() if d.is_dir() and d != controls]
-        for name, sources in [("seeds", groups), ("controls", [controls])]:
+        controls, tests = root / "controls", root / "lean-tests"
+        groups = [
+            d for d in root.iterdir() if d.is_dir() and d not in (controls, tests)
+        ]
+        for name, sources in [
+            ("seeds", groups),
+            ("controls", [controls]),
+            ("lean-tests", [tests]),
+        ]:
             expected = (root / f"{name}.json").read_text()
             revision = json.loads(expected)["revision"]
             self.assertEqual(manifest(root, sources, revision), expected)
