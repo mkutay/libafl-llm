@@ -56,7 +56,7 @@ class CompareTests(unittest.TestCase):
             "summary.json": {},
             "calibration.json": {"seeds": [parent, {"admitted": False}]},
             "regions.json": [["a.cpp", "f", [1, 1, 1, 9]]],
-            "run.json": {"sampling": {"num_predict": 100}},
+            "run.json": {"schema_version": 7, "sampling": {"num_predict": 100}},
             "floor.json": list(floor),
         }.items():
             (run / file).write_text(json.dumps(content))
@@ -165,6 +165,12 @@ class CompareTests(unittest.TestCase):
         self.write("typed-1", [attempt({1}) | {"seed": 8}])
         with self.assertRaisesRegex(SystemExit, "visits of seed 1 differ"):
             self.report()
+
+    def test_a_run_with_the_old_floor_is_refused(self) -> None:
+        run = self.write("minimal-1", [attempt({1})])
+        (run / "run.json").write_text(json.dumps({"schema_version": 6}))
+        with self.assertRaisesRegex(SystemExit, "schema version 6"):
+            compare.Run.load(run, 2)
 
     def test_only_complete_profiles_have_regions(self) -> None:
         self.assertEqual(compare.regions(coverage({3, 9})), {3, 9})

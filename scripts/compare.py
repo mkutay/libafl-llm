@@ -75,6 +75,10 @@ class Run:
             return json.loads((directory / name).read_text(encoding="utf-8"))
 
         read("summary.json")  # A run without a summary did not finish.
+        run = read("run.json")
+        version = run.get("schema_version")
+        if version != 7:  # Before 7, the floor was a set of regions.
+            raise SystemExit(f"{directory}: unsupported run schema version {version}")
         lines = (directory / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
         attempts = [json.loads(line) for line in lines]
         parents = {
@@ -84,7 +88,7 @@ class Run:
         }
         # A request without token counts costs an average prompt and the longest output.
         prompts = [a["tokens"][0] for a in attempts if a["tokens"]]
-        longest = read("run.json")["sampling"]["num_predict"]
+        longest = run["sampling"]["num_predict"]
         unknown = [sum(prompts) / len(prompts) if prompts else 0, longest]
 
         def judged(row: dict) -> Result:
