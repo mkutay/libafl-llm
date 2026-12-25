@@ -2,7 +2,7 @@
 
 Here, we fuzz the official [Lean 4](https://lean-lang.org/) kernel with Gemma 4 using Rust on [LibAFL](https://github.com/AFLplusplus/LibAFL). We use the LLM to mutate the seed declarations, which come from [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena), see the [bundled sources](seeds/README.md).
 
-This is interesting because the kernel is the core of Lean and a bug in it can _verify_ a false theorem, so making sure that the kernel is actually correct is very important. Moreover, for the model, does local context make mutations more effective per unit of inference cost? This is the research question we are trying to answer. For this, we compare two approaches: a `minimal` prompt that stops at the subterm level, and a `typed` prompt that adds the expected type and types of binders and constants.
+This is interesting because the kernel is the core of Lean and a bug in it can _verify_ a false theorem, so making sure that the kernel is actually correct is very important. Moreover, for the model, does local context make mutations more effective per unit of inference cost? This is the research question we are trying to answer. For this, we compare two approaches: a `minimal` prompt that stops at the subterm level, and a `typed` prompt that adds the expected type and the types of the binders in scope.
 
 Furthermore, each request carries an _intent_ that sets the goal and the measure of success.
 
