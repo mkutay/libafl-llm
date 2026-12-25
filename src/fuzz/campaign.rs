@@ -38,7 +38,7 @@ use crate::{
     mutator::{Attempt, Journal, Local, Outcome},
     ollama::{DEFAULTS, Sampling},
     sha256,
-    summary::{Known, Lead, Summary},
+    summary::{Lead, Summary},
 };
 
 /// Campaign settings serialized into `run.json`.
@@ -193,26 +193,16 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     });
     write_json(&output.join("leads.json"), &leads)?;
     rechecks?;
-    let floor = trivial_floor(
-        &attempts,
-        &mut parents.into_inner(),
-        &kernels,
-        output,
-        &baseline,
-    )?;
+    trivial_floor(&attempts, &mut parents.into_inner(), &kernels, output)?;
     fs::remove_dir_all(&kernels.work)?;
 
     let model_unchanged = model
         .digest()
         .map(|final_digest| Some(final_digest) == model_digest);
-    let known = Known {
-        seeds: &baseline,
-        floor: &floor,
-    };
     let summary = Summary::new(
         &attempts,
-        &known,
-        kernels.checkers.profiler.regions(),
+        kernels.checkers.profiler.regions().len(),
+        &baseline,
         &leads,
         state.corpus().count(),
         model_unchanged.as_ref().ok().copied(),

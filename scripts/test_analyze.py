@@ -52,7 +52,7 @@ class AnalyzeTests(unittest.TestCase):
             {"intent": "same", "reply": "Prop", "checked": None},
             {"intent": "same", "reply": "Prop", "disposition": "unchanged"},
         ]
-        for version in range(2, 7):
+        for version in range(2, 8):
             with self.subTest(version=version):
                 report = analyze({"schema_version": version}, attempts)
                 self.assertEqual(report["kernel_errors"], {"type mismatch": 1})

@@ -1,151 +1,151 @@
-"""Compare two arms at the same inference cost, over paired runs.
+"""Compare what two arms made of the same visits, at the same inference cost.
 
-DIRECTORY holds one run per arm and request seed, named ARM-SEED. A run counts up
-to the last request that fits in the budget. An arm leads if it reaches more new
-regions beyond the trivial floor on at least WINS seeds and over all of them."""
+DIRECTORY holds one run per arm and request seed, named ARM-SEED, with a fixed
+corpus. Visits are grouped by intent and by whether a binder is in scope. In each
+group, an arm's requests count in order until the cost of the cheaper arm is
+spent. The floor is the rejections that constant replies give at any visited site.
+The p-values are two-sided and come from swapping the arms, for all visits to a
+parent at once, so that no single seed decides."""
 
 import argparse
 import json
-from collections import Counter
-from dataclasses import dataclass
+import random
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from itertools import accumulate
 from pathlib import Path
 
 VISIT = ("parent", "site", "seed", "intent")
+SITES: dict[str, Callable[[int], bool]] = {
+    "all sites": lambda binders: True,
+    "no binder in scope": lambda binders: binders == 0,
+    "a binder in scope": lambda binders: binders > 0,
+}
 
 
-def regions(coverage: dict | None) -> set[int]:
-    """The regions of a complete profile. Before schema 6 they were a list."""
+@dataclass(frozen=True)
+class Result:
+    """What became of one arm's request."""
+
+    cost: float
+    elaborates: bool = False
+    accepted: str | None = None
+    """The mutant, if the official kernel accepts it."""
+    rejection: frozenset[int] = frozenset()
+    """The way to a rejection: the kernel regions that the rejected mutant's run
+    reaches and its parent's does not."""
+
+
+Visit = tuple[str, Result, Result]
+"""A parent and what each arm made of the same request to edit it."""
+Floor = set[frozenset[int]]
+"""The ways to a rejection that constant replies take."""
+
+
+def measures(results: list[Result], floor: Floor) -> dict[str, int]:
+    ways = {r.rejection for r in results if r.rejection}
+    return {
+        "replies that elaborate": sum(r.elaborates for r in results),
+        "accepted mutants": len({r.accepted for r in results if r.accepted}),
+        "distinct rejections": len(ways),
+        "distinct rejections above the floor": len(ways - floor),
+    }
+
+
+def regions(coverage: dict | None) -> frozenset[int]:
+    """The regions of a complete profile."""
     if not coverage or not coverage["complete"]:
-        return set()
-    recorded = coverage["regions"]
-    if isinstance(recorded, list):
-        return set(recorded)
-    bitmap = bytes.fromhex(recorded)
-    return {i for i in range(8 * len(bitmap)) if bitmap[i // 8] >> i % 8 & 1}
+        return frozenset()
+    bitmap = bytes.fromhex(coverage["regions"])
+    return frozenset(i for i in range(8 * len(bitmap)) if bitmap[i // 8] >> i % 8 & 1)
 
 
 @dataclass
 class Run:
-    attempts: list[dict]
-    baseline: set[int]
-    floor: dict
-    catalog: list
-    longest: int
-    """The most output tokens of a request."""
+    visits: list[list]
+    binders: list[int]
+    results: list[Result]
+    floor: Floor
+    kernel: list
 
     @classmethod
-    def load(cls, directory: Path) -> "Run":
+    def load(cls, directory: Path, k: float) -> "Run":
         def read(name: str):
             return json.loads((directory / name).read_text(encoding="utf-8"))
 
-        # A run without a summary did not finish.
-        read("summary.json")
+        read("summary.json")  # A run without a summary did not finish.
         lines = (directory / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
-        seeds = [s for s in read("calibration.json")["seeds"] if s["admitted"]]
+        attempts = [json.loads(line) for line in lines]
+        parents = {
+            seed["sha256"]: regions(seed["checked"]["coverage"])
+            for seed in read("calibration.json")["seeds"]
+            if seed["admitted"]
+        }
+        # A request without token counts costs an average prompt and the longest output.
+        prompts = [a["tokens"][0] for a in attempts if a["tokens"]]
+        longest = read("run.json")["sampling"]["num_predict"]
+        unknown = [sum(prompts) / len(prompts) if prompts else 0, longest]
+
+        def judged(row: dict) -> Result:
+            match row["checked"]["official"]["verdict"]:
+                case "accepted":
+                    return Result(0, True, accepted=row["mutant"])
+                case "rejected":
+                    reached = regions(row["checked"]["coverage"])
+                    return Result(0, True, rejection=reached - parents[row["parent"]])
+            return Result(0, True)
+
+        # A run checks a mutant once. A duplicate that it never checked is a seed.
+        checked = {a["mutant"]: judged(a) for a in attempts if "checked" in a}
+
+        def result(attempt: dict) -> Result:
+            prompt, output = attempt["tokens"] or unknown
+            elaborates = attempt["disposition"] in ("unchanged", "duplicate", "checked")
+            made = checked.get(attempt.get("mutant"), Result(0, elaborates))
+            return replace(made, cost=prompt + k * output)
+
         return cls(
-            attempts=[json.loads(line) for line in lines],
-            baseline=set().union(*(regions(s["checked"]["coverage"]) for s in seeds)),
-            floor=read("floor.json"),
-            catalog=read("regions.json"),
-            longest=read("run.json")["sampling"]["num_predict"],
+            visits=[[a[key] for key in VISIT] for a in attempts],
+            binders=[a["site"]["depth"] for a in attempts],
+            results=[result(a) for a in attempts],
+            floor={judged(c).rejection for c in read("floor.json") if "checked" in c},
+            kernel=read("regions.json"),
         )
 
-    def within(self, budget: float, k: float) -> list[dict]:
-        """The first attempts whose cost, prompt plus k times output tokens, fits.
 
-        A request without token counts costs an average prompt and the longest output."""
-        tokens = [a["tokens"] for a in self.attempts]
-        prompts = [t[0] for t in tokens if t]
-        unknown = [sum(prompts) / len(prompts) if prompts else 0, self.longest]
-        spent = 0.0
-        for count, (prompt, output) in enumerate(t or unknown for t in tokens):
-            spent += prompt + k * output
-            if spent > budget:
-                return self.attempts[:count]
-        if spent == budget:
-            return self.attempts
-        raise SystemExit(f"a run cost only {spent:.0f}, less than the budget")
-
-    def new(self, attempt: dict) -> set[int]:
-        """The regions beyond the seeds that an accepted mutant reaches."""
-        if attempt["disposition"] != "checked":
-            return set()
-        checked = attempt["checked"]
-        if checked["official"]["verdict"] != "accepted":
-            return set()
-        return regions(checked["coverage"]) - self.baseline
-
-
-def outcome(attempt: dict) -> str:
-    if attempt["disposition"] == "checked":
-        return attempt["checked"]["official"]["verdict"]
-    return attempt["disposition"]
-
-
-def measure(runs: list[Run], budget: float, k: float) -> dict:
-    """An arm's measures for each request seed, and their unions over the seeds."""
-    counts = {
-        "requests": [],
-        "beyond_floor": [],
-        "without_largest_reply": [],
-        "new": [],
-    }
-    union = {"beyond_floor": set(), "new": set(), "accepted_mutants": set()}
-    outcomes = Counter()
-    for run in runs:
-        attempts = run.within(budget, k)
-        new = [run.new(a) for a in attempts]
-        beyond = [n - set(run.floor["regions"]) for n in new]
-        others = (beyond[:i] + beyond[i + 1 :] for i in range(len(beyond)))
-        counts["requests"].append(len(attempts))
-        counts["new"].append(len(set().union(*new)))
-        counts["beyond_floor"].append(len(set().union(*beyond)))
-        counts["without_largest_reply"].append(
-            min((len(set().union(*rest)) for rest in others), default=0)
-        )
-        union["new"].update(*new)
-        union["beyond_floor"].update(*beyond)
-        accepted = (a["mutant"] for a in attempts if outcome(a) == "accepted")
-        union["accepted_mutants"].update(accepted)
-        outcomes.update(map(outcome, attempts))
-    sizes = {name: len(members) for name, members in union.items()}
-    return {**counts, "union": sizes, "outcomes": dict(outcomes)}
-
-
-def check_pairs(first: list[Run], second: list[Run]) -> None:
-    """Paired runs differ only in what the model saw."""
-    for seed, (a, b) in enumerate(zip(first, second, strict=True), start=1):
-        visits = [[[x[key] for key in VISIT] for x in run.attempts] for run in (a, b)]
-        if visits[0] != visits[1]:
-            raise SystemExit(f"the visits of seed {seed} differ")
-        if a.floor["regions"] != b.floor["regions"]:
-            raise SystemExit(f"the floors of seed {seed} differ")
-    runs = [*first, *second]
-    if any(
-        (r.catalog, r.baseline) != (runs[0].catalog, runs[0].baseline) for r in runs
-    ):
-        raise SystemExit("the runs differ in their kernel or seeds")
-
-
-def compare(
-    directory: Path, arms: list[str], seeds: int, budget: float, k: float, wins: int
-) -> dict:
-    runs = {
-        arm: [Run.load(directory / f"{arm}-{s}") for s in range(1, seeds + 1)]
-        for arm in arms
-    }
-    check_pairs(*runs.values())
-    measures = {arm: measure(runs[arm], budget, k) for arm in arms}
-    counts = [measures[arm]["beyond_floor"] for arm in arms]
-    won = {
-        arms[0]: sum(a > b for a, b in zip(*counts, strict=True)),
-        arms[1]: sum(b > a for a, b in zip(*counts, strict=True)),
-    }
-    reached = {arm: measures[arm]["union"]["beyond_floor"] for arm in arms}
-    leaders = [
-        arm for arm in arms if won[arm] >= wins and reached[arm] > min(reached.values())
+def counts(visits: list[Visit], floor: Floor) -> list[dict[str, int]]:
+    """Every measure of both arms, within the cost of the cheaper one."""
+    _, *arms = zip(*visits, strict=True)
+    spent = [list(accumulate(r.cost for r in arm)) for arm in arms]
+    budget = min(costs[-1] for costs in spent)
+    within = [
+        [r for r, cost in zip(arm, costs, strict=True) if cost <= budget]
+        for arm, costs in zip(arms, spent, strict=True)
     ]
-    return {"arms": measures, "seeds_won": won, "leader": next(iter(leaders), None)}
+    return [measures(arm, floor) for arm in within]
+
+
+def compare(visits: list[Visit], arms: list[str], floor: Floor, swaps: int) -> dict:
+    first, second = counts(visits, floor)
+    extreme = dict.fromkeys(first, 0)
+    parents = sorted({parent for parent, _, _ in visits})
+    rng = random.Random(0)
+    for _ in range(swaps):
+        kept = {parent for parent in parents if rng.random() < 0.5}
+        swapped = [(p, a, b) if p in kept else (p, b, a) for p, a, b in visits]
+        a, b = counts(swapped, floor)
+        for name in extreme:
+            seen = abs(second[name] - first[name])
+            extreme[name] += abs(b[name] - a[name]) >= seen
+    return {"visits": len(visits)} | {
+        name: {
+            arms[0]: first[name],
+            arms[1]: second[name],
+            "p": round((n + 1) / (swaps + 1), 4),
+        }
+        for name, n in extreme.items()
+    }
 
 
 def main() -> None:
@@ -153,10 +153,34 @@ def main() -> None:
     parser.add_argument("directory", type=Path)
     parser.add_argument("--arms", nargs=2, default=["minimal", "typed"])
     parser.add_argument("--seeds", type=int, default=10)
-    parser.add_argument("--budget", type=float, required=True)
     parser.add_argument("--k", type=float, required=True)
-    parser.add_argument("--wins", type=int, default=8)
-    print(json.dumps(compare(**vars(parser.parse_args())), indent=2))
+    parser.add_argument("--swaps", type=int, default=2000)
+    options = parser.parse_args()
+    runs = [
+        [
+            Run.load(options.directory / f"{arm}-{seed}", options.k)
+            for arm in options.arms
+        ]
+        for seed in range(1, options.seeds + 1)
+    ]
+    if any(run.kernel != runs[0][0].kernel for pair in runs for run in pair):
+        raise SystemExit("the runs differ in their kernel")
+    floor = set().union(*(run.floor for pair in runs for run in pair)) - {frozenset()}
+    groups = defaultdict(list)
+    for seed, (first, second) in enumerate(runs, start=1):
+        if first.visits != second.visits:
+            raise SystemExit(f"the visits of seed {seed} differ")
+        for (parent, *_, intent), binders, *pair in zip(
+            first.visits, first.binders, first.results, second.results, strict=True
+        ):
+            for site, holds in SITES.items():
+                if holds(binders):
+                    groups["all intents", site].append((parent, *pair))
+                    groups[intent, site].append((parent, *pair))
+    compared = defaultdict(dict)
+    for (goal, site), visits in sorted(groups.items()):
+        compared[goal][site] = compare(visits, options.arms, floor, options.swaps)
+    print(json.dumps({"floor": len(floor)} | compared, indent=2))
 
 
 if __name__ == "__main__":

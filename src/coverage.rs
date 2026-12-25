@@ -71,12 +71,6 @@ mod bitmap {
     }
 }
 
-/// Whether a region only builds or catches a kernel exception, which is not
-/// checking.
-pub fn reports(region: &Region) -> bool {
-    region.0 == "kernel_exception.h" || region.1.contains("exception")
-}
-
 /// Converts the official checker's profiles, as a run records it.
 #[derive(Serialize)]
 pub struct Profiler {
@@ -255,18 +249,6 @@ mod tests {
                 "{broken}"
             );
         }
-    }
-
-    #[test]
-    fn exception_code_only_reports() {
-        let region =
-            |file: &str, function: &str| (file.to_owned(), function.to_owned(), [1, 1, 1, 9]);
-        assert!(reports(&region("kernel_exception.h", "what")));
-        assert!(reports(&region(
-            "type_checker.cpp",
-            "catch_kernel_exceptions"
-        )));
-        assert!(!reports(&region("type_checker.cpp", "whnf_core")));
     }
 
     #[test]

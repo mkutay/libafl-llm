@@ -8,9 +8,9 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 
 | Intent     | Edit                                            | Measured by                            |
 | ---------- | ----------------------------------------------- | -------------------------------------- |
-| `same`     | the same value by a route the kernel must check | new regions from accepted runs         |
-| `near`     | a nearly equal value                            | new checking regions                   |
-| `boundary` | a value at a typing rule's boundary             | new checking regions and verdicts      |
+| `same`     | the same value by a route the kernel must check | accepted mutants                       |
+| `near`     | a nearly equal value                            | distinct rejections                    |
+| `boundary` | a value at a typing rule's boundary             | distinct rejections                    |
 
 ## How it works
 
@@ -54,9 +54,12 @@ variable {x1 : N → Sort u}
 
 ### Measures
 
-- **New regions beyond the trivial floor**, the primary measure: kernel code regions that no seed reached and that a mutant accepted by the official kernel did, minus those that the trivial reply `let y := (orig :); @y` reaches at the sites the run visited. Any accepted edit that changes an inferred type takes the kernel down its general definitional-equality path once, and so does the trivial reply, so the floor keeps that path from deciding the measure. Each run checks the trivial reply once per visited site (`floor.json`); if some of them don't elaborate or finish checking, `floor_incomplete_sites` counts them and the measure becomes an upper bound.
-- **New regions from accepted runs**: the same without the floor.
-- **New checking regions**: new regions reached by any completed run, accepted or not, except code that only builds or catches a kernel exception. Near misses that the kernel checks deeply count here.
+We compare two arms on the same visits and at the same inference cost, for each intent and split by whether a binder is in scope.
+
+- **Distinct rejections above the floor**, the primary measure: the way a rejected mutant takes through the kernel is the set of code regions that its run reaches and its parent's run does not. Mutants that take the same way count once, and a way that a constant reply also takes does not count: `Prop`, `Type`, `fun (x : Prop) => x` and the nearest variable need no model, and tried at every visited site (`floor.json`) they are rejected in more ways than the model's replies are. We do not count new regions from accepted mutants, because on Lean 4.38 none has reached a region that Lean's own library and the seeds do not.
+- **Distinct rejections**: the same without the floor.
+- **Accepted mutants**, for `same`. Wrapping the original in a `let` or a function counts too, and so does a constant that happens to fit, so read this one with care.
+- **Replies that elaborate**: how much of the model's output gets as far as an edit.
 - **Kernel work**: the sum of every region's execution count in a run. Unlike checker time, it is deterministic.
 
 A region is a span of C++ under `src/kernel/` in the Lean code.

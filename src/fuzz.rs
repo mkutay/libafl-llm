@@ -121,6 +121,10 @@ impl Kernels {
             .ok_or("a parent is not in the corpus")?;
         self.checkers.check(export, &self.work, comparisons)
     }
+
+    fn check_official(&self, export: &[u8]) -> Result<Checked> {
+        self.checkers.check(export, &self.work, &BTreeSet::new())
+    }
 }
 
 fn require_checker_setup(checked: &Checked, context: impl Display) -> Result<()> {

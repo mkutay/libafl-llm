@@ -1,137 +1,67 @@
-//! Check trivial wrappers for both commands and measure the floor of a campaign.
+//! Measure the trivial floor of a campaign: what replies that need no model reach.
 
-use std::{
-    collections::{BTreeSet, HashSet},
-    fs,
-    path::Path,
-};
+use std::{collections::HashSet, path::Path};
 
 use serde::Serialize;
 
 use super::{Kernels, require_checker_setup, write_json};
 use crate::{
     Result,
-    checkers::Verdict,
-    lean::{Frontend, Parents, Prepared, Site},
+    lean::{Parents, Site},
     mutator::{Attempt, Outcome, edit},
     sha256,
-    summary::TrivialFloor,
 };
 
-/// The reply whose regions form the trivial floor: the original subterm,
-/// unchanged, bound by a `let`. `(e :)` elaborates it by itself, as the worker
-/// does with a reply, and `@y` stops Lean inserting implicit arguments.
-fn wrapper(original: &str) -> String {
-    format!("let y := ({original} :); @y")
-}
+/// Replies that take nothing from their site. Its nearest variable is one more.
+const CONSTANTS: [&str; 3] = ["Prop", "Type", "fun (x : Prop) => x"];
 
-/// `floor.json`: the template, the floor's regions and every wrapped site.
+/// A row of `floor.json`: what became of a constant reply at a visited site.
 #[derive(Serialize)]
-struct Floor<'a> {
-    template: String,
-    /// Regions beyond the seeds that accepted wrappers reach.
-    regions: &'a BTreeSet<u32>,
-    /// Sites whose wrapper the official kernel did not settle.
-    incomplete_sites: usize,
-    sites: Vec<FloorSite<'a>>,
-}
-
-#[derive(Serialize)]
-struct FloorSite<'a> {
+struct Constant<'a> {
     parent: &'a str,
     site: &'a Site,
+    reply: &'a str,
     #[serde(flatten)]
-    wrapper: Wrapper,
+    outcome: Outcome,
 }
 
-/// The wrapper of one site, checked as a reply would be.
-#[derive(Serialize)]
-pub(super) struct Wrapper {
-    reply: String,
-    #[serde(flatten)]
-    pub(super) outcome: Outcome,
-}
-
-impl Kernels {
-    pub(super) fn check_wrapper(
-        &self,
-        frontend: &mut Frontend,
-        output: &Path,
-        parent: &str,
-        prepared: &Prepared,
-    ) -> Result<Wrapper> {
-        let reply = wrapper(&prepared.original);
-        let outcome = match edit(frontend, parent, &prepared.site, &reply) {
-            Err(outcome) => outcome,
-            Ok(bytes) => {
-                let mutant = sha256(&bytes);
-                let path = output.join("inputs").join(format!("{mutant}.ndjson"));
-                fs::write(path, &bytes)?;
-                let checked = Box::new(self.check(&bytes, parent)?);
-                Outcome::Checked { mutant, checked }
-            }
-        };
-        Ok(Wrapper { reply, outcome })
-    }
-}
-
-/// Checks the wrapper of every distinct visited site and writes `floor.json`.
-/// The regions beyond `baseline` that accepted wrappers reach are the ones the
-/// measure does not credit to replies at the same visits. A wrapper that the
-/// official kernel rejects adds none, as a rejected reply would not. One that
-/// it neither accepts with a complete profile nor rejects leaves the floor
-/// incomplete at its site.
+/// Checks the constant replies at every distinct visited site with the official
+/// kernel only, and writes `floor.json`.
 pub(super) fn trivial_floor(
     attempts: &[Attempt],
-    parents: &mut Parents,
-    executor: &Kernels,
+    Parents { frontend, entries }: &mut Parents,
+    kernels: &Kernels,
     output: &Path,
-    baseline: &BTreeSet<u32>,
-) -> Result<TrivialFloor> {
-    let mut regions = BTreeSet::new();
-    let mut incomplete_sites = 0;
+) -> Result<()> {
     let mut visited = HashSet::new();
-    let mut sites = Vec::new();
+    let mut floor = Vec::new();
     for Attempt { request, .. } in attempts {
-        if !visited.insert((&request.parent, &request.site)) {
+        let (parent, site) = (&request.parent, &request.site);
+        if !visited.insert((parent, site)) {
             continue;
         }
-        let prepared = parents
-            .entries
-            .get(&request.parent)
-            .and_then(|targets| targets.iter().flatten().find(|p| p.site == request.site))
+        let prepared = entries
+            .get(parent)
+            .and_then(|targets| targets.iter().flatten().find(|p| p.site == *site))
             .ok_or("a visited site was not prepared")?;
-        let wrapper =
-            executor.check_wrapper(&mut parents.frontend, output, &request.parent, prepared)?;
-        let settled = match wrapper.outcome.checked() {
-            Some(checked) => {
-                require_checker_setup(checked, "while checking the trivial floor")?;
-                match (checked.official.verdict, &checked.coverage) {
-                    (Verdict::Accepted, Some(profile)) if profile.complete => {
-                        regions.extend(profile.regions.iter().filter(|r| !baseline.contains(*r)));
-                        true
-                    }
-                    (verdict, _) => verdict == Verdict::Rejected,
+        let nearest = prepared.locals.last().map(String::as_str);
+        for reply in CONSTANTS.into_iter().chain(nearest) {
+            let outcome = match edit(frontend, parent, site, reply) {
+                Err(outcome) => outcome,
+                Ok(bytes) => {
+                    let checked = Box::new(kernels.check_official(&bytes)?);
+                    require_checker_setup(&checked, "while checking the trivial floor")?;
+                    let mutant = sha256(&bytes);
+                    Outcome::Checked { mutant, checked }
                 }
-            }
-            None => false,
-        };
-        incomplete_sites += usize::from(!settled);
-        sites.push(FloorSite {
-            parent: &request.parent,
-            site: &request.site,
-            wrapper,
-        });
+            };
+            floor.push(Constant {
+                parent,
+                site,
+                reply,
+                outcome,
+            });
+        }
     }
-    let floor = Floor {
-        template: wrapper("orig"),
-        regions: &regions,
-        incomplete_sites,
-        sites,
-    };
-    write_json(&output.join("floor.json"), &floor)?;
-    Ok(TrivialFloor {
-        regions,
-        incomplete_sites,
-    })
+    write_json(&output.join("floor.json"), &floor)
 }

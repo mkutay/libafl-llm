@@ -31,8 +31,8 @@ use crate::{
     sha256,
 };
 
-/// What became of a reply. A mutant is the SHA-256 of its export, which is
-/// saved in `inputs/` once checked.
+/// What became of a reply. A mutant is the SHA-256 of its export. `inputs/` keeps
+/// the exports that requests lead to.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum Outcome {

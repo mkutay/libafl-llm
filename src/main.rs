@@ -48,20 +48,12 @@ fn campaign(config: &Config) -> Result<()> {
     );
     let summary = fuzz::run(config, &mut model)?;
     let totals = &summary.totals;
-    let beyond = totals.coverage.new_regions_beyond_floor;
-    let beyond = match summary.floor_incomplete_sites {
-        0 => format!("{beyond} beyond the trivial floor"),
-        sites => format!(
-            "at most {beyond} beyond the trivial floor, which is incomplete at {sites} sites"
-        ),
-    };
     println!(
-        "{} requests, {} checked, {} admitted, {} new regions from accepted runs ({beyond}), {} new checking regions, {} leads ({} reproduced)",
+        "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} leads ({} reproduced)",
         totals.requests,
         totals.dispositions.get(&Disposition::Checked).unwrap_or(&0),
         totals.admitted,
-        totals.coverage.new_regions,
-        totals.coverage.new_checking_regions,
+        totals.new_regions,
         summary.leads,
         summary.reproduced_leads
     );

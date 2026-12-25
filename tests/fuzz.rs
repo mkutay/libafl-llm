@@ -239,7 +239,8 @@ fn fixture(name: &str) -> Value {
     };
     let bytes = export_bytes(name);
     let app = json!({"bytes": format!("{bytes}{{\"app\":true}}\n")});
-    let floor = json!({"bytes": format!("{bytes}{{\"app\":\"floor\"}}\n")});
+    let let_ = json!({"bytes": format!("{bytes}{{\"letE\":true}}\n")});
+    let wrapper = json!({"bytes": format!("{bytes}{{\"app\":\"wrapper\"}}\n")});
     let mut fixture = json!({
         "bytes": bytes,
         "sites": {"targets": targets, "sites": sites, "eligible": eligible},
@@ -251,15 +252,15 @@ fn fixture(name: &str) -> Value {
             "fail frontend": {"error": "worker error"},
             BETA: app,
             "(fun (y : Type) => y) Prop": app,
-            LET: {"bytes": format!("{bytes}{{\"letE\":true}}\n")},
+            LET: let_,
+            "Type": let_,
             NESTED: {"bytes": format!("{bytes}{{\"app\":\"nested\"}}\n")},
-            "let y := (Prop :); @y": floor,
+            "let y := (Prop :); @y": wrapper,
         },
     });
     if name == SITE_SAMPLE {
         fixture["replies"]["let y := (x1 :); @y"] = app;
-        fixture["replies"]["let y := (x2 :); @y"] =
-            json!({"bytes": format!("{bytes}{{\"letE\":true}}\n")});
+        fixture["replies"]["let y := (x2 :); @y"] = let_;
     }
     fixture
 }
@@ -629,7 +630,7 @@ fn run_records_the_configuration_and_toolchain() {
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 6);
+    assert_eq!(run["schema_version"], 7);
     assert_eq!(run["seeds"], json!(config.harness.seeds));
     assert_eq!(run["group"], config.harness.group);
     assert_eq!(run["controls"], json!(config.harness.controls));
@@ -824,7 +825,7 @@ const ALL_ACCEPTED: &str =
     "official=Accepted/con-leche=Accepted/con-ron=Accepted/nightly=Accepted/paranoid=Accepted";
 
 #[test]
-fn coverage_distinguishes_acceptance_from_checking() {
+fn only_accepted_mutants_add_regions() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 2, false);
     replay(&config, &[BETA, LET]).unwrap();
@@ -836,17 +837,11 @@ fn coverage_distinguishes_acceptance_from_checking() {
             "official=Rejected/con-leche=Rejected/con-ron=Rejected/nightly=Accepted/paranoid=Rejected": 1
         })
     );
-    assert_eq!(
-        summary["coverage"],
-        json!({
-            "new_regions": 1, "new_regions_beyond_floor": 0,
-            "new_checking_regions": 2, "partial_runs": 0
-        })
-    );
+    assert_eq!(summary["new_regions"], 1);
+    assert_eq!(summary["partial_runs"], 0);
     assert_eq!(summary["admitted"], 0);
     assert_eq!(summary["corpus"], 1);
     assert_eq!(summary["kernel_regions"], 3);
-    assert_eq!(summary["reporting_regions"], 0);
     assert_eq!(summary["official_timeouts"], 0);
     assert_eq!(summary["seed_regions"], 1);
     assert_eq!(summary["leads"], 1);
@@ -870,101 +865,43 @@ fn coverage_distinguishes_acceptance_from_checking() {
 }
 
 #[test]
-fn the_trivial_floor_wraps_each_visited_site_once() {
+fn the_trivial_floor_tries_each_constant_once_at_every_visited_site() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE, IDENTITY], Arm::Minimal, 6, false);
-    let summary = replay(&config, &[BETA, "Prop", "Prop", "Prop", "Prop", "Prop"]).unwrap();
-    let log = attempts(&config);
+    replay(&config, &[BETA, "Prop", "Prop", "Prop", "Prop", "Prop"]).unwrap();
     let mut visited = Vec::new();
-    for attempt in &log {
-        let visit = (&attempt.request.parent, &attempt.request.site);
+    for Attempt { request, .. } in attempts(&config) {
+        let visit = (request.parent, request.site);
         if !visited.contains(&visit) {
             visited.push(visit);
         }
     }
-    let floor = output(&config, "floor.json");
-    assert_eq!(floor["template"], "let y := (orig :); @y");
-    let sites = floor["sites"].as_array().unwrap();
-    assert_eq!(sites.len(), visited.len());
-    assert!(visited.len() < log.len());
-    // The root `Prop` of ONE_SITE wraps into an accepted export that reaches
-    // region 2, as BETA does. The stub reads the identity's wrappers as invalid.
-    let root_site = sites
-        .iter()
-        .find(|s| s["parent"] == sha256(export_bytes(ONE_SITE).as_bytes()))
-        .unwrap();
-    assert_eq!(root_site["reply"], "let y := (Prop :); @y");
-    assert_eq!(root_site["disposition"], "checked");
-    assert_eq!(root_site["checked"]["official"]["verdict"], "accepted");
-    let hash = root_site["mutant"].as_str().unwrap();
-    assert!(
-        config
-            .harness
-            .output
-            .join(format!("inputs/{hash}.ndjson"))
-            .exists()
-    );
-    for site in sites.iter().filter(|s| s["parent"] != root_site["parent"]) {
-        assert_eq!(site["disposition"], "invalid");
-        assert_eq!(site["checked"], Value::Null);
+    assert!(visited.len() < 6);
+    let mut expected = Vec::new();
+    for (parent, site) in &visited {
+        let nearest = (site.depth > 0).then(|| format!("x{}", site.depth));
+        for reply in ["Prop", "Type", "fun (x : Prop) => x"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(nearest)
+        {
+            expected.push(json!({"parent": parent, "site": site, "reply": reply}));
+        }
     }
-    // Those invalid wrappers leave the floor incomplete at their sites.
-    let incomplete = sites.len() - 1;
-    assert!(incomplete > 0);
-    assert_eq!(floor["incomplete_sites"], incomplete);
-    assert_eq!(summary.floor_incomplete_sites, incomplete);
-    assert_eq!(floor["regions"], json!([1]));
-    assert_eq!(summary.floor_regions, 1);
-    let coverage = &summary.totals.coverage;
-    assert_eq!(
-        (coverage.new_regions, coverage.new_regions_beyond_floor),
-        (1, 0)
-    );
-}
-
-#[test]
-fn a_rejected_floor_wrapper_settles_its_site() {
-    let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    // The wrapper of the only site exports a `let`, which the official stub
-    // rejects. The unchanged reply checks nothing.
-    let table = config.harness.lean.join("bin/lean.json");
-    let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
-    exports["def seed0 : Type := Prop\n"]["replies"]["let y := (Prop :); @y"] =
-        json!({"bytes": format!("{}{{\"letE\":true}}\n", export_bytes(ONE_SITE))});
-    fs::write(&table, serde_json::to_vec(&exports).unwrap()).unwrap();
-    let summary = replay(&config, &["Prop"]).unwrap();
     let floor = output(&config, "floor.json");
-    assert_eq!(
-        floor["sites"][0]["checked"]["official"]["verdict"],
-        "rejected"
-    );
-    assert_eq!(floor["incomplete_sites"], 0);
-    assert_eq!(summary.floor_incomplete_sites, 0);
-    assert_eq!(summary.floor_regions, 0);
-}
+    let rows = floor.as_array().unwrap();
+    let asked =
+        |row: &Value| json!({"parent": row["parent"], "site": row["site"], "reply": row["reply"]});
+    assert_eq!(rows.iter().map(asked).collect::<Vec<_>>(), expected);
 
-#[test]
-fn an_unfinished_floor_check_leaves_the_floor_incomplete() {
-    let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    // Calls 1 to 3 check the controls and the seed. The unchanged reply checks
-    // nothing, so call 4 checks the floor's only wrapper.
-    fail_on_check(
-        &config.harness.kernel.join("leanchecker"),
-        4,
-        "kill -KILL $$",
-    );
-    let summary = replay(&config, &["Prop"]).unwrap();
-    let floor = output(&config, "floor.json");
-    assert_eq!(floor["sites"][0]["disposition"], "checked");
-    assert_eq!(
-        floor["sites"][0]["checked"]["official"]["verdict"],
-        "signal"
-    );
-    assert_eq!(floor["incomplete_sites"], 1);
-    assert_eq!(summary.floor_incomplete_sites, 1);
-    assert_eq!(summary.floor_regions, 0);
+    // The official stub rejects the export of `Type`. No other checker reads it.
+    let rejected = rows.iter().find(|row| row["reply"] == "Type").unwrap();
+    assert_eq!(rejected["disposition"], "checked");
+    assert_eq!(rejected["checked"]["official"]["verdict"], "rejected");
+    assert_eq!(rejected["checked"]["coverage"]["complete"], true);
+    assert_eq!(rejected["checked"]["comparisons"], json!({}));
+    let unchanged = rows.iter().find(|row| row["reply"] == "Prop").unwrap();
+    assert_eq!(unchanged["disposition"], "unchanged");
 }
 
 #[test]
@@ -1189,7 +1126,6 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
     for attempt in attempts(&config) {
         accepting_comparisons(&json!(attempt.outcome.checked().unwrap()));
     }
-    accepting_comparisons(&output(&config, "floor.json")["sites"][0]["checked"]);
     // Nightly still accepts the let.
     let leads = output(&config, "leads.json");
     assert_eq!(leads.as_array().unwrap().len(), 1);

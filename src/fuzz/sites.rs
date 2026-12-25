@@ -1,18 +1,17 @@
 //! Check eligible sites without a model and sample wrappers per declaration root.
 
-use std::{collections::BTreeMap, fmt::Display, fs, io::Write, time::Instant};
+use std::{collections::BTreeMap, fmt::Display, fs, io::Write, path::Path, time::Instant};
 
 use clap::Args;
 use serde::Serialize;
 
-use super::{
-    Harness, Setup, calibration::setup, floor::Wrapper, require_checker_setup, write_json,
-};
+use super::{Harness, Kernels, Setup, calibration::setup, require_checker_setup, write_json};
 use crate::{
     Result,
     checkers::Verdict,
     lean::{Frontend, Prepared, Root, Site},
     mutator::{Disposition, Outcome, edit},
+    sha256,
 };
 
 /// Settings for checking eligible sites without a model, serialized into `run.json`.
@@ -104,6 +103,40 @@ struct SiteRow<'a> {
     wrapper: Option<Wrapper>,
 }
 
+/// A site's trivial reply, checked as any other: the original subterm, unchanged,
+/// bound by a `let`.
+#[derive(Serialize)]
+struct Wrapper {
+    reply: String,
+    #[serde(flatten)]
+    outcome: Outcome,
+}
+
+impl Wrapper {
+    fn check(
+        kernels: &Kernels,
+        frontend: &mut Frontend,
+        output: &Path,
+        parent: &str,
+        prepared: &Prepared,
+    ) -> Result<Self> {
+        // `(e :)` elaborates the original by itself, as the worker does with a
+        // reply, and `@y` stops Lean inserting implicit arguments.
+        let reply = format!("let y := ({} :); @y", prepared.original);
+        let outcome = match edit(frontend, parent, &prepared.site, &reply) {
+            Err(outcome) => outcome,
+            Ok(bytes) => {
+                let mutant = sha256(&bytes);
+                let path = output.join("inputs").join(format!("{mutant}.ndjson"));
+                fs::write(path, &bytes)?;
+                let checked = Box::new(kernels.check(&bytes, parent)?);
+                Outcome::Checked { mutant, checked }
+            }
+        };
+        Ok(Self { reply, outcome })
+    }
+}
+
 /// What becomes of the site's original term as a reply.
 fn round_trip(frontend: &mut Frontend, parent: &str, prepared: &Prepared) -> Outcome {
     edit(frontend, parent, &prepared.site, &prepared.original)
@@ -162,7 +195,13 @@ pub fn check_sites(config: &SiteCheckConfig) -> Result<SiteCheck> {
                     round_trip: round_trip(&mut parents.frontend, parent, prepared),
                     wrapper: sampled
                         .then(|| {
-                            kernels.check_wrapper(&mut parents.frontend, output, parent, prepared)
+                            Wrapper::check(
+                                &kernels,
+                                &mut parents.frontend,
+                                output,
+                                parent,
+                                prepared,
+                            )
                         })
                         .transpose()?,
                 };
