@@ -1094,10 +1094,11 @@ fn calibration_explains_skips_and_schedules_each_export_once() {
 }
 
 #[test]
-fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
+fn an_accepted_mutant_joins_when_it_reaches_a_region_its_parent_does_not() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_OF_TWO], Arm::Typed, 3, true);
-    // Both applications are accepted, but only the first reaches a new region.
+    // Both applications are accepted, but the second reaches only what its
+    // parent, the first, reaches.
     let summary = replay(&config, &[LET, BETA, NESTED]).unwrap();
     assert_eq!(summary.totals.verdicts[ALL_ACCEPTED], 2);
     assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
@@ -1105,6 +1106,21 @@ fn only_accepted_mutants_with_new_kernel_regions_grow_the_corpus() {
     assert!(log[1].admitted);
     assert_eq!(&log[2].request.parent, mutant(&log[1]));
     assert_eq!(log[2].request.site.declaration, "first");
+}
+
+#[test]
+fn a_way_that_an_admitted_mutant_took_admits_no_other() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_OF_TWO], Arm::Typed, 3, true);
+    // The lineage visits the admitted application next and then the seed
+    // again, where the nested application takes the same way from it.
+    let summary = replay(&config, &[BETA, LET, NESTED]).unwrap();
+    assert_eq!(summary.totals.verdicts[ALL_ACCEPTED], 2);
+    assert_eq!((summary.totals.admitted, summary.corpus), (1, 2));
+    let log = attempts(&config);
+    assert_eq!(&log[1].request.parent, mutant(&log[0]));
+    assert_eq!(log[2].request.parent, log[0].request.parent);
+    assert!(!log[2].admitted);
 }
 
 #[test]

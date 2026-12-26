@@ -96,7 +96,8 @@ struct Setup {
     parents: Parents,
     kernels: Kernels,
     seeds: Vec<(String, Export)>,
-    baseline: BTreeSet<u32>,
+    /// The regions that each admitted seed reaches, by its SHA-256.
+    profiles: HashMap<String, Vec<u32>>,
     model_digest: Option<String>,
 }
 

@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     num::{NonZeroU64, NonZeroUsize},
     time::Instant,
@@ -66,7 +66,8 @@ pub struct Config {
     /// Seed for the campaign's random choices.
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
-    /// Admit accepted mutants that reach new kernel regions.
+    /// Admit accepted mutants that reach a kernel region their parent does
+    /// not, in a way that no admitted mutant took from its parent.
     #[arg(long, action = ArgAction::Set, default_value_t = true)]
     pub grow: bool,
     /// Ollama model name.
@@ -94,25 +95,31 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
         parents,
         kernels,
         seeds,
-        baseline,
+        mut profiles,
         model_digest,
     } = setup(config, &config.harness, Some(model))?;
     let output = &config.harness.output;
     fs::create_dir(output.join("prompts"))?;
-    let mut covered = config.grow.then(|| baseline.clone());
+    let baseline: BTreeSet<u32> = profiles.values().flatten().copied().collect();
+    let mut ways = HashSet::new();
     let parents = RefCell::new(parents);
     let journal = RefCell::new(Journal::create(&output.join("attempts.jsonl"))?);
     let mut feedback = Judge {
-        name: Cow::Borrowed("accepted_new_regions"),
+        name: Cow::Borrowed("admitted"),
         journal: &journal,
-        test: &mut |checked, input| {
-            let (Some(covered), Some(profile)) = (&mut covered, &checked.coverage) else {
+        test: &mut |checked, parent, input| {
+            if !config.grow || checked.official.verdict != Verdict::Accepted {
+                return Ok(false);
+            }
+            let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete) else {
                 return Ok(false);
             };
-            if checked.official.verdict != Verdict::Accepted
-                || !profile.complete
-                || profile.regions.iter().all(|id| covered.contains(id))
-            {
+            // The way to an acceptance, taken like the way to a rejection.
+            let before = profiles.get(parent).ok_or("a parent has no profile")?;
+            let way: Vec<u32> = (profile.regions.iter().copied())
+                .filter(|id| before.binary_search(id).is_err())
+                .collect();
+            if way.is_empty() || ways.contains(&way) {
                 return Ok(false);
             }
             let mut parents = parents.borrow_mut();
@@ -122,7 +129,8 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
             if eligible.sites == 0 {
                 return Ok(false);
             }
-            covered.extend(&profile.regions);
+            ways.insert(way);
+            profiles.insert(hash.clone(), profile.regions.clone());
             kernels
                 .compared
                 .borrow_mut()
@@ -133,7 +141,7 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     let mut objective = Judge {
         name: Cow::Borrowed("lead"),
         journal: &journal,
-        test: &mut |checked, _| Ok(checked.lead()),
+        test: &mut |checked, _, _| Ok(checked.lead()),
     };
     let mut state = StdState::new(
         StdRand::with_seed(config.seed),
@@ -294,7 +302,7 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor<
 struct Judge<'a> {
     name: Cow<'static, str>,
     journal: &'a RefCell<Journal>,
-    test: &'a mut dyn FnMut(&Checked, &BytesInput) -> Result<bool>,
+    test: &'a mut dyn FnMut(&Checked, &str, &BytesInput) -> Result<bool>,
 }
 
 impl<S> StateInitializer<S> for Judge<'_> {}
@@ -315,8 +323,11 @@ impl<EM, S> Feedback<EM, BytesInput, (), S> for Judge<'_> {
         _exit_kind: &ExitKind,
     ) -> std::result::Result<bool, Error> {
         let journal = self.journal.borrow();
-        match journal.pending.as_ref().and_then(|p| p.checked.as_deref()) {
-            Some(checked) => (self.test)(checked, input).map_err(failure),
+        let Some(pending) = journal.pending.as_ref() else {
+            return Ok(false);
+        };
+        match pending.checked.as_deref() {
+            Some(checked) => (self.test)(checked, &pending.request.parent, input).map_err(failure),
             None => Ok(false),
         }
     }

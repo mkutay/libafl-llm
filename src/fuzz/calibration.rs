@@ -1,4 +1,4 @@
-//! Record the run, validate the controls and establish the seed baseline.
+//! Record the run, validate the controls and profile the admitted seeds.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -80,7 +80,7 @@ pub(super) fn setup(
             compared: Default::default(),
         },
         seeds: Vec::new(),
-        baseline: Default::default(),
+        profiles: Default::default(),
         model_digest,
     };
     let (mut seed_log, mut control_log) = (Vec::new(), Vec::new());
@@ -225,7 +225,7 @@ impl Setup {
                 )?;
                 compared.insert(seed.sha256.clone(), checked.accepted_by());
                 if let Some(coverage) = checked.coverage {
-                    self.baseline.extend(coverage.regions);
+                    self.profiles.insert(seed.sha256.clone(), coverage.regions);
                 }
                 self.seeds.push((source.name, seed));
                 row["admitted"] = json!(true);
