@@ -119,12 +119,12 @@ class Runner:
 
 
 class ImageTests(unittest.TestCase):
-    def test_the_image_holds_the_pinned_lean(self) -> None:
+    def test_the_image_holds_the_pinned_nightly(self) -> None:
         scripts = Path(__file__).parent
-        pin = (scripts.parent / "lean-toolchain").read_text().strip()
+        tag = (scripts.parent / "lean-toolchain").read_text().strip().rpartition(":")[2]
         dockerfile = (scripts / "Dockerfile").read_text()
-        version = pin.removeprefix("leanprover/lean4:v")
-        self.assertIn(f"ARG LEAN_VERSION={version}\n", dockerfile)
+        # A nightly's version is the next release's, followed by the tag.
+        self.assertRegex(dockerfile, rf"\nARG LEAN_VERSION=[0-9.]+-{re.escape(tag)}\n")
 
 
 class SessionTests(unittest.TestCase):

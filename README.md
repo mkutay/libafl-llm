@@ -17,7 +17,7 @@ Furthermore, each request carries an _intent_ that sets the goal and the measure
 1. **Load and check the seeds.** A persistent Lean worker elaborates each seed file and exports its declarations with their dependencies. Negative controls and a malformed export test the checkers first. A seed joins the corpus if the official kernel accepts it and it has at least one site; the other checkers may decline it.
 2. **Choose a site.** A site is a subterm whose type Lean knows, in the type or value of a declaration that the file defines. We keep only the sites that Lean prints and reads back unchanged. Requests take the seeds in turn, and each seed's corpus entries in turn, and draw one of the entry's declarations, then one of its sites, uniformly. With the same `--seed`, each request goes to the same seed with the same intent in both arms.
 3. **Ask and apply.** The model sees a Lean example with the edit goal in a comment, then returns one term. The worker elaborates it with everything in scope where the edited declaration starts, but without giving Lean the expected type, so near misses still reach the kernel. Invalid, out-of-scope, unchanged and duplicate replies are recorded but not checked. The worker then replaces the subterm in place and copies only the path to it, so other uses of shared terms stay unchanged.
-4. **Check and record.** The official kernel, and every other checker that accepted the parent, check identical bytes. The others are con-leche, its Rust sibling con-ron, the official kernel with a hardened allocator and, if you have one, the kernel of a nightly. The edited declaration keeps its place, so every later declaration is checked against it too. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. An accepted mutant joins the corpus if it reaches regions that its parent does not, and no earlier mutant reached the same new regions from its parent. Disagreements, timeouts, signals, panics and unexplained outcomes become leads, which we check twice more.
+4. **Check and record.** The official kernel, and every other checker that accepted the parent, check identical bytes. The others are con-leche, its Rust sibling con-ron, the official kernel with a hardened allocator and, if you have it, the kernel of the latest Lean release. The edited declaration keeps its place, so every later declaration is checked against it too. Each request goes in `attempts.jsonl`; the official kernel profile records which code regions it reached and how often. An accepted mutant joins the corpus if it reaches regions that its parent does not, and no earlier mutant reached the same new regions from its parent. Disagreements, timeouts, signals, panics and unexplained outcomes become leads, which we check twice more.
 
 ### What the model sees
 
@@ -62,11 +62,11 @@ A region is a span of C++ under `src/kernel/` in the Lean code.
 
 ## Setup
 
-Use Rust 1.93.1+, Python 3.12+ and Clang. Download [Lean 4.38.0-rc2](https://github.com/leanprover/lean4/releases/tag/v4.38.0-rc2), which includes the other checkers, and a [nightly](https://github.com/leanprover/lean4-nightly/releases) if you want to compare its kernel too. Then build the official kernel with coverage, which takes a few seconds.
+Use Rust 1.93.1+, Python 3.12+ and Clang. Download the [Lean nightly](https://github.com/leanprover/lean4-nightly/releases/tag/nightly-2026-12-25) that `lean-toolchain` names, which includes the other checkers, and the latest release, [Lean 4.38.0-rc2](https://github.com/leanprover/lean4/releases/tag/v4.38.0-rc2), if you want to compare its kernel too. Then build the official kernel with coverage, which takes a few seconds.
 
 ```sh
-export LIBAFL_LLM_LEAN=~/lean-4.38.0-rc2-darwin_aarch64
-export LIBAFL_LLM_NIGHTLY=~/lean-4.39.0-nightly-2026-12-23-darwin_aarch64 # optional
+export LIBAFL_LLM_LEAN=~/lean-4.39.0-nightly-2026-12-25-darwin_aarch64
+export LIBAFL_LLM_RELEASE=~/lean-4.38.0-rc2-darwin_aarch64 # optional
 python3 scripts/build_kernel.py
 ```
 

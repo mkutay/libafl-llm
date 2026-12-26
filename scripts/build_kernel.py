@@ -1,7 +1,7 @@
-"""Build the official checker of a Lean release with coverage of its kernel.
+"""Build the official checker of a Lean toolchain with coverage of its kernel.
 
-Only the kernel's C++ is compiled, from the sources at the release's commit. The
-rest of `leanchecker` is linked from the libraries that come with the release."""
+Only the kernel's C++ is compiled, from the sources at the toolchain's commit. The
+rest of `leanchecker` is linked from the libraries that come with the toolchain."""
 
 import argparse
 import json
@@ -92,7 +92,7 @@ def main() -> None:
         type=Path,
         default=lean,
         required=lean is None,
-        help="directory of the Lean release (default: $LIBAFL_LLM_LEAN)",
+        help="directory of the pinned Lean (default: $LIBAFL_LLM_LEAN)",
     )
     parser.add_argument("--clang", default="clang", help="default: %(default)s")
     parser.add_argument(

@@ -45,7 +45,7 @@ pub(super) fn setup(
 ) -> Result<Setup> {
     let candidates = seed::load(&harness.seeds, &harness.group)?;
     let controls = seed::load(&harness.controls, "")?;
-    let toolchains = Toolchains::open(&harness.lean, harness.nightly.as_deref(), &harness.kernel)?;
+    let toolchains = Toolchains::open(&harness.lean, harness.release.as_deref(), &harness.kernel)?;
     let checkers = Checkers::new(
         &toolchains,
         Duration::from_millis(harness.checker_timeout_ms),

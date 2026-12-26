@@ -34,7 +34,7 @@ type Rule = (i32, &'static str, Verdict);
 /// The file that every checker reads, in its working directory.
 const INPUT: &str = "input.ndjson";
 
-/// The pinned release's kernel, built with coverage.
+/// The pinned Lean's kernel, built with coverage.
 const OFFICIAL: Checker = Checker {
     name: "official",
     program: "leanchecker",
@@ -42,7 +42,7 @@ const OFFICIAL: Checker = Checker {
     rules: LEANCHECKER,
 };
 
-/// The other checkers that come with the pinned release.
+/// The other checkers that come with the pinned Lean.
 const BUNDLED: [Checker; 3] = [
     // An independent checker with a soundness theorem.
     Checker {
@@ -67,9 +67,9 @@ const BUNDLED: [Checker; 3] = [
     },
 ];
 
-/// The official kernel of a newer release.
-const NIGHTLY: Checker = Checker {
-    name: "nightly",
+/// The official kernel of the latest Lean release.
+const RELEASE: Checker = Checker {
+    name: "release",
     ..OFFICIAL
 };
 
@@ -247,16 +247,16 @@ impl Checkers {
     pub fn new(toolchains: &Toolchains, timeout: Duration) -> Result<Self> {
         let Toolchains {
             lean,
-            nightly,
+            release,
             kernel,
         } = toolchains;
         let mut official = Program::new(&OFFICIAL, &kernel.program(OFFICIAL.program), lean)?;
         official.env.insert("LLVM_PROFILE_FILE", coverage::PROFILE);
         let mut comparisons = BTreeMap::new();
         let bundled = BUNDLED.iter().map(|checker| (checker, lean));
-        let newer = nightly.iter().map(|nightly| (&NIGHTLY, nightly));
-        for (checker, release) in bundled.chain(newer) {
-            let program = Program::new(checker, &release.program(checker.program), release)?;
+        let latest = release.iter().map(|release| (&RELEASE, release));
+        for (checker, from) in bundled.chain(latest) {
+            let program = Program::new(checker, &from.program(checker.program), from)?;
             comparisons.insert(checker.name.to_owned(), program);
         }
         Ok(Self {
@@ -334,7 +334,7 @@ mod tests {
         interpret(&run, rules)
     }
 
-    /// What the checkers of Lean 4.38.0-rc2 print.
+    /// What the checkers of the pinned nightly print.
     #[test]
     fn each_answer_has_its_verdict() {
         let lean = |code, output| read(LEANCHECKER, code, output);
@@ -437,7 +437,7 @@ mod tests {
             (Rejected, Timeout, true),
             (SetupError, Accepted, false),
         ] {
-            let checked = checked(official, &[("nightly", comparison)]);
+            let checked = checked(official, &[("release", comparison)]);
             assert_eq!(checked.lead(), lead, "{official:?} {comparison:?}");
         }
         assert!(checked(Unknown, &[]).lead());

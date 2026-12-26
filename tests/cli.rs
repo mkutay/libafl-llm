@@ -6,7 +6,7 @@ fn command() -> Command {
     let mut command = Command::new(BINARY);
     command
         .env_remove("LIBAFL_LLM_LEAN")
-        .env_remove("LIBAFL_LLM_NIGHTLY")
+        .env_remove("LIBAFL_LLM_RELEASE")
         .env_remove("LIBAFL_LLM_KERNEL");
     command
 }
@@ -21,7 +21,7 @@ fn help_describes_the_fuzz_command() {
         "--arm <ARM>",
         "minimal or typed",
         "LIBAFL_LLM_LEAN",
-        "LIBAFL_LLM_NIGHTLY",
+        "LIBAFL_LLM_RELEASE",
         "LIBAFL_LLM_KERNEL",
         "--seeds <PATH>",
         "JSON manifest of .lean files",

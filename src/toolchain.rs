@@ -1,4 +1,4 @@
-//! The Lean releases and the instrumented kernel that a run uses.
+//! The Lean toolchains and the instrumented kernel that a run uses.
 
 use std::{
     fs,
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, canonical, process, sha256};
 
-/// Embed the release pin so the binary can check Lean outside the source tree.
+/// Embed the toolchain pin so the binary can check Lean outside the source tree.
 const PINNED_LEAN: &str = include_str!("../lean-toolchain");
 const DEADLINE: Duration = Duration::from_secs(60);
 
@@ -31,7 +31,8 @@ impl Binary {
     }
 }
 
-/// A Lean release, by the version and commit that its `lean` reports.
+/// A Lean toolchain, a release or a nightly, by the version and commit that its
+/// `lean` reports.
 #[derive(Clone, Debug, Serialize)]
 pub struct Release {
     #[serde(skip)]
@@ -58,9 +59,18 @@ impl Release {
         })
     }
 
+    /// The name that `lean-toolchain` gives this release: the tag of a Lean
+    /// release or of a nightly.
+    fn toolchain(&self) -> String {
+        match self.version.split_once("-nightly-") {
+            Some((_, date)) => format!("leanprover/lean4:nightly-{date}"),
+            None => format!("leanprover/lean4:v{}", self.version),
+        }
+    }
+
     fn check_version(&self) -> Result<()> {
         let pinned = PINNED_LEAN.trim();
-        if pinned.strip_prefix("leanprover/lean4:v") != Some(self.version.as_str()) {
+        if self.toolchain() != pinned {
             return Err(format!(
                 "{} is Lean {}, but lean-toolchain names {pinned}",
                 self.directory.display(),
@@ -76,7 +86,7 @@ impl Release {
     }
 }
 
-/// An instrumented build of a release's kernel.
+/// An instrumented build of the pinned Lean's kernel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kernel {
     #[serde(skip)]
@@ -117,15 +127,16 @@ impl Kernel {
     }
 }
 
-/// The instrumented kernel must match the pinned Lean release's commit.
+/// The pinned Lean, the latest Lean release to compare with, and the
+/// instrumented kernel, which must match the pinned Lean's commit.
 pub struct Toolchains {
     pub lean: Release,
-    pub nightly: Option<Release>,
+    pub release: Option<Release>,
     pub kernel: Kernel,
 }
 
 impl Toolchains {
-    pub fn open(lean: &Path, nightly: Option<&Path>, kernel: &Path) -> Result<Self> {
+    pub fn open(lean: &Path, release: Option<&Path>, kernel: &Path) -> Result<Self> {
         let lean = Release::open(lean)?;
         lean.check_version()?;
         let kernel = Kernel::open(kernel)?;
@@ -133,7 +144,7 @@ impl Toolchains {
         Ok(Self {
             lean,
             kernel,
-            nightly: nightly.map(Release::open).transpose()?,
+            release: release.map(Release::open).transpose()?,
         })
     }
 }
@@ -157,19 +168,42 @@ mod tests {
     }
 
     #[test]
-    fn a_run_needs_the_pinned_release_and_a_kernel_built_from_it() {
+    fn a_release_is_named_by_its_tag() {
+        let named = |version: &str| {
+            let directory = PathBuf::new();
+            let commit = String::new();
+            let version = version.to_owned();
+            Release {
+                directory,
+                version,
+                commit,
+            }
+            .toolchain()
+        };
+        assert_eq!(named("4.38.0-rc2"), "leanprover/lean4:v4.38.0-rc2");
+        assert_eq!(named("4.38.0"), "leanprover/lean4:v4.38.0");
+        let nightly = named("4.39.0-nightly-2026-12-25");
+        assert_eq!(nightly, "leanprover/lean4:nightly-2026-12-25");
+    }
+
+    #[test]
+    fn a_run_needs_the_pinned_lean_and_a_kernel_built_from_it() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        let pinned = PINNED_LEAN.trim().rsplit_once(":v").unwrap().1;
-        let lean = release(root, "lean", pinned, "c0ffee");
-        let newer = release(root, "newer", "99.0.0", "beef");
+        // A version that a build of the pinned toolchain reports.
+        let tag = PINNED_LEAN.trim().rsplit_once(':').unwrap().1;
+        let pinned = tag
+            .strip_prefix('v')
+            .map_or(format!("4.39.0-{tag}"), String::from);
+        let lean = release(root, "lean", &pinned, "c0ffee");
+        let other = release(root, "other", "4.38.0", "beef");
         let kernel = root.join("kernel");
         let error = |lean: &Path| {
-            // A missing nightly must not mask a problem with the pinned build.
+            // A missing release must not mask a problem with the pinned build.
             let result = Toolchains::open(lean, Some(&root.join("missing")), &kernel);
             result.err().unwrap().to_string()
         };
-        assert!(error(&newer).contains("lean-toolchain names"));
+        assert!(error(&other).contains("lean-toolchain names"));
         assert!(error(&lean).contains("scripts/build_kernel.py"));
 
         fs::create_dir(&kernel).unwrap();
@@ -182,8 +216,8 @@ mod tests {
 
         built("c0ffee");
         assert!(error(&lean).contains("missing"));
-        let toolchains = Toolchains::open(&lean, Some(&newer), &kernel).unwrap();
+        let toolchains = Toolchains::open(&lean, Some(&other), &kernel).unwrap();
         assert_eq!(toolchains.lean.version, pinned);
-        assert_eq!(toolchains.nightly.unwrap().commit, "beef");
+        assert_eq!(toolchains.release.unwrap().commit, "beef");
     }
 }

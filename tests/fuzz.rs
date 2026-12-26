@@ -36,19 +36,20 @@ const CHECKERS: [(&str, &str); 5] = [
     ("official", "kernel/leanchecker"),
     ("con-leche", "lean/bin/con-leche"),
     ("con-ron", "lean/bin/con-ron"),
-    ("nightly", "nightly/bin/leanchecker"),
     ("paranoid", "lean/bin/leanchecker-paranoid"),
+    ("release", "release/bin/leanchecker"),
 ];
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-const NIGHTLY_VERSION: &str = "4.39.0-nightly";
-const NIGHTLY_COMMIT: &str = "abcdef0123456789abcdef0123456789abcdef01";
+const RELEASE_VERSION: &str = "4.38.0";
+const RELEASE_COMMIT: &str = "abcdef0123456789abcdef0123456789abcdef01";
+const TOOLCHAIN: &str = include_str!("../lean-toolchain");
 
-fn pinned_version() -> &'static str {
-    include_str!("../lean-toolchain")
-        .trim()
-        .strip_prefix("leanprover/lean4:v")
-        .unwrap()
+/// A version that a build of the pinned toolchain reports.
+fn pinned_version() -> String {
+    let tag = TOOLCHAIN.trim().rsplit_once(':').unwrap().1;
+    tag.strip_prefix('v')
+        .map_or(format!("4.39.0-{tag}"), String::from)
 }
 
 fn lean(bin: &Path, version: &str, commit: &str) {
@@ -110,7 +111,7 @@ for line in sys.stdin:
     .unwrap();
 }
 
-// Only nightly accepts a let, so a single let tests disagreement and rechecks.
+// Only the release accepts a let, so a single let tests disagreement and rechecks.
 const LEANCHECKER: &str = r#"[ "$#" -eq 2 ] && [ "$*" = "--from-export input.ndjson" ] || exit 2
 if [ "$(tail -n 1 input.ndjson)" = "{" ]; then
     echo "uncaught exception: line 2: expected ',' or '}' (byte 1)" >&2
@@ -123,16 +124,16 @@ fi
 echo 'Lean default kernel accepts the solution'"#;
 
 fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let release = root.join("lean");
-    let nightly = root.join("nightly");
+    let pinned = root.join("lean");
+    let release = root.join("release");
     let kernel = root.join("kernel");
-    let bin = release.join("bin");
-    let newer = nightly.join("bin");
-    for directory in [&bin, &newer, &kernel] {
+    let bin = pinned.join("bin");
+    let latest = release.join("bin");
+    for directory in [&bin, &latest, &kernel] {
         fs::create_dir_all(directory).unwrap();
     }
-    lean(&bin, pinned_version(), COMMIT);
-    lean(&newer, NIGHTLY_VERSION, NIGHTLY_COMMIT);
+    lean(&bin, &pinned_version(), COMMIT);
+    lean(&latest, RELEASE_VERSION, RELEASE_COMMIT);
     worker(&bin);
     script(
         &bin.join("lake"),
@@ -142,7 +143,7 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let standard = format!("reject='REJECT|letE'\n{LEANCHECKER}");
     script(&bin.join("leanchecker-paranoid"), &standard);
     script(
-        &newer.join("leanchecker"),
+        &latest.join("leanchecker"),
         &format!("reject=REJECT\n{LEANCHECKER}"),
     );
     script(
@@ -174,7 +175,7 @@ echo '{name}: accepted 1 declarations (--verified)'"#
     script(&kernel.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     let record = json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"]});
     fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
-    (release, nightly, kernel)
+    (pinned, release, kernel)
 }
 
 // Fixtures name the worker's canned answers for one source. Their export
@@ -285,7 +286,7 @@ fn write_manifest(path: &Path, sources: impl IntoIterator<Item = (String, String
 }
 
 fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> Config {
-    let (lean, nightly, kernel) = checkers(root);
+    let (lean, release, kernel) = checkers(root);
     let candidates = root.join("seeds.json");
     let mut sources = Vec::new();
     let mut exports = BTreeMap::new();
@@ -313,7 +314,7 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             group: "seed-".into(),
             controls,
             lean,
-            nightly: Some(nightly),
+            release: Some(release),
             kernel,
             output: root.join("runs/run"),
             checker_timeout_ms: 5_000,
@@ -437,11 +438,11 @@ fn site_command(config: &Config) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_libafl-llm"));
     command
         .env_remove("LIBAFL_LLM_LEAN")
-        .env_remove("LIBAFL_LLM_NIGHTLY")
+        .env_remove("LIBAFL_LLM_RELEASE")
         .env_remove("LIBAFL_LLM_KERNEL")
         .arg("check-sites");
-    if let Some(nightly) = &config.harness.nightly {
-        command.arg("--nightly").arg(nightly);
+    if let Some(release) = &config.harness.release {
+        command.arg("--release").arg(release);
     }
     for (flag, path) in [
         ("--lean", &config.harness.lean),
@@ -521,7 +522,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         };
         assert_eq!(checked["official"]["verdict"], verdict);
         assert_eq!(checked["comparisons"]["con-ron"]["verdict"], verdict);
-        assert_eq!(checked["comparisons"]["nightly"]["verdict"], "accepted");
+        assert_eq!(checked["comparisons"]["release"]["verdict"], "accepted");
         assert_eq!(checked["comparisons"]["paranoid"]["verdict"], verdict);
         if source == AXIOM {
             assert!(checked["comparisons"].get("con-leche").is_none());
@@ -541,8 +542,8 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
             "official": {"accepted": 3, "rejected": 1},
             "con-leche": {"accepted": 2, "rejected": 1},
             "con-ron": {"accepted": 3, "rejected": 1},
-            "nightly": {"accepted": 4},
-            "paranoid": {"accepted": 3, "rejected": 1}
+            "paranoid": {"accepted": 3, "rejected": 1},
+            "release": {"accepted": 4}
         })
     );
     assert_eq!(totals["leads"], 1);
@@ -580,7 +581,7 @@ fn round_trip_errors_are_reported_after_checking_every_site() {
     assert_eq!(totals["wrappers"], json!({}));
     assert_eq!(
         totals["verdicts"],
-        json!({"official": {}, "con-leche": {}, "con-ron": {}, "nightly": {}, "paranoid": {}})
+        json!({"official": {}, "con-leche": {}, "con-ron": {}, "paranoid": {}, "release": {}})
     );
 }
 
@@ -659,7 +660,7 @@ fn run_records_the_configuration_and_toolchain() {
     for field in [
         "output",
         "lean",
-        "nightly",
+        "release",
         "kernel",
         "comparisons",
         "llvm",
@@ -683,8 +684,8 @@ fn run_records_the_configuration_and_toolchain() {
     for (name, path) in CHECKERS {
         let checker = &checkers[name];
         assert_binary(checker, &root.path().join(path));
-        let (version, commit) = if name == "nightly" {
-            (NIGHTLY_VERSION, NIGHTLY_COMMIT)
+        let (version, commit) = if name == "release" {
+            (RELEASE_VERSION.to_owned(), RELEASE_COMMIT)
         } else {
             (pinned_version(), COMMIT)
         };
@@ -822,7 +823,7 @@ fn every_model_request_is_accounted_for() {
 }
 
 const ALL_ACCEPTED: &str =
-    "official=Accepted/con-leche=Accepted/con-ron=Accepted/nightly=Accepted/paranoid=Accepted";
+    "official=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted";
 
 #[test]
 fn only_accepted_mutants_add_regions() {
@@ -834,7 +835,7 @@ fn only_accepted_mutants_add_regions() {
         summary["verdicts"],
         json!({
             ALL_ACCEPTED: 1,
-            "official=Rejected/con-leche=Rejected/con-ron=Rejected/nightly=Accepted/paranoid=Rejected": 1
+            "official=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted": 1
         })
     );
     assert_eq!(summary["new_regions"], 1);
@@ -1041,13 +1042,13 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
 
 #[test]
 fn only_configured_comparisons_participate() {
-    for with_nightly in [false, true] {
+    for with_release in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
-        let expected: &[&str] = if with_nightly {
-            &["con-leche", "con-ron", "nightly", "paranoid"]
+        let expected: &[&str] = if with_release {
+            &["con-leche", "con-ron", "paranoid", "release"]
         } else {
-            config.harness.nightly = None;
+            config.harness.release = None;
             &["con-leche", "con-ron", "paranoid"]
         };
         let summary = replay(&config, &[LET]).unwrap();
@@ -1060,7 +1061,7 @@ fn only_configured_comparisons_participate() {
         let checked = log[0].outcome.checked().unwrap();
         assert_eq!(checked.official.verdict, Verdict::Rejected);
         assert!(checked.comparisons.keys().eq(expected.iter().copied()));
-        assert_eq!(summary.reproduced_leads, usize::from(with_nightly));
+        assert_eq!(summary.reproduced_leads, usize::from(with_release));
         let seconds: f64 = checked.results().map(|(_, result)| result.seconds).sum();
         assert!((summary.totals.checker_seconds - seconds).abs() < 1e-9);
         assert_eq!(summary.intents.len(), 1);
@@ -1137,12 +1138,12 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
     );
     let accepting_comparisons = |checked: &Value| {
         let names = checked["comparisons"].as_object().unwrap().keys();
-        assert!(names.eq(["con-ron", "nightly", "paranoid"]), "{checked}");
+        assert!(names.eq(["con-ron", "paranoid", "release"]), "{checked}");
     };
     for attempt in attempts(&config) {
         accepting_comparisons(&json!(attempt.outcome.checked().unwrap()));
     }
-    // Nightly still accepts the let.
+    // The release still accepts the let.
     let leads = output(&config, "leads.json");
     assert_eq!(leads.as_array().unwrap().len(), 1);
     for repeat in leads[0]["repeats"].as_array().unwrap() {
@@ -1152,11 +1153,11 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
         summary.totals.verdicts,
         BTreeMap::from([
             (
-                "official=Accepted/con-ron=Accepted/nightly=Accepted/paranoid=Accepted".into(),
+                "official=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted".into(),
                 1
             ),
             (
-                "official=Rejected/con-ron=Rejected/nightly=Accepted/paranoid=Rejected".into(),
+                "official=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted".into(),
                 1
             ),
         ])
@@ -1181,7 +1182,7 @@ fn an_admitted_mutant_is_compared_like_its_parent() {
             checked
                 .comparisons
                 .keys()
-                .eq(["con-ron", "nightly", "paranoid"])
+                .eq(["con-ron", "paranoid", "release"])
         );
     }
 }
@@ -1194,7 +1195,7 @@ fn a_different_lean_version_stops_the_run_before_calibration() {
     let error = replay(&config, &[]).unwrap_err().to_string();
     assert!(error.contains("is Lean 99.0.0"), "{error}");
     assert!(error.contains("lean-toolchain names"), "{error}");
-    assert!(error.contains(pinned_version()), "{error}");
+    assert!(error.contains(TOOLCHAIN.trim()), "{error}");
     assert!(!config.harness.output.exists());
 }
 

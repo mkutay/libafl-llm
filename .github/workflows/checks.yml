@@ -1,5 +1,5 @@
 # Checks every push: the Rust code and the scripts by themselves, then the Lean
-# worker with the pinned release, its bundled checkers and the instrumented kernel.
+# worker with the pinned nightly, its bundled checkers and the instrumented kernel.
 name: checks
 
 on:
@@ -43,15 +43,18 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
       - uses: Swatinem/rust-cache@v2
-      - name: Install Clang and the pinned Lean release
+      - name: Install Clang and the pinned Lean
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-18 libclang-rt-18-dev llvm-18 libc++-18-dev libc++abi-18-dev
-          version=$(sed 's/.*:v//' lean-toolchain)
+          tag=$(sed 's/.*://' lean-toolchain)
+          case "$tag" in nightly-*) repo=leanprover/lean4-nightly ;; *) repo=leanprover/lean4 ;; esac
           mkdir "$RUNNER_TEMP/lean"
           echo "LIBAFL_LLM_LEAN=$RUNNER_TEMP/lean" >> "$GITHUB_ENV"
-          curl -fsSL "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst" |
+          gh release download "$tag" --repo "$repo" --pattern 'lean-*-linux.tar.zst' --output - |
             tar --zstd -x -C "$RUNNER_TEMP/lean" --strip-components=1 \
               --exclude='*.ilean' --exclude='lean-*/src' --exclude='lean-*/share'
       - name: Test the worker

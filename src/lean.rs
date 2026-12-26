@@ -213,7 +213,7 @@ pub struct Frontend {
 }
 
 impl Frontend {
-    /// Builds the worker with the Lean release in `release`.
+    /// Builds the worker with the Lean toolchain in `release`.
     pub fn new(release: &Path, timeout: Duration) -> Result<Self> {
         let this = Self {
             worker: None,

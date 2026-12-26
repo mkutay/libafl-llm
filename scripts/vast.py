@@ -44,7 +44,7 @@ SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 RETRIES = (10, 20, 40, 60)
 FILES = (".log", ".exit", ".sh", ".pid", ".source", ".host.txt")
 ACTIVE = "mkdir -p runs && touch runs/.active"
-# The instrumented kernel needs the same Lean release as the code that uses it.
+# The instrumented kernel needs the same Lean toolchain as the code that uses it.
 BUILD = "cargo build --release --locked && python3 scripts/build_kernel.py"
 JOB_STATE = """job_state() {
     local base="runs/$1" pid

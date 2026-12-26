@@ -1,6 +1,6 @@
 # Standalone Lean inputs
 
-Each file is a separate Lean 4.38.0 program. Names can recur across files.
+Each file is a separate program for the Lean nightly that [lean-toolchain](../lean-toolchain) names. Names can recur across files.
 The [command line](../README.md#run) loads these files through the manifests below.
 Lean generates the checker exports at run time.
 

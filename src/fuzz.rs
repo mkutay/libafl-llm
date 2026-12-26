@@ -30,7 +30,7 @@ use crate::{
 /// programs by their hashes and record the worker timeout with the frontend.
 #[derive(Args, Clone, Serialize)]
 pub struct Harness {
-    /// Directory of the Lean release that lean-toolchain names.
+    /// Directory of the Lean nightly that lean-toolchain names.
     #[arg(
         long,
         value_name = "DIR",
@@ -39,15 +39,15 @@ pub struct Harness {
     )]
     #[serde(skip)]
     pub lean: PathBuf,
-    /// Directory of a newer Lean release whose kernel joins the comparison.
+    /// Directory of the latest Lean release, whose kernel joins the comparison.
     #[arg(
         long,
         value_name = "DIR",
-        env = "LIBAFL_LLM_NIGHTLY",
+        env = "LIBAFL_LLM_RELEASE",
         hide_env_values = true
     )]
     #[serde(skip)]
-    pub nightly: Option<PathBuf>,
+    pub release: Option<PathBuf>,
     /// Directory of the instrumented kernel built by scripts/build_kernel.py.
     #[arg(
         long,
