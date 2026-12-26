@@ -32,13 +32,14 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-const CHECKERS: [(&str, &str); 7] = [
+const CHECKERS: [(&str, &str); 8] = [
     ("official", "kernel/leanchecker"),
     ("assertions", "kernel/leanchecker-assert"),
     ("con-leche", "lean/bin/con-leche"),
     ("con-ron", "lean/bin/con-ron"),
     ("paranoid", "lean/bin/leanchecker-paranoid"),
     ("release", "release/bin/leanchecker"),
+    ("sanitizers", "kernel/leanchecker-sanitize"),
     ("sokonanoda", "kernel/sokonanoda"),
 ];
 
@@ -122,6 +123,10 @@ for line in sys.stdin:
     .unwrap();
 }
 
+// The kernel with sanitizers runs only with the options that make a report abort it.
+const SANITIZER_OPTIONS: &str = r#"[ "$ASAN_OPTIONS" = abort_on_error=1:detect_leaks=0:use_sigaltstack=0 ] || exit 2
+[ "$UBSAN_OPTIONS" = abort_on_error=1:print_stacktrace=1 ] || exit 2"#;
+
 // Only the release accepts a let, so a single let tests disagreement and rechecks.
 const LEANCHECKER: &str = r#"[ "$#" -eq 2 ] && [ "$*" = "--from-export input.ndjson" ] || exit 2
 if [ "$(tail -n 1 input.ndjson)" = "{" ]; then
@@ -154,6 +159,10 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let standard = format!("reject='REJECT|letE'\n{LEANCHECKER}");
     script(&bin.join("leanchecker-paranoid"), &standard);
     script(&kernel.join("leanchecker-assert"), &standard);
+    script(
+        &kernel.join("leanchecker-sanitize"),
+        &format!("{SANITIZER_OPTIONS}\n{standard}"),
+    );
     script(
         &latest.join("leanchecker"),
         &format!("reject=REJECT\n{LEANCHECKER}"),
@@ -200,6 +209,7 @@ echo 'checked 1 declarations in 0.000s'"#,
     script(&kernel.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     let record = json!({
         "commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"],
+        "sanitizer_flags": ["-O3"],
         "sokonanoda": {"repository": "repo", "revision": "abc", "rustc": "rustc 1.98.1"}
     });
     fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
@@ -571,6 +581,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         assert_eq!(checked["comparisons"]["con-ron"]["verdict"], verdict);
         assert_eq!(checked["comparisons"]["release"]["verdict"], "accepted");
         assert_eq!(checked["comparisons"]["paranoid"]["verdict"], verdict);
+        assert_eq!(checked["comparisons"]["sanitizers"]["verdict"], verdict);
         assert_eq!(checked["comparisons"]["sokonanoda"]["verdict"], verdict);
         if source == AXIOM {
             assert_eq!(
@@ -596,6 +607,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
             "con-ron": {"accepted": 3, "rejected": 1},
             "paranoid": {"accepted": 3, "rejected": 1},
             "release": {"accepted": 4},
+            "sanitizers": {"accepted": 3, "rejected": 1},
             "sokonanoda": {"accepted": 3, "rejected": 1}
         })
     );
@@ -636,7 +648,7 @@ fn round_trip_errors_are_reported_after_checking_every_site() {
         totals["verdicts"],
         json!({
             "official": {}, "assertions": {}, "con-leche": {}, "con-ron": {},
-            "paranoid": {}, "release": {}, "sokonanoda": {}
+            "paranoid": {}, "release": {}, "sanitizers": {}, "sokonanoda": {}
         })
     );
 }
@@ -768,10 +780,13 @@ fn run_records_the_configuration_and_toolchain() {
             _ => json!(["--from-export", "input.ndjson"]),
         };
         assert_eq!(checker["args"], args, "{name}");
-        let env = if name == "official" {
-            json!({"LLVM_PROFILE_FILE": "official.profraw"})
-        } else {
-            json!({})
+        let env = match name {
+            "official" => json!({"LLVM_PROFILE_FILE": "official.profraw"}),
+            "sanitizers" => json!({
+                "ASAN_OPTIONS": "abort_on_error=1:detect_leaks=0:use_sigaltstack=0",
+                "UBSAN_OPTIONS": "abort_on_error=1:print_stacktrace=1"
+            }),
+            _ => json!({}),
         };
         assert_eq!(checker["env"], env, "{name}");
     }
@@ -781,7 +796,10 @@ fn run_records_the_configuration_and_toolchain() {
     }
     assert_eq!(
         run["coverage"]["kernel"],
-        json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]})
+        json!({
+            "commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"],
+            "sanitizer_flags": ["-O3"]
+        })
     );
 
     let calibration = output(&config, "calibration.json");
@@ -894,7 +912,7 @@ fn every_model_request_is_accounted_for() {
     assert!(!prompt.contains("JSON"));
 }
 
-const ALL_ACCEPTED: &str = "official=Accepted/assertions=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted/sokonanoda=Accepted";
+const ALL_ACCEPTED: &str = "official=Accepted/assertions=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted/sanitizers=Accepted/sokonanoda=Accepted";
 
 #[test]
 fn only_accepted_mutants_add_regions() {
@@ -906,7 +924,7 @@ fn only_accepted_mutants_add_regions() {
         summary["verdicts"],
         json!({
             ALL_ACCEPTED: 1,
-            "official=Rejected/assertions=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted/sokonanoda=Rejected": 1
+            "official=Rejected/assertions=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted/sanitizers=Rejected/sokonanoda=Rejected": 1
         })
     );
     assert_eq!(summary["new_regions"], 1);
@@ -1235,7 +1253,7 @@ fn a_declined_seed_is_admitted_and_its_part_selects_comparisons_once_for_edits_a
         for attempt in &log {
             let checked = attempt.outcome.checked().unwrap();
             assert_eq!(checked.comparisons.contains_key("con-leche"), selected);
-            assert_eq!(checked.comparisons.len(), 5 + usize::from(selected));
+            assert_eq!(checked.comparisons.len(), 6 + usize::from(selected));
         }
         // Only the release accepts the let.
         assert_eq!(summary.reproduced_leads, 1);

@@ -126,6 +126,33 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(len(objects), 2)
         self.assertEqual(link[-2:], ["-lLean", "-lleanrt"])
 
+    def test_the_kernel_is_also_built_with_sanitizers(self) -> None:
+        self.assertEqual(self.build(), 0)
+        compiled, linked = self.commands()
+        sanitized = {
+            name: args
+            for name, args in compiled.items()
+            if name.startswith("sanitized/")
+        }
+        self.assertEqual(
+            set(sanitized), {"sanitized/environment.cpp", "sanitized/level.cpp"}
+        )
+        for args in sanitized.values():
+            for flag in ("-fPIC", "-O3", "-DNDEBUG", *build_kernel.SANITIZERS):
+                self.assertIn(flag, args)
+            for flag in ("-fcoverage-mapping", "-fprofile-instr-generate"):
+                self.assertNotIn(flag, args)
+            self.assertNotIn("-DLEAN_DEBUG", args)
+            self.assertNotIn("-Dlean_add_decl=kernel_add_decl", args)
+        link = linked["leanchecker-sanitize"]
+        self.assertIn("-fsanitize=address,undefined", link)
+        self.assertIn("-fsanitize-link-c++-runtime", link)
+        self.assertNotIn("-fprofile-instr-generate", link)
+        objects = [Path(arg) for arg in link if arg.endswith(".o")]
+        self.assertEqual({path.parent.name for path in objects}, {"sanitized"})
+        self.assertEqual(len(objects), 2)
+        self.assertEqual(link[-2:], ["-lLean", "-lleanrt"])
+
     def test_the_build_records_its_origin_and_finds_the_matching_tools(self) -> None:
         self.assertEqual(self.build(), 0)
         kernel = self.root / "out/kernel"
@@ -135,6 +162,8 @@ class BuildTests(unittest.TestCase):
         self.assertIn("-DNDEBUG", record["flags"])
         self.assertIn("-DLEAN_DEBUG", record["assertion_flags"])
         self.assertNotIn("-DNDEBUG", record["assertion_flags"])
+        self.assertIn("-DNDEBUG", record["sanitizer_flags"])
+        self.assertIn("-fsanitize=address,undefined", record["sanitizer_flags"])
         for tool in ("llvm-cov", "llvm-profdata"):
             self.assertEqual((kernel / tool).resolve(), self.root / "bin" / tool)
 

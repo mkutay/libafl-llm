@@ -290,7 +290,8 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let record = json!({
-            "commit": "c0ffee", "clang": "18", "flags": [], "assertion_flags": [],
+            "commit": "c0ffee", "clang": "18", "flags": [],
+            "assertion_flags": [], "sanitizer_flags": [],
             "sokonanoda": {"repository": "repo", "revision": "abc", "rustc": "rustc 1.98.1"}
         });
         fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();

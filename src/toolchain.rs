@@ -96,7 +96,7 @@ pub struct Crate {
 }
 
 /// The checkers that `scripts/build_kernel.py` builds: the pinned Lean's kernel
-/// with coverage and with its assertions on, and sokonanoda.
+/// with coverage, with its assertions on and with sanitizers, and sokonanoda.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kernel {
     #[serde(skip)]
@@ -107,6 +107,8 @@ pub struct Kernel {
     flags: Vec<String>,
     /// How the kernel with its assertions on was compiled.
     assertion_flags: Vec<String>,
+    /// How the kernel with sanitizers was compiled.
+    sanitizer_flags: Vec<String>,
     /// Recorded with the checker that runs it.
     #[serde(skip_serializing)]
     pub sokonanoda: Crate,
@@ -225,12 +227,13 @@ mod tests {
         assert!(error(&lean).contains("scripts/build_kernel.py"));
 
         fs::create_dir(&kernel).unwrap();
-        // A kernel built before sokonanoda was.
+        // A kernel built before the sanitizers and sokonanoda were.
         let mut record = serde_json::json!({
             "commit": "c0ffee", "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]
         });
         fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
         assert!(error(&lean).contains("Build the kernel with scripts/build_kernel.py"));
+        record["sanitizer_flags"] = serde_json::json!(["-O3"]);
         record["sokonanoda"] = serde_json::json!({
             "repository": "repo", "revision": "abc", "rustc": "rustc 1.98.1"
         });

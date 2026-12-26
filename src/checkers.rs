@@ -23,6 +23,8 @@ struct Checker {
     name: &'static str,
     program: &'static str,
     args: &'static [&'static str],
+    /// The environment it runs with, which is otherwise empty.
+    env: &'static [(&'static str, &'static str)],
     rules: &'static [Rule],
 }
 
@@ -39,6 +41,7 @@ const OFFICIAL: Checker = Checker {
     name: "official",
     program: "leanchecker",
     args: LEANCHECKER_ARGS,
+    env: &[],
     rules: LEANCHECKER,
 };
 
@@ -49,6 +52,7 @@ const BUNDLED: [Checker; 3] = [
         name: "con-leche",
         program: "con-leche",
         args: CON_ARGS,
+        env: &[],
         rules: CON_LECHE,
     },
     // con-leche in Rust.
@@ -56,6 +60,7 @@ const BUNDLED: [Checker; 3] = [
         name: "con-ron",
         program: "con-ron",
         args: CON_ARGS,
+        env: &[],
         rules: CON_RON,
     },
     // The official kernel with an allocator that stops on memory errors.
@@ -63,6 +68,7 @@ const BUNDLED: [Checker; 3] = [
         name: "paranoid",
         program: "leanchecker-paranoid",
         args: LEANCHECKER_ARGS,
+        env: &[],
         rules: LEANCHECKER,
     },
 ];
@@ -72,6 +78,24 @@ const BUNDLED: [Checker; 3] = [
 const ASSERTIONS: Checker = Checker {
     name: "assertions",
     program: "leanchecker-assert",
+    ..OFFICIAL
+};
+
+/// The pinned Lean's kernel with sanitizers, which stops at undefined behaviour
+/// or a memory error in its C++ code.
+const SANITIZERS: Checker = Checker {
+    name: "sanitizers",
+    program: "leanchecker-sanitize",
+    // A report aborts the run, so the harness sees a signal. Leak checks are
+    // off because Lean's runtime does not free everything at exit, and ASan's
+    // alternate signal stack clashes with the one that Lean's runtime installs.
+    env: &[
+        (
+            "ASAN_OPTIONS",
+            "abort_on_error=1:detect_leaks=0:use_sigaltstack=0",
+        ),
+        ("UBSAN_OPTIONS", "abort_on_error=1:print_stacktrace=1"),
+    ],
     ..OFFICIAL
 };
 
@@ -87,6 +111,7 @@ const SOKONANODA: Checker = Checker {
         "--threads=1",
         INPUT,
     ],
+    env: &[],
     rules: &[
         (0, "checked ", Accepted),
         (1, "rejected: ", Rejected),
@@ -265,7 +290,7 @@ impl Program {
             binary: Binary::of(path)?,
             origin,
             args: checker.args,
-            env: BTreeMap::new(),
+            env: checker.env.iter().copied().collect(),
             rules: checker.rules,
         })
     }
@@ -317,10 +342,11 @@ impl Checkers {
                 Origin::Lean(from.clone()),
             )
         });
-        let assertions = (&ASSERTIONS, kernel.program(ASSERTIONS.program), pinned);
+        let built = [&ASSERTIONS, &SANITIZERS]
+            .map(|checker| (checker, kernel.program(checker.program), pinned.clone()));
         let origin = Origin::Crate(kernel.sokonanoda.clone());
         let sokonanoda = (&SOKONANODA, kernel.program(SOKONANODA.program), origin);
-        for (checker, path, origin) in supplied.chain([assertions, sokonanoda]) {
+        for (checker, path, origin) in supplied.chain(built).chain([sokonanoda]) {
             let program = Program::new(checker, &path, origin)?;
             comparisons.insert(checker.name.to_owned(), program);
         }

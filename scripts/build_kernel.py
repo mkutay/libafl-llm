@@ -1,6 +1,6 @@
-"""Build the official checker of a Lean toolchain twice, with coverage of its
-kernel and with the kernel's assertions on, and sokonanoda, an independent
-checker that accepts every axiom.
+"""Build the official checker of a Lean toolchain three times, with coverage of
+its kernel, with the kernel's assertions on and with sanitizers, and sokonanoda,
+an independent checker that accepts every axiom.
 
 Only the kernel's C++ is compiled, from the sources at the toolchain's commit. The
 rest of `leanchecker` is linked from the libraries that come with the toolchain.
@@ -32,6 +32,10 @@ ASSERTIONS = (
     "-DLEAN_DEBUG",
     "-DLEAN_MULTI_THREAD",
 )
+# AddressSanitizer and UndefinedBehaviorSanitizer, as in Lean's `sanitize` preset,
+# stopping at the first report.
+SANITIZE = "-fsanitize=address,undefined"
+SANITIZERS = (SANITIZE, "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-g")
 # The coverage map leaves out system headers, which here are all but the kernel's.
 COVERAGE = (
     "-fcoverage-mapping",
@@ -91,7 +95,7 @@ def build(lean: Path, clang: str, scratch: Path) -> Path:
     ldflags = run(leanc, "--print-ldflags").split()
     source = fetch(commit, scratch / "lean4")
     kernel = scratch / "kernel"
-    for directory in ("covered", "asserted", "kernel"):
+    for directory in ("covered", "asserted", "sanitized", "kernel"):
         (scratch / directory).mkdir()
 
     def compile(file: Path, objects: str, *flags: object) -> Path:
@@ -110,15 +114,23 @@ def build(lean: Path, clang: str, scratch: Path) -> Path:
     def asserted(file: Path) -> Path:
         return compile(file, "asserted", *ASSERTIONS, f"-I{source}")
 
+    def sanitized(file: Path) -> Path:
+        return compile(file, "sanitized", *RELEASE, *SANITIZERS, f"-I{source}")
+
     units = list(source.glob("kernel/*.cpp"))
     with ThreadPoolExecutor() as pool:
         coverage = list(pool.map(covered, [*units, HOOK]))
         assertions = list(pool.map(asserted, units))
+        sanitizers = list(pool.map(sanitized, units))
     # Lean links its own static checker, `leanchecker-paranoid`, like this.
     checker = (lean / "lib/lean/libLeanChecker.a", "-linitialize_minimal")
     libraries = (f"-L{lean / 'lib'}", *ldflags)
     run(clang, PROFILE, "-o", kernel / "leanchecker", *coverage, *checker, *libraries)
     run(clang, "-o", kernel / "leanchecker-assert", *assertions, *checker, *libraries)
+    # As Lean's preset links, with the sanitizers' C++ runtime.
+    runtime = (SANITIZE, "-fsanitize-link-c++-runtime")
+    output = kernel / "leanchecker-sanitize"
+    run(clang, *runtime, "-o", output, *sanitizers, *checker, *libraries)
 
     for tool in TOOLS:
         path = shutil.which(run(clang, f"-print-prog-name={tool}").strip())
@@ -131,6 +143,7 @@ def build(lean: Path, clang: str, scratch: Path) -> Path:
         "clang": version,
         "flags": [*cflags, *RELEASE],
         "assertion_flags": [*cflags, *ASSERTIONS],
+        "sanitizer_flags": [*cflags, *RELEASE, *SANITIZERS],
         "sokonanoda": build_sokonanoda(scratch, kernel),
     }
     (kernel / "kernel.json").write_text(json.dumps(record, indent=2) + "\n")
