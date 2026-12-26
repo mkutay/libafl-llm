@@ -4,6 +4,7 @@
     "bugs/nat-pow-size.lean": "96b1bf2893ead1fca82cab5138eafdf379b72dc57b239f70e54ef45a35fb52a3",
     "bugs/nat-shift-huge.lean": "1a9bc97daefceeb750b89f3ad4ea6340e131f4216da9d435be63bfbc804c6f48",
     "bugs/str-lit-utf8.lean": "d1da9a94aa39636bd13118161841e4973ff99647924fb6cd961eb734c62e3a88",
+    "other/anonymous-name-def.lean": "ce87ecc321e0f9ff05fc0f0dd8758f0cd4b43a1480fb5ec78aeb22e0d5ab2b22",
     "other/mutual-structure-member.lean": "a11011fedfde4f7a4d6976dd4cc2edfb49cde52e31cd5c9b81af5f1616bfc00f",
     "other/names-same-spelling.lean": "57d3aee9712947502781344e79a668ef1476e0265882aad6b098e6ecb7c9a257",
     "other/nat-lit-add.lean": "3a3bd21e59393d6270c1523096865fea2c7915212a8814602eef7e6fe9bcf47e",
@@ -18,6 +19,7 @@
     "other/nested-pi-arg-nested.lean": "c55bfaa3dcaaef5333911bbda7cfced65920730d6cf6dd0dc06508dfdbbafb36",
     "other/nested-via-second-mutual.lean": "fd902f9a84bca7a1858fcf8af19abfcf95b2eef70bed4730a54ae906ed1c5da3",
     "other/proof-param-ok.lean": "fcb0f795afab07e84fef6d8830940bc962915563bbfbadd7f7fce9068f916701",
+    "other/rec-k-partial-eta.lean": "4b8a205a63049de6f066088099bf2fa5b8cf09f9d0b1149ed183f91a2ee6ed4d",
     "perf/app-lam.lean": "1630a30063e33ecbd8c3118241cda123c01a5651fc5ce4e02dff36bfc58c1544",
     "perf/args-before-unfold-tree.lean": "996deaf8760b3d3b78e2d4f4fe345abbc7a4e942cfe3d528190eb74922c6a214",
     "perf/args-before-unfold.lean": "fcdd0398082b44ee91b54854dd498288ee2d64e7a687f7c5aa18dc018756e59e",
@@ -252,5 +254,5 @@
     "tutorial/127_quotLiftReduction.lean": "f4d2c7261e98603e4b4b265c1da7386807f7927197ced73e667e9a1f2c33e1fc",
     "tutorial/128_quotIndReduction.lean": "5ae0ef3c03dda74910c59a32488c0626ef02a4b827a596fb1a03b03b54ff7fec"
   },
-  "revision": "4cdd4fc1392f392e7fa78857f8c945320adaf4dd"
+  "revision": "d39766b27adcae3380009247bfdb85255e876d3b"
 }

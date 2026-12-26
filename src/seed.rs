@@ -86,7 +86,7 @@ mod tests {
         let controls = load(&root.join("controls.json"), "").unwrap();
         assert!(seeds.revision.is_some());
         assert_eq!(seeds.revision, controls.revision);
-        assert_eq!(seeds.entries.len(), 251);
+        assert_eq!(seeds.entries.len(), 253);
         assert_eq!(controls.entries.len(), 6);
     }
 
