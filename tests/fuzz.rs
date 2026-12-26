@@ -1,7 +1,7 @@
 //! End-to-end campaigns with stub checkers and fixed model replies.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -1263,6 +1263,44 @@ fn arms_share_parents_sites_and_seeds_when_the_corpus_is_fixed() {
     assert!(minimal.iter().any(|(_, site, _, _)| !site.path.is_empty()));
     assert!(minimal.iter().any(|v| v.0 != minimal[0].0));
     assert!(minimal.iter().any(|v| v.3 != minimal[0].3));
+}
+
+#[test]
+fn arms_share_lineages_request_seeds_and_intents_when_the_corpus_grows() {
+    let visits = |arm| {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(root.path(), &[ONE_SITE, TWO_TARGETS], arm, 8, true);
+        config.intents = vec![Intent::Same, Intent::Near, Intent::Near];
+        // Only typed's replies are accepted, so only its corpus grows.
+        let text = if arm == Arm::Minimal {
+            "List.nil"
+        } else {
+            BETA
+        };
+        let summary = replay(&config, &[text; 8]).unwrap();
+        assert_eq!(summary.corpus, 2 + usize::from(arm == Arm::Typed));
+        let calibration = output(&config, "calibration.json");
+        let seeds = calibration["seeds"].as_array().unwrap();
+        let mut lineage: HashMap<String, String> = (seeds.iter())
+            .map(|seed| seed["sha256"].as_str().unwrap())
+            .map(|hash| (hash.to_owned(), hash.to_owned()))
+            .collect();
+        let mut visits = Vec::new();
+        for attempt in attempts(&config) {
+            let request = &attempt.request;
+            let seed = lineage[&request.parent].clone();
+            if attempt.admitted {
+                lineage.insert(mutant(&attempt).clone(), seed.clone());
+            }
+            visits.push(((seed, request.seed, request.intent), request.parent.clone()));
+        }
+        visits
+    };
+    let (minimal, typed) = (visits(Arm::Minimal), visits(Arm::Typed));
+    let paired = |visits: &[_]| visits.iter().map(|(v, _)| v).cloned().collect::<Vec<_>>();
+    assert_eq!(minimal.len(), 8);
+    assert_eq!(paired(&minimal), paired(&typed));
+    assert!(minimal.iter().zip(&typed).any(|(m, t)| m.1 != t.1));
 }
 
 #[test]

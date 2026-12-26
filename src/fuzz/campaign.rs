@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     num::{NonZeroU64, NonZeroUsize},
     time::Instant,
@@ -13,13 +13,13 @@ use std::{
 use clap::{ArgAction, Args};
 use libafl::{
     Error,
-    corpus::{Corpus, InMemoryCorpus, Testcase},
+    corpus::{Corpus, CorpusId, InMemoryCorpus, Testcase},
     events::NopEventManager,
     executors::{Executor, ExitKind, WithObservers},
     feedbacks::{Feedback, StateInitializer},
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::BytesInput,
-    schedulers::{QueueScheduler, Scheduler},
+    schedulers::Scheduler,
     stages::StdMutationalStage,
     state::{HasCorpus, HasExecutions, HasSolutions, StdState},
 };
@@ -150,7 +150,7 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
         &mut feedback,
         &mut objective,
     )?;
-    let mut scheduler = QueueScheduler::new();
+    let mut scheduler = Lineages::default();
     let mut seen = HashSet::new();
     for (_, seed) in seeds {
         seen.insert(seed.sha256);
@@ -298,6 +298,66 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor<
     }
 }
 
+/// Seeds take turns, and so do the entries of each seed's lineage, in the order
+/// they joined. A lineage that breeds fast cannot take visits from the others,
+/// and with a fixed corpus this is LibAFL's queue order.
+#[derive(Default)]
+struct Lineages {
+    /// The entries of each lineage, seed first, and the index of the next one.
+    lineages: Vec<(Vec<CorpusId>, usize)>,
+    /// The lineage of each entry.
+    lineage: HashMap<CorpusId, usize>,
+    /// The lineage to visit next.
+    turn: usize,
+}
+
+impl<I, S: HasCorpus<I>> Scheduler<I, S> for Lineages {
+    fn on_add(&mut self, state: &mut S, id: CorpusId) -> std::result::Result<(), Error> {
+        let parent = *state.corpus().current();
+        let lineage = match parent {
+            None => {
+                self.lineages.push((Vec::new(), 0));
+                self.lineages.len() - 1
+            }
+            Some(parent) => *self
+                .lineage
+                .get(&parent)
+                .ok_or_else(|| Error::illegal_state("a parent is not in the corpus"))?,
+        };
+        state
+            .corpus()
+            .get(id)?
+            .borrow_mut()
+            .set_parent_id_optional(parent);
+        self.lineages[lineage].0.push(id);
+        self.lineage.insert(id, lineage);
+        Ok(())
+    }
+
+    fn next(&mut self, state: &mut S) -> std::result::Result<CorpusId, Error> {
+        let count = self.lineages.len();
+        let (entries, next) = (self.lineages.get_mut(self.turn))
+            .ok_or_else(|| Error::empty("the corpus has no seeds"))?;
+        if *next == entries.len() {
+            *next = 0;
+        }
+        let id = entries[*next];
+        *next += 1;
+        self.turn = (self.turn + 1) % count;
+        <Self as Scheduler<I, S>>::set_current_scheduled(self, state, Some(id))?;
+        Ok(id)
+    }
+
+    fn set_current_scheduled(
+        &mut self,
+        state: &mut S,
+        id: Option<CorpusId>,
+    ) -> std::result::Result<(), Error> {
+        *state.corpus_mut().current_mut() = id;
+        Ok(())
+    }
+}
+
 /// Judge the pending result before the journal records the admission decision.
 struct Judge<'a> {
     name: Cow<'static, str>,
@@ -330,5 +390,64 @@ impl<EM, S> Feedback<EM, BytesInput, (), S> for Judge<'_> {
             Some(checked) => (self.test)(checked, &pending.request.parent, input).map_err(failure),
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libafl::{
+        corpus::{Corpus, CorpusId, InMemoryCorpus, Testcase},
+        inputs::BytesInput,
+        schedulers::Scheduler,
+        state::HasCorpus,
+    };
+
+    use super::Lineages;
+
+    struct State(InMemoryCorpus<BytesInput>);
+
+    impl HasCorpus<BytesInput> for State {
+        type Corpus = InMemoryCorpus<BytesInput>;
+
+        fn corpus(&self) -> &Self::Corpus {
+            &self.0
+        }
+
+        fn corpus_mut(&mut self) -> &mut Self::Corpus {
+            &mut self.0
+        }
+    }
+
+    /// Adds an entry, as a child of the entry being visited, if any.
+    fn add(state: &mut State, scheduler: &mut Lineages) -> CorpusId {
+        let testcase = Testcase::new(BytesInput::new(Vec::new()));
+        let id = state.corpus_mut().add(testcase).unwrap();
+        Scheduler::<BytesInput, _>::on_add(scheduler, state, id).unwrap();
+        id
+    }
+
+    fn next(state: &mut State, scheduler: &mut Lineages) -> CorpusId {
+        Scheduler::<BytesInput, _>::next(scheduler, state).unwrap()
+    }
+
+    #[test]
+    fn seeds_take_turns_however_fast_their_lineages_grow() {
+        let (mut state, mut scheduler) = (State(InMemoryCorpus::new()), Lineages::default());
+        let (a, b) = (
+            add(&mut state, &mut scheduler),
+            add(&mut state, &mut scheduler),
+        );
+        assert_eq!(next(&mut state, &mut scheduler), a);
+        let a1 = add(&mut state, &mut scheduler);
+        let a2 = add(&mut state, &mut scheduler);
+        assert_eq!(next(&mut state, &mut scheduler), b);
+        assert_eq!(next(&mut state, &mut scheduler), a1);
+        let a3 = add(&mut state, &mut scheduler);
+        let visits: Vec<_> = (0..6).map(|_| next(&mut state, &mut scheduler)).collect();
+        assert_eq!(visits, [b, a2, b, a3, b, a]);
+        assert_eq!(
+            state.corpus().get(a3).unwrap().borrow().parent_id(),
+            Some(a1)
+        );
     }
 }
