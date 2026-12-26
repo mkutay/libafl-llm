@@ -173,6 +173,14 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// The complete profile of an official acceptance.
+    pub(crate) fn accepted_profile(&self) -> Option<&[u32]> {
+        self.coverage
+            .as_ref()
+            .filter(|p| self.official.verdict == Accepted && p.complete)
+            .map(|p| p.regions.as_slice())
+    }
+
     pub fn results(&self) -> impl Iterator<Item = (&str, &CheckResult)> {
         let comparisons = self.comparisons.iter();
         std::iter::once((OFFICIAL.name, &self.official))
@@ -183,8 +191,7 @@ impl Checked {
         self.results().map(|(name, result)| (name, result.verdict))
     }
 
-    /// The comparison checkers that accepted the export, which alone check its
-    /// mutants: a refusal of the parent leaves nothing to compare them with.
+    /// The comparison checkers that accepted the export.
     pub fn accepted_by(&self) -> BTreeSet<String> {
         self.comparisons
             .iter()
@@ -311,17 +318,29 @@ impl Checkers {
             return Ok(checked);
         }
         checked.coverage = self.profiler.read(dir, run.outcome == Outcome::Exited)?;
+        checked.comparisons = self.compare(export, dir, selected)?;
+        Ok(checked)
+    }
+
+    /// Runs the selected comparison checkers until the first setup error.
+    pub fn compare(
+        &self,
+        export: &[u8],
+        dir: &Path,
+        selected: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, CheckResult>> {
+        let mut comparisons = BTreeMap::new();
         for (name, program) in &self.comparisons {
             if !selected.contains(name) {
                 continue;
             }
             let (result, _) = program.check(export, dir, self.timeout)?;
-            checked.comparisons.insert(name.clone(), result);
+            comparisons.insert(name.clone(), result);
             if result.verdict == SetupError {
                 break;
             }
         }
-        Ok(checked)
+        Ok(comparisons)
     }
 }
 
@@ -482,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn only_comparisons_that_accept_an_export_check_its_mutants() {
+    fn accepted_by_lists_only_acceptances() {
         let accepted_by =
             |comparisons| Vec::from_iter(checked(Accepted, comparisons).accepted_by());
         let both = [("con-leche", Accepted), ("con-ron", Accepted)];

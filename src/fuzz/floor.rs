@@ -52,7 +52,11 @@ pub(super) fn trivial_floor(
                     let checked = Box::new(kernels.check_official(&bytes)?);
                     require_checker_setup(&checked, "while checking the trivial floor")?;
                     let mutant = sha256(&bytes);
-                    Outcome::Checked { mutant, checked }
+                    Outcome::Checked {
+                        mutant,
+                        checked,
+                        whole: None,
+                    }
                 }
             };
             floor.push(Constant {

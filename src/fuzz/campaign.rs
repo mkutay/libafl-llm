@@ -33,10 +33,10 @@ use super::{
 use crate::{
     Result,
     arms::{Arm, Intent},
-    checkers::{Checked, Verdict},
+    checkers::Verdict,
     lean::Parents,
     model::Model,
-    mutator::{Attempt, Journal, Local, Outcome},
+    mutator::{Attempt, Journal, Local, Outcome, Pending},
     ollama::{DEFAULTS, Sampling},
     sha256,
     summary::{Lead, Summary},
@@ -113,12 +113,12 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     let mut feedback = Judge {
         name: Cow::Borrowed("admitted"),
         journal: &journal,
-        test: &mut |checked, parent, input| Ok(config.grow && growth.admit(checked, parent, input)?),
+        test: &mut |pending, input| Ok(config.grow && growth.admit(pending, input)?),
     };
     let mut objective = Judge {
         name: Cow::Borrowed("lead"),
         journal: &journal,
-        test: &mut |checked, _, _| Ok(checked.lead()),
+        test: &mut |pending, _| Ok(pending.checked.as_ref().expect("checked mutant").lead()),
     };
     let mut state = StdState::new(
         StdRand::with_seed(config.seed),
@@ -139,6 +139,7 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
     let executor = KernelExecutor {
+        parents: &parents,
         kernels: &kernels,
         journal: &journal,
     };
@@ -209,9 +210,9 @@ fn recheck<'a>(
     let (request, checked) = attempts
         .iter()
         .find_map(|attempt| match &attempt.outcome {
-            Outcome::Checked { mutant: m, checked } if *m == mutant => {
-                Some((&attempt.request, checked))
-            }
+            Outcome::Checked {
+                mutant: m, checked, ..
+            } if *m == mutant => Some((&attempt.request, checked)),
             _ => None,
         })
         .ok_or("a lead has no checked attempt")?;
@@ -224,8 +225,9 @@ fn recheck<'a>(
         reproduced: false,
     });
     let lead = &mut leads[index];
+    let comparisons = checked.comparisons.keys().cloned().collect();
     for number in 1..=2 {
-        let repeat = executor.check(bytes, &request.parent)?;
+        let repeat = executor.check(bytes, &comparisons)?;
         let setup = require_checker_setup(
             &repeat,
             format_args!("on repeat {number} of request {}", request.number),
@@ -241,6 +243,7 @@ fn recheck<'a>(
 }
 
 struct KernelExecutor<'a> {
+    parents: &'a RefCell<Parents>,
     kernels: &'a Kernels,
     journal: &'a RefCell<Journal>,
 }
@@ -259,9 +262,18 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor<
             .pending
             .as_mut()
             .ok_or_else(|| Error::illegal_state("a mutant has no request"))?;
+        let request = &pending.request;
+        let comparisons = self
+            .kernels
+            .comparisons(
+                &mut self.parents.borrow_mut().frontend,
+                &request.parent,
+                &request.site.declaration,
+            )
+            .map_err(failure)?;
         let result = self
             .kernels
-            .check(input.as_ref(), &pending.request.parent)
+            .check(input.as_ref(), &comparisons)
             .map_err(failure)?;
         let checked = pending.checked.insert(Box::new(result));
         require_checker_setup(checked, "while checking a mutant").map_err(failure)?;
@@ -281,38 +293,49 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor<
 struct Growth<'a> {
     parents: &'a RefCell<Parents>,
     kernels: &'a Kernels,
-    /// The regions that each corpus entry reaches, by its SHA-256.
+    /// The regions of each corpus entry's whole program, by its SHA-256.
     profiles: HashMap<String, Vec<u32>>,
     /// The ways that admitted mutants took from their parents.
     ways: HashSet<Vec<u32>>,
 }
 
 impl Growth<'_> {
-    /// Whether the checked mutant `input` of the corpus entry `parent` joins
-    /// the corpus, with its sites, profile and comparison checkers.
-    fn admit(&mut self, checked: &Checked, parent: &str, input: &BytesInput) -> Result<bool> {
-        if checked.official.verdict != Verdict::Accepted {
-            return Ok(false);
-        }
-        let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete) else {
+    /// Whether the checked mutant joins the corpus with its sites, whole
+    /// profile and comparison checkers.
+    fn admit(&mut self, pending: &mut Pending, input: &BytesInput) -> Result<bool> {
+        let checked = pending.checked.as_ref().expect("checked mutant");
+        let Some(profile) = checked.accepted_profile() else {
             return Ok(false);
         };
+        let parent = &pending.request.parent;
         let before = self.profiles.get(parent).ok_or("a parent has no profile")?;
-        let way: Vec<u32> = (profile.regions.iter().copied())
+        let way: Vec<u32> = (profile.iter().copied())
             .filter(|id| before.binary_search(id).is_err())
             .collect();
         if way.is_empty() || self.ways.contains(&way) {
             return Ok(false);
         }
         let mut parents = self.parents.borrow_mut();
+        let bytes = parents.frontend.whole()?;
+        let all = self.kernels.checkers.comparisons();
+        let whole = pending
+            .whole
+            .insert(Box::new(self.kernels.check(&bytes, &all)?));
+        require_checker_setup(whole, "while checking the whole mutant")?;
+        let Some(profile) = whole.accepted_profile() else {
+            return Ok(false);
+        };
         let hash = sha256(input.as_ref());
         let sites = parents.frontend.inspect()?;
         if parents.admit(&hash, sites.eligible)?.sites == 0 {
             return Ok(false);
         }
         self.ways.insert(way);
-        self.profiles.insert(hash.clone(), profile.regions.clone());
-        (self.kernels.compared.borrow_mut()).insert(hash, checked.accepted_by());
+        self.profiles.insert(hash.clone(), profile.to_vec());
+        self.kernels
+            .compared
+            .borrow_mut()
+            .insert(hash, whole.accepted_by());
         Ok(true)
     }
 }
@@ -381,7 +404,7 @@ impl<I, S: HasCorpus<I>> Scheduler<I, S> for Lineages {
 struct Judge<'a> {
     name: Cow<'static, str>,
     journal: &'a RefCell<Journal>,
-    test: &'a mut dyn FnMut(&Checked, &str, &BytesInput) -> Result<bool>,
+    test: &'a mut dyn FnMut(&mut Pending, &BytesInput) -> Result<bool>,
 }
 
 impl<S> StateInitializer<S> for Judge<'_> {}
@@ -401,14 +424,11 @@ impl<EM, S> Feedback<EM, BytesInput, (), S> for Judge<'_> {
         _observers: &(),
         _exit_kind: &ExitKind,
     ) -> std::result::Result<bool, Error> {
-        let journal = self.journal.borrow();
-        let Some(pending) = journal.pending.as_ref() else {
+        let mut journal = self.journal.borrow_mut();
+        let Some(pending) = journal.pending.as_mut().filter(|p| p.checked.is_some()) else {
             return Ok(false);
         };
-        match pending.checked.as_deref() {
-            Some(checked) => (self.test)(checked, &pending.request.parent, input).map_err(failure),
-            None => Ok(false),
-        }
+        (self.test)(pending, input).map_err(failure)
     }
 }
 

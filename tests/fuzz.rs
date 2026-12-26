@@ -21,10 +21,10 @@ use libafl_llm::{
 };
 use serde_json::{Value, json};
 
-// All exports reach region 1. Applications add region 2 and lets add region 3.
+// All exports reach region 1. Applications add region 2 and lets or extra declarations add region 3.
 // The LLVM stubs pass this JSON through as the decoded profile.
 const PROFILE: &str = r#"app=0; grep -q '"app"' input.ndjson && app=1
-lete=0; grep -q letE input.ndjson && lete=1
+lete=0; grep -q -e letE -e extra input.ndjson && lete=1
 printf '{"data":[{"functions":[{"name":"check","filenames":["/src/kernel/type_checker.cpp"],"regions":[[1,1,1,9,1,0,0,0],[2,1,2,9,%s,0,0,0],[3,1,3,9,%s,0,0,0]]}]}]}' $app $lete > "$LLVM_PROFILE_FILE""#;
 
 fn script(path: &Path, body: &str) {
@@ -90,7 +90,15 @@ for line in sys.stdin:
         if current is None:
             print(json.dumps({"error": "invalid source"}), flush=True)
             continue
-        Path("input.ndjson").write_text(current["bytes"])
+        Path("input.ndjson").write_text(current.get("whole", current["bytes"]))
+        answer = "exported"
+    elif operation == "whole":
+        Path("input.ndjson").write_text(current.get("whole", current["bytes"]))
+        answer = "exported"
+    elif operation == "part":
+        parent = retained[argument["parent"]]
+        part = parent.get("parts", {}).get(argument["declaration"], parent["bytes"])
+        Path("input.ndjson").write_text(part)
         answer = "exported"
     elif operation == "inspect":
         answer = current.get("inspect", {"sites": current["sites"]})
@@ -101,7 +109,8 @@ for line in sys.stdin:
         parent = retained[argument["parent"]]
         answer = parent["replies"].get(argument["reply"], {"refused": {"invalid": "invalid term"}})
         if "bytes" in answer:
-            current = dict(parent, bytes=answer["bytes"])
+            current = dict(parent, bytes=answer["bytes"], whole=answer.get("whole", answer["bytes"]),
+                           parts=answer.get("parts", {}))
             Path("input.ndjson").write_text(current["bytes"])
             answer = "exported"
     else:
@@ -409,6 +418,13 @@ fn output(config: &Config, name: &str) -> Value {
     serde_json::from_slice(&fs::read(config.harness.output.join(name)).unwrap()).unwrap()
 }
 
+fn customize_seed(config: &Config, change: impl FnOnce(&mut Value)) {
+    let table = config.harness.lean.join("bin/lean.json");
+    let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
+    change(&mut exports["def seed0 : Type := Prop\n"]);
+    fs::write(table, serde_json::to_vec(&exports).unwrap()).unwrap();
+}
+
 /// Inject a failure on a particular export check, preserving the stub's usual responses.
 fn fail_on_check(path: &Path, check: usize, failure: &str) {
     let stub = fs::read_to_string(path).unwrap();
@@ -460,12 +476,16 @@ fn site_command(config: &Config) -> Command {
     command
 }
 
-fn sites(config: &Config) -> Vec<Value> {
-    fs::read_to_string(config.harness.output.join("sites.jsonl"))
+fn rows(config: &Config, file: &str) -> Vec<Value> {
+    fs::read_to_string(config.harness.output.join(file))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn sites(config: &Config) -> Vec<Value> {
+    rows(config, "sites.jsonl")
 }
 
 #[test]
@@ -482,6 +502,13 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(String::from_utf8(result.stdout).unwrap().lines().count(), 1);
     let run = output(&config, "run.json");
+    assert_eq!(run["schema_version"], 8);
+    let parts = rows(&config, "parts.jsonl");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(
+        parts[0]["comparisons"]["con-leche"]["verdict"],
+        "unsupported"
+    );
     assert_eq!(run["wrappers"], 1);
     assert_eq!(run["frontend"]["timeout_ms"], 60_000);
     assert_eq!(run["checker_timeout_ms"], 30_000);
@@ -530,7 +557,10 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         assert_eq!(checked["comparisons"]["release"]["verdict"], "accepted");
         assert_eq!(checked["comparisons"]["paranoid"]["verdict"], verdict);
         if source == AXIOM {
-            assert!(checked["comparisons"].get("con-leche").is_none());
+            assert_eq!(
+                checked["comparisons"]["con-leche"]["verdict"],
+                "unsupported"
+            );
         } else {
             assert_eq!(checked["comparisons"]["con-leche"]["verdict"], verdict);
         }
@@ -546,7 +576,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         json!({
             "official": {"accepted": 3, "rejected": 1},
             "assertions": {"accepted": 3, "rejected": 1},
-            "con-leche": {"accepted": 2, "rejected": 1},
+            "con-leche": {"accepted": 2, "rejected": 1, "unsupported": 1},
             "con-ron": {"accepted": 3, "rejected": 1},
             "paranoid": {"accepted": 3, "rejected": 1},
             "release": {"accepted": 4}
@@ -637,7 +667,7 @@ fn run_records_the_configuration_and_toolchain() {
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 7);
+    assert_eq!(run["schema_version"], 8);
     assert_eq!(run["seeds"], json!(config.harness.seeds));
     assert_eq!(run["group"], config.harness.group);
     assert_eq!(run["controls"], json!(config.harness.controls));
@@ -1130,69 +1160,216 @@ fn a_way_that_an_admitted_mutant_took_admits_no_other() {
 }
 
 #[test]
-fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants() {
-    let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[AXIOM], Arm::Minimal, 2, false);
-    let summary = replay(&config, &[BETA, LET]).unwrap();
-    let calibration = output(&config, "calibration.json");
-    let seed = &calibration["seeds"][0];
-    assert_eq!(seed["admitted"], true);
-    assert_eq!(
-        seed["checked"]["comparisons"]["con-leche"]["verdict"],
-        "unsupported"
-    );
-    let accepting_comparisons = |checked: &Value| {
-        let names = checked["comparisons"].as_object().unwrap().keys();
-        assert!(
-            names.eq(["assertions", "con-ron", "paranoid", "release"]),
-            "{checked}"
+fn a_declined_seed_is_admitted_and_its_part_selects_comparisons_once_for_edits_and_repeats() {
+    for (part, verdict, selected) in [
+        (ONE_SITE, "accepted", true),
+        (AXIOM, "unsupported", true),
+        ("REJECT", "rejected", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 2, false);
+        customize_seed(&config, |seed| {
+            seed["whole"] = json!(export_bytes(AXIOM));
+            seed["parts"] = json!({"first": export_bytes(part)});
+        });
+        let summary = replay(&config, &[BETA, LET]).unwrap();
+        let calibration = output(&config, "calibration.json");
+        let seed = &calibration["seeds"][0];
+        assert_eq!(seed["admitted"], true);
+        assert_eq!(
+            seed["checked"]["comparisons"]["con-leche"]["verdict"],
+            "unsupported"
         );
-    };
-    for attempt in attempts(&config) {
-        accepting_comparisons(&json!(attempt.outcome.checked().unwrap()));
+
+        let parts = rows(&config, "parts.jsonl");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["parent"], seed["sha256"]);
+        assert_eq!(parts[0]["declaration"], "first");
+        assert_eq!(parts[0]["part"], sha256(export_bytes(part).as_bytes()));
+        let results = parts[0]["comparisons"].as_object().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results["con-leche"]["verdict"], verdict);
+
+        let log = attempts(&config);
+        for attempt in &log {
+            let checked = attempt.outcome.checked().unwrap();
+            assert_eq!(checked.comparisons.contains_key("con-leche"), selected);
+            assert_eq!(checked.comparisons.len(), 4 + usize::from(selected));
+        }
+        // Only the release accepts the let.
+        assert_eq!(summary.reproduced_leads, 1);
+        let leads = output(&config, "leads.json");
+        let repeats = leads[0]["repeats"].as_array().unwrap();
+        assert_eq!(repeats.len(), 2);
+        let original = log[1].outcome.checked().unwrap();
+        for repeat in repeats {
+            let repeat: Checked = serde_json::from_value(repeat.clone()).unwrap();
+            assert!(repeat.verdicts().eq(original.verdicts()));
+        }
     }
-    // The release still accepts the let.
-    let leads = output(&config, "leads.json");
-    assert_eq!(leads.as_array().unwrap().len(), 1);
-    for repeat in leads[0]["repeats"].as_array().unwrap() {
-        accepting_comparisons(repeat);
-    }
-    assert_eq!(
-        summary.totals.verdicts,
-        BTreeMap::from([
-            (
-                "official=Accepted/assertions=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted".into(),
-                1
-            ),
-            (
-                "official=Rejected/assertions=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted".into(),
-                1
-            ),
-        ])
-    );
 }
 
 #[test]
-fn an_admitted_mutant_is_compared_like_its_parent() {
+fn sites_cache_parts_by_declaration_across_roots() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path(), &[AXIOM], Arm::Minimal, 2, true);
-    // A mutant that a comparison refuses is a lead and never joins the corpus,
-    // so the beta redex joins with the seed's comparisons. The let then
-    // replaces either of its sites.
-    let summary = replay(&config, &[BETA, LET]).unwrap();
+    let config = config(root.path(), &[SITE_SAMPLE], Arm::Typed, 1, false);
+    customize_seed(&config, |seed| {
+        seed["whole"] = json!(export_bytes(AXIOM));
+        seed["parts"] = json!({"id": export_bytes("REJECT"), "first": export_bytes(ONE_SITE)});
+    });
+    fuzz::check_sites(&SiteCheckConfig {
+        harness: config.harness.clone(),
+        wrappers: 1,
+    })
+    .unwrap();
+    let parts = rows(&config, "parts.jsonl");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["declaration"], "id");
+    assert_eq!(parts[1]["declaration"], "first");
+    for row in sites(&config) {
+        if let Some(wrapper) = row.get("wrapper") {
+            assert_eq!(
+                wrapper["checked"]["comparisons"].get("con-leche").is_some(),
+                row["site"]["declaration"] == "first"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_part_setup_error_is_logged_and_stops_the_campaign() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[AXIOM], Arm::Minimal, 2, false);
+    fail_on_check(
+        &config.harness.lean.join("bin/con-leche"),
+        4,
+        CON_LECHE_SETUP_ERROR,
+    );
+    let error = replay(&config, &[BETA]).unwrap_err().to_string();
+    assert!(error.contains("con-leche setup error"), "{error}");
+    assert_eq!(
+        rows(&config, "parts.jsonl")[0]["comparisons"]["con-leche"]["verdict"],
+        "setup_error"
+    );
+    assert!(failed_check(&config, &attempts(&config)[0]).1.is_none());
+}
+
+#[test]
+fn children_start_from_the_whole_profile_and_comparisons_but_use_the_part_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 2, true);
+    customize_seed(&config, |seed| {
+        let app = &mut seed["replies"][BETA];
+        let bytes = app["bytes"].as_str().unwrap();
+        app["whole"] = json!(format!("{bytes}{{\"extra\":\"axiom\"}}\n"));
+        app["parts"] = json!({"first": export_bytes("REJECT")});
+        seed["replies"][NESTED]["bytes"] = json!(export_bytes("extra"));
+    });
+    let summary = replay(&config, &[BETA, NESTED]).unwrap();
     assert_eq!(summary.corpus, 2);
     let log = attempts(&config);
     assert!(log[0].admitted);
+    let Outcome::Checked {
+        mutant,
+        checked,
+        whole: Some(whole),
+    } = &log[0].outcome
+    else {
+        panic!("missing whole check");
+    };
+    assert_eq!(checked.coverage.as_ref().unwrap().regions, [0, 1]);
+    assert_eq!(whole.coverage.as_ref().unwrap().regions, [0, 1, 2]);
+    assert_eq!(checked.comparisons["con-leche"].verdict, Verdict::Accepted);
+    assert_eq!(whole.comparisons["con-leche"].verdict, Verdict::Unsupported);
+    let bytes = fs::read(
+        config
+            .harness
+            .output
+            .join(format!("inputs/{mutant}.ndjson")),
+    )
+    .unwrap();
+    assert_eq!(*mutant, sha256(&bytes));
+    assert_eq!(&log[1].request.parent, mutant);
+    let parts = rows(&config, "parts.jsonl");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["parent"], *mutant);
+    assert_eq!(parts[0]["comparisons"]["con-leche"]["verdict"], "rejected");
+
+    let Outcome::Checked {
+        checked: child,
+        whole: None,
+        ..
+    } = &log[1].outcome
+    else {
+        panic!("the child's regions are already in the whole parent");
+    };
+    assert!(!log[1].admitted);
+    assert_eq!(child.coverage.as_ref().unwrap().regions, [0, 2]);
+    assert!(!child.comparisons.contains_key("con-leche"));
+    let seconds: f64 = [checked, whole, child]
+        .into_iter()
+        .flat_map(|c| c.results())
+        .map(|(_, r)| r.seconds)
+        .sum();
+    assert!((summary.totals.checker_seconds - seconds).abs() < 1e-9);
+}
+
+#[test]
+fn whole_acceptances_include_checkers_excluded_from_the_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 2, true);
+    customize_seed(&config, |seed| {
+        seed["whole"] = json!(export_bytes(AXIOM));
+        seed["parts"] = json!({"first": export_bytes("REJECT")});
+    });
+    replay(&config, &[BETA, NESTED]).unwrap();
+    let log = attempts(&config);
+    assert!(log[0].admitted);
+    let Outcome::Checked {
+        checked,
+        whole: Some(whole),
+        ..
+    } = &log[0].outcome
+    else {
+        panic!("missing whole check");
+    };
+    assert!(!checked.comparisons.contains_key("con-leche"));
+    assert_eq!(whole.comparisons["con-leche"].verdict, Verdict::Accepted);
     assert_eq!(&log[1].request.parent, mutant(&log[0]));
-    for attempt in &log {
-        let checked = attempt.outcome.checked().unwrap();
-        assert!(
-            checked
-                .comparisons
-                .keys()
-                .eq(["assertions", "con-ron", "paranoid", "release"])
-        );
-    }
+    assert!(
+        log[1]
+            .outcome
+            .checked()
+            .unwrap()
+            .comparisons
+            .contains_key("con-leche")
+    );
+    assert_eq!(rows(&config, "parts.jsonl").len(), 1);
+}
+
+#[test]
+fn a_whole_rejection_prevents_admission_without_consuming_the_way() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 2, true);
+    customize_seed(&config, |seed| {
+        seed["replies"][BETA]["whole"] = json!(export_bytes("REJECT"));
+    });
+    let summary = replay(&config, &[BETA, NESTED]).unwrap();
+    assert_eq!(summary.corpus, 2);
+    let log = attempts(&config);
+    assert!(!log[0].admitted);
+    let Outcome::Checked {
+        checked,
+        whole: Some(whole),
+        ..
+    } = &log[0].outcome
+    else {
+        panic!("missing whole check");
+    };
+    assert_eq!(checked.official.verdict, Verdict::Accepted);
+    assert_eq!(whole.official.verdict, Verdict::Rejected);
+    assert_eq!(log[1].request.parent, log[0].request.parent);
+    assert!(log[1].admitted);
 }
 
 #[test]
@@ -1344,10 +1521,9 @@ fn a_source_error_stops_before_any_model_request() {
 fn a_failed_inspection_keeps_the_checked_seed_in_the_calibration_log() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
-    let table = config.harness.lean.join("bin/lean.json");
-    let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
-    exports["def seed0 : Type := Prop\n"]["inspect"] = json!({"error": "no sites"});
-    fs::write(&table, serde_json::to_vec(&exports).unwrap()).unwrap();
+    customize_seed(&config, |seed| {
+        seed["inspect"] = json!({"error": "no sites"})
+    });
     let err = replay(&config, &[]).unwrap_err().to_string();
     assert_eq!(err, "no sites");
     let row = &output(&config, "calibration.json")["seeds"][0];

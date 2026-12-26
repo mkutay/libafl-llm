@@ -9,6 +9,28 @@ open Lean Elab Term Meta
 
 namespace Worker
 
+/-- The local constants that an edit to `changed` can affect, in declaration order:
+those constants and every constant that uses an affected one. The kernel checks an
+inductive block as a unit, so a block with an affected member is affected whole,
+recursors included, although they come before the constructors. -/
+def Program.affected (p : Program) (changed : Array Name) : Array Name := Id.run do
+  let mark (affected : NameSet) (info : ConstantInfo) : NameSet := Id.run do
+    let mut affected := affected.insert info.name
+    if let some all := p.block? info then
+      affected := (recursors p.env all).foldl NameSet.insert affected
+      for type in all do
+        affected := affected.insert type
+        if let some (.inductInfo v) := p.env.find? type then
+          affected := v.ctors.foldl NameSet.insert affected
+    return affected
+  let mut affected := (changed.filterMap p.env.find?).foldl mark {}
+  for n in p.locals do
+    if affected.contains n then continue
+    let some info := p.env.find? n | continue
+    if info.getUsedConstantsAsSet.any affected.contains then
+      affected := mark affected info
+  return p.locals.filter affected.contains
+
 /-- One reply for a site of a retained program. -/
 structure Edit where
   parent : String

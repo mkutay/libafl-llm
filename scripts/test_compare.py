@@ -175,6 +175,18 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(run.visits, [("p", 7, "same")] * 2)
         self.assertEqual(run.results[1].rejection, {5})
 
+    def test_a_child_and_the_floor_start_from_the_whole_parent(self) -> None:
+        self.settings["schema_version"] = 8
+        joined = attempt({0, 1}, "accepted") | {
+            "admitted": True,
+            "whole": {"coverage": coverage({0, 1, 2})},
+        }
+        child = attempt({0, 2, 5}) | {"parent": joined["mutant"]}
+        constant = attempt({0, 2, 6}) | {"parent": joined["mutant"]}
+        run = compare.Run.load(self.write("typed-1", [joined, child], [constant]), 2)
+        self.assertEqual(run.results[1].rejection, {5})
+        self.assertEqual(run.floor, {frozenset({6})})
+
     def test_arms_pair_by_lineage_when_their_corpora_grow_apart(self) -> None:
         self.write("minimal-1", [attempt({0, 2}), attempt({0, 3})])
         joined = attempt({0, 1}, "accepted") | {"admitted": True}

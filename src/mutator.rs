@@ -53,11 +53,15 @@ pub enum Outcome {
     Unchanged,
     /// The mutant was already checked in this run.
     Duplicate { mutant: String },
-    /// A new mutant, checked by the official kernel and by the comparison
-    /// checkers that accepted its parent.
+    /// A new mutant, checked by the official kernel and the comparison
+    /// checkers selected for this edit.
     Checked {
         mutant: String,
         checked: Box<Checked>,
+        /// The check of the mutant's whole program when it passed the growth
+        /// rule. Its own mutants start from this profile and these acceptances.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whole: Option<Box<Checked>>,
     },
 }
 
@@ -174,6 +178,7 @@ pub(crate) struct Pending {
     pub(crate) request: Request,
     mutant: String,
     pub(crate) checked: Option<Box<Checked>>,
+    pub(crate) whole: Option<Box<Checked>>,
 }
 
 /// The attempts of a run, each written to `attempts.jsonl` as it finishes.
@@ -210,12 +215,21 @@ impl Journal {
             request,
             mutant,
             checked,
+            whole,
         }) = self.pending.take()
         else {
             return Ok(());
         };
         let checked = checked.ok_or_else(|| Error::illegal_state("a mutant was not checked"))?;
-        self.finish(request, Outcome::Checked { mutant, checked }, admitted)
+        self.finish(
+            request,
+            Outcome::Checked {
+                mutant,
+                checked,
+                whole,
+            },
+            admitted,
+        )
     }
 
     fn finish(
@@ -303,6 +317,7 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
                         request,
                         mutant,
                         checked: None,
+                        whole: None,
                     });
                     fs::write(path, &bytes)?;
                     *input = BytesInput::new(bytes);

@@ -80,9 +80,9 @@ holds them only if a root uses them. -/
 def root (info : ConstantInfo) : Bool :=
   !info.isUnsafe && !info.isPartial && !(privateToUserName info.name).isInternal
 
-/-- Exports the local roots with their dependencies. -/
-def Program.export (p : Program) (path : System.FilePath) : IO Unit :=
-  let roots := p.locals.filter fun n => (p.env.find? n).any root
+/-- Exports the local roots among `names` with their dependencies. -/
+def Program.export (p : Program) (path : System.FilePath) (names : Array Name := p.locals) : IO Unit :=
+  let roots := names.filter fun n => (p.env.find? n).any root
   IO.FS.withFile path .write fun h =>
     IO.withStdout (.ofHandle h)
       (LeanExport.dumpEnv (Environment.ofKernelEnv p.env) (some roots.toList))

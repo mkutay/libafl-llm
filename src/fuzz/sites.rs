@@ -129,8 +129,14 @@ impl Wrapper {
                 let mutant = sha256(&bytes);
                 let path = output.join("inputs").join(format!("{mutant}.ndjson"));
                 fs::write(path, &bytes)?;
-                let checked = Box::new(kernels.check(&bytes, parent)?);
-                Outcome::Checked { mutant, checked }
+                let comparisons =
+                    kernels.comparisons(frontend, parent, &prepared.site.declaration)?;
+                let checked = Box::new(kernels.check(&bytes, &comparisons)?);
+                Outcome::Checked {
+                    mutant,
+                    checked,
+                    whole: None,
+                }
             }
         };
         Ok(Self { reply, outcome })

@@ -13,17 +13,20 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::Display,
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use clap::{Args, builder::ArgPredicate};
 use libafl::Error;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::{
     Result,
     checkers::{Checked, Checkers, Verdict},
-    lean::{Export, Parents},
+    lean::{Export, Frontend, Parents},
+    sha256,
 };
 
 /// Shared settings for campaigns and site checks. Run records identify the
@@ -101,8 +104,7 @@ struct Setup {
     model_digest: Option<String>,
 }
 
-/// The comparison checkers that accepted each corpus entry, by SHA-256: the
-/// ones that check the entry's mutants.
+/// The comparison checkers that accepted each corpus entry's whole program, by SHA-256.
 type Compared = HashMap<String, BTreeSet<String>>;
 
 /// Runs the configured checkers on each input.
@@ -110,21 +112,62 @@ struct Kernels {
     checkers: Checkers,
     work: PathBuf,
     compared: RefCell<Compared>,
+    parts: RefCell<HashMap<(String, String), BTreeSet<String>>>,
+    part_log: fs::File,
 }
 
 impl Kernels {
-    /// Checks a mutant of the corpus entry `parent` with the official kernel
-    /// and the comparison checkers that accepted the parent.
-    fn check(&self, export: &[u8], parent: &str) -> Result<Checked> {
-        let compared = self.compared.borrow();
-        let comparisons = compared
+    /// Checkers for edits of this declaration. A checker that declined the
+    /// parent's part may judge a mutant whose edit removed what it declined.
+    fn comparisons(
+        &self,
+        frontend: &mut Frontend,
+        parent: &str,
+        declaration: &str,
+    ) -> Result<BTreeSet<String>> {
+        let key = (parent.to_owned(), declaration.to_owned());
+        if let Some(selected) = self.parts.borrow().get(&key) {
+            return Ok(selected.clone());
+        }
+        let mut selected = self
+            .compared
+            .borrow()
             .get(parent)
+            .cloned()
             .ok_or("a parent is not in the corpus")?;
+        let missing = &self.checkers.comparisons() - &selected;
+        if !missing.is_empty() {
+            let bytes = frontend.part(parent, declaration)?;
+            let comparisons = self.checkers.compare(&bytes, &self.work, &missing)?;
+            let row = json!({
+                "parent": parent, "declaration": declaration,
+                "part": sha256(&bytes), "comparisons": comparisons,
+            });
+            writeln!(&self.part_log, "{row}")?;
+            for (name, result) in comparisons {
+                match result.verdict {
+                    Verdict::Accepted | Verdict::Unsupported => {
+                        selected.insert(name);
+                    }
+                    Verdict::SetupError => {
+                        return Err(
+                            format!("{name} setup error on {declaration} of {parent}").into()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.parts.borrow_mut().insert(key, selected.clone());
+        Ok(selected)
+    }
+
+    fn check(&self, export: &[u8], comparisons: &BTreeSet<String>) -> Result<Checked> {
         self.checkers.check(export, &self.work, comparisons)
     }
 
     fn check_official(&self, export: &[u8]) -> Result<Checked> {
-        self.checkers.check(export, &self.work, &BTreeSet::new())
+        self.check(export, &BTreeSet::new())
     }
 }
 

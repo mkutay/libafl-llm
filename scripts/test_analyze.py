@@ -44,7 +44,7 @@ class AnalyzeTests(unittest.TestCase):
                 },
             }
 
-        attempts = [
+        attempts: list[dict] = [
             attempt(1, 0, True, "type mismatch"),
             attempt(2, 5, True),
             attempt(3, 8, True),
@@ -52,8 +52,11 @@ class AnalyzeTests(unittest.TestCase):
             {"intent": "same", "reply": "Prop", "checked": None},
             {"intent": "same", "reply": "Prop", "disposition": "unchanged"},
         ]
-        for version in range(2, 8):
+        for version in range(2, 9):
             with self.subTest(version=version):
+                if version == 8:
+                    attempts[1]["admitted"] = True
+                    attempts[1]["whole"] = attempt(20, 42, True)["checked"]
                 report = analyze({"schema_version": version}, attempts)
                 self.assertEqual(report["kernel_errors"], {"type mismatch": 1})
                 self.assertEqual(report["official_seconds_median"], 3)

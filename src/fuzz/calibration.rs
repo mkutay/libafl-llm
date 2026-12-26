@@ -59,7 +59,7 @@ pub(super) fn setup(
     };
     let output = &harness.output;
     let record = RunRecord {
-        schema_version: 7,
+        schema_version: 8,
         config,
         seed_revision: candidates.revision.as_deref(),
         control_revision: controls.revision.as_deref(),
@@ -78,6 +78,8 @@ pub(super) fn setup(
             checkers,
             work: output.join("work"),
             compared: Default::default(),
+            parts: Default::default(),
+            part_log: fs::File::create(output.join("parts.jsonl"))?,
         },
         seeds: Vec::new(),
         profiles: Default::default(),
@@ -179,8 +181,7 @@ impl Setup {
     }
 
     /// Admit the first copy of each editable export that the official kernel
-    /// accepts, whatever the comparison checkers say. Those that accept it too
-    /// check its mutants.
+    /// accepts, whatever the comparison checkers say.
     fn calibrate_seeds(
         &mut self,
         candidates: Vec<LeanSource>,

@@ -98,6 +98,11 @@ enum Recipe {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Query<'a> {
+    Whole,
+    Part {
+        parent: &'a str,
+        declaration: &'a str,
+    },
     Inspect,
     Remember(&'a str),
 }
@@ -284,22 +289,53 @@ impl Frontend {
         }
     }
 
-    fn produce(&mut self, recipe: Recipe) -> Result<std::result::Result<Vec<u8>, Refusal>> {
-        self.pending = None;
+    fn request_export(
+        &mut self,
+        query: impl Serialize,
+    ) -> Result<std::result::Result<Vec<u8>, Refusal>> {
         let path = self.dir.path().join("input.ndjson");
         fs::write(&path, [])?;
-        match self.query(&recipe)? {
+        match self.query(query)? {
             Answer::Exported => {
                 let bytes = fs::read(path)?;
                 if bytes.is_empty() {
                     return Err("Lean returned an empty export".into());
                 }
-                self.pending = Some(recipe);
                 Ok(Ok(bytes))
             }
             Answer::Refused(refusal) => Ok(Err(refusal)),
             _ => Err("expected Lean export".into()),
         }
+    }
+
+    fn produce(&mut self, recipe: Recipe) -> Result<std::result::Result<Vec<u8>, Refusal>> {
+        self.pending = None;
+        let result = self.request_export(&recipe)?;
+        if result.is_ok() {
+            self.pending = Some(recipe);
+        }
+        Ok(result)
+    }
+
+    fn query_export(&mut self, query: Query<'_>) -> Result<Vec<u8>> {
+        self.request_export(query)?
+            .map_err(|_| "expected Lean export".into())
+    }
+
+    /// The whole program produced by the last source or edit.
+    pub(crate) fn whole(&mut self) -> Result<Vec<u8>> {
+        self.query_export(Query::Whole)
+    }
+
+    /// The part of `parent` affected by editing `declaration`. Restoring a parent
+    /// replays exports and clears the pending export. After a successful edit
+    /// of the same parent there is nothing to restore.
+    pub(crate) fn part(&mut self, parent: &str, declaration: &str) -> Result<Vec<u8>> {
+        self.restore(parent)?;
+        self.query_export(Query::Part {
+            parent,
+            declaration,
+        })
     }
 
     pub fn export(&mut self, source: &LeanSource) -> Result<Export> {
@@ -466,7 +502,8 @@ log = Path("requests").open("a")
 print("start", file=log, flush=True)
 current, retained = None, {}
 for line in sys.stdin:
-    (operation, argument), = json.loads(line).items()
+    request = json.loads(line)
+    operation, argument = (request, None) if isinstance(request, str) else next(iter(request.items()))
     print(operation, argument.get("reply", "") if operation == "edit" else "", file=log, flush=True)
     if operation == "source":
         salt = Path("salt")
@@ -479,7 +516,13 @@ for line in sys.stdin:
         retained[argument] = current
         print(json.dumps("remembered"), flush=True)
     else:
-        Path("input.ndjson").write_text(current)
+        if operation == "part":
+            export = retained[argument["parent"]]
+        elif operation == "whole":
+            export = "whole " + current
+        else:
+            export = current
+        Path("input.ndjson").write_text(export)
         print(json.dumps("exported"), flush=True)
 "#;
 
@@ -501,13 +544,21 @@ for line in sys.stdin:
             depth: 0,
         };
         let child = sha256(&frontend.edit(&seed, &site, "b").unwrap().unwrap());
+        assert_eq!(frontend.part(&seed, "a").unwrap(), b"def a := 1");
+        assert_eq!(frontend.whole().unwrap(), b"whole def a := 1 b");
         frontend.remember(&child).unwrap();
         assert!(frontend.edit(&child, &site, "crash").is_err());
+        assert_eq!(frontend.part(&child, "a").unwrap(), b"def a := 1 b");
         let grandchild = frontend.edit(&child, &site, "c").unwrap().unwrap();
         assert_eq!(grandchild, b"def a := 1 b c");
         let requests = fs::read_to_string(frontend.dir.path().join("requests")).unwrap();
-        let replay = "start\nsource \nremember \nedit b\nremember \n";
-        assert_eq!(requests, format!("{replay}edit crash\n{replay}edit c\n"));
+        let replay = "start\nsource \nremember \nedit b\n";
+        assert_eq!(
+            requests,
+            format!(
+                "{replay}part \nwhole \nremember \nedit crash\n{replay}remember \npart \nedit c\n"
+            )
+        );
 
         // A parent that no longer reproduces its bytes is an error.
         assert!(frontend.edit(&child, &site, "crash").is_err());

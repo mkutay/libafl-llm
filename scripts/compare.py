@@ -6,10 +6,10 @@ entries of each seed's lineage, so a request edits the same seed's lineage with
 the same request seed and intent in both arms, even when their corpora grow
 apart. Visits are grouped by intent and by whether a binder is in scope at the
 site that each arm edits. In each group, an arm's requests count in order until
-the cost of the cheaper arm is spent. The floor is the rejections that constant
-replies give at any visited site. The p-values are two-sided and come from
-swapping the arms, for all visits to a seed's lineage at once, so that no single
-seed decides."""
+the cost of the cheaper arm is spent. A mutant's way starts from its parent's
+whole program. The floor is the rejections that constant replies give at any
+visited site. The p-values are two-sided and come from swapping the arms, for
+all visits to a seed's lineage at once, so that no single seed decides."""
 
 import argparse
 import json
@@ -84,7 +84,7 @@ class Run:
         read("summary.json")  # A run without a summary did not finish.
         run = read("run.json")
         version = run.get("schema_version")
-        if version != 7:  # Before 7, the floor was a set of regions.
+        if version not in (7, 8):
             raise SystemExit(f"{directory}: unsupported run schema version {version}")
         lines = (directory / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
         attempts = [json.loads(line) for line in lines]
@@ -97,7 +97,7 @@ class Run:
         # A mutant joins the corpus before any request edits it.
         for a in attempts:
             if a["admitted"]:
-                parents[a["mutant"]] = regions(a["checked"]["coverage"])
+                parents[a["mutant"]] = regions(a.get("whole", a["checked"])["coverage"])
                 lineage[a["mutant"]] = lineage[a["parent"]]
         # A request without token counts costs an average prompt and the longest output.
         prompts = [a["tokens"][0] for a in attempts if a["tokens"]]

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     arms::Intent,
     checkers::{Checked, Verdict},
-    mutator::{Attempt, Disposition},
+    mutator::{Attempt, Disposition, Outcome},
 };
 
 /// `summary.json`: the totals of the run, and of each intent's requests.
@@ -115,7 +115,7 @@ fn totals<'a>(attempts: impl IntoIterator<Item = &'a Attempt>, baseline: &BTreeS
         } else {
             totals.requests_missing_tokens += 1;
         }
-        let Some(checked) = outcome.checked() else {
+        let Outcome::Checked { checked, whole, .. } = outcome else {
             continue;
         };
         let names = checked
@@ -126,6 +126,7 @@ fn totals<'a>(attempts: impl IntoIterator<Item = &'a Attempt>, baseline: &BTreeS
         *totals.verdicts.entry(names).or_default() += 1;
         totals.checker_seconds += checked
             .results()
+            .chain(whole.iter().flat_map(|check| check.results()))
             .map(|(_, result)| result.seconds)
             .sum::<f64>();
         totals.official_timeouts += usize::from(checked.official.verdict == Verdict::Timeout);
