@@ -1,14 +1,15 @@
 """Compare what two arms made of the same visits, at the same inference cost.
 
-DIRECTORY holds one run per arm and request seed, named ARM-SEED. Seeds take
-turns, and so do the entries of each seed's lineage, so a request edits the same
-seed's lineage with the same request seed and intent in both arms, even when
-their corpora grow apart. Visits are grouped by intent and by whether a binder is
-in scope at the site that each arm edits. In each group, an arm's requests count
-in order until the cost of the cheaper arm is spent. The floor is the rejections
-that constant replies give at any visited site. The p-values are two-sided and
-come from swapping the arms, for all visits to a seed's lineage at once, so that
-no single seed decides."""
+DIRECTORY holds one run per arm and request seed, named ARM-SEED, and the runs
+agree on every other setting in `run.json`. Seeds take turns, and so do the
+entries of each seed's lineage, so a request edits the same seed's lineage with
+the same request seed and intent in both arms, even when their corpora grow
+apart. Visits are grouped by intent and by whether a binder is in scope at the
+site that each arm edits. In each group, an arm's requests count in order until
+the cost of the cheaper arm is spent. The floor is the rejections that constant
+replies give at any visited site. The p-values are two-sided and come from
+swapping the arms, for all visits to a seed's lineage at once, so that no single
+seed decides."""
 
 import argparse
 import json
@@ -68,11 +69,12 @@ def regions(coverage: dict | None) -> frozenset[int]:
 
 @dataclass
 class Run:
+    settings: dict
+    """`run.json` without the arm and the request seed."""
     visits: list[tuple[str, int, str]]
     """The seed whose lineage each request edits, its request seed and intent."""
     results: list[Result]
     floor: Floor
-    kernel: list
 
     @classmethod
     def load(cls, directory: Path, k: float) -> "Run":
@@ -122,10 +124,10 @@ class Run:
             return replace(made, cost=prompt + k * output, binders=binders)
 
         return cls(
+            settings={k: v for k, v in run.items() if k not in ("arm", "seed")},
             visits=[(lineage[a["parent"]], a["seed"], a["intent"]) for a in attempts],
             results=[result(a) for a in attempts],
             floor={judged(c).rejection for c in read("floor.json") if "checked" in c},
-            kernel=read("regions.json"),
         )
 
 
@@ -179,8 +181,11 @@ def main() -> None:
         ]
         for seed in range(1, options.seeds + 1)
     ]
-    if any(run.kernel != runs[0][0].kernel for pair in runs for run in pair):
-        raise SystemExit("the runs differ in their kernel")
+    settings = runs[0][0].settings
+    for run in (run for pair in runs for run in pair):
+        keys = settings.keys() | run.settings.keys()
+        if differ := sorted(k for k in keys if settings.get(k) != run.settings.get(k)):
+            raise SystemExit(f"the runs differ in {', '.join(differ)}")
     floor = set().union(*(run.floor for pair in runs for run in pair)) - {frozenset()}
     groups = defaultdict(list)
     for seed, (first, second) in enumerate(runs, start=1):

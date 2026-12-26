@@ -41,11 +41,12 @@ class CompareTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.settings = {"schema_version": 7, "sampling": {"num_predict": 100}}
 
     def write(
         self, name: str, attempts: list[dict], floor: Sequence[dict] = ()
     ) -> Path:
-        """A run whose only parent reaches region 0."""
+        """A run whose only parent reaches region 0, with `self.settings`."""
         run = self.root / name
         run.mkdir()
         parent = {
@@ -56,8 +57,7 @@ class CompareTests(unittest.TestCase):
         for file, content in {
             "summary.json": {},
             "calibration.json": {"seeds": [parent, {"admitted": False}]},
-            "regions.json": [["a.cpp", "f", [1, 1, 1, 9]]],
-            "run.json": {"schema_version": 7, "sampling": {"num_predict": 100}},
+            "run.json": self.settings | dict(zip(("arm", "seed"), name.split("-"))),
             "floor.json": list(floor),
         }.items():
             (run / file).write_text(json.dumps(content))
@@ -184,6 +184,13 @@ class CompareTests(unittest.TestCase):
         self.write("minimal-1", [attempt({1})])
         self.write("typed-1", [attempt({1}) | {"seed": 8}])
         with self.assertRaisesRegex(SystemExit, "visits of seed 1 differ"):
+            self.report()
+
+    def test_runs_that_differ_in_more_than_arm_and_seed_are_refused(self) -> None:
+        self.write("minimal-1", [attempt({1})])
+        self.settings["grow"] = False
+        self.write("typed-1", [attempt({1})])
+        with self.assertRaisesRegex(SystemExit, "runs differ in grow"):
             self.report()
 
     def test_a_run_with_the_old_floor_is_refused(self) -> None:
