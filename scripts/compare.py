@@ -104,22 +104,29 @@ class Run:
         longest = run["sampling"]["num_predict"]
         unknown = [sum(prompts) / len(prompts) if prompts else 0, longest]
 
-        def judged(row: dict) -> Result:
-            match row["checked"]["official"]["verdict"]:
+        def judged(row: dict, checked: dict) -> Result:
+            """What the check of `row`'s mutant makes of `row`'s request."""
+            match checked["official"]["verdict"]:
                 case "accepted":
                     return Result(0, True, accepted=row["mutant"])
                 case "rejected":
-                    reached = regions(row["checked"]["coverage"])
+                    reached = regions(checked["coverage"])
                     return Result(0, True, rejection=reached - parents[row["parent"]])
             return Result(0, True)
 
-        # A run checks a mutant once. A duplicate that it never checked is a seed.
-        checked = {a["mutant"]: judged(a) for a in attempts if "checked" in a}
+        # A run checks a mutant once, but a repeat can come from another parent,
+        # which its way starts from. A duplicate that it never checked is a seed.
+        checks = {a["mutant"]: a["checked"] for a in attempts if "checked" in a}
 
         def result(attempt: dict) -> Result:
             prompt, output = attempt["tokens"] or unknown
             elaborates = attempt["disposition"] in ("unchanged", "duplicate", "checked")
-            made = checked.get(attempt.get("mutant"), Result(0, elaborates))
+            mutant = attempt.get("mutant")
+            made = (
+                judged(attempt, checks[mutant])
+                if mutant in checks
+                else Result(0, elaborates)
+            )
             binders = attempt["site"]["depth"]
             return replace(made, cost=prompt + k * output, binders=binders)
 
@@ -127,7 +134,11 @@ class Run:
             settings={k: v for k, v in run.items() if k not in ("arm", "seed")},
             visits=[(lineage[a["parent"]], a["seed"], a["intent"]) for a in attempts],
             results=[result(a) for a in attempts],
-            floor={judged(c).rejection for c in read("floor.json") if "checked" in c},
+            floor={
+                judged(c, c["checked"]).rejection
+                for c in read("floor.json")
+                if "checked" in c
+            },
         )
 
 

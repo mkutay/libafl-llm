@@ -106,6 +106,13 @@ class CompareTests(unittest.TestCase):
             ],
         )
 
+    def test_a_repeat_from_another_parent_takes_its_way_from_there(self) -> None:
+        joined = attempt({0, 1}, "accepted") | {"admitted": True}
+        again = attempt(None) | {"disposition": "duplicate", "mutant": "[0, 1, 5]"}
+        attempts = [joined, attempt({0, 1, 5}), again | {"parent": "[0, 1]"}]
+        run = compare.Run.load(self.write("typed-1", attempts), 2)
+        self.assertEqual([r.rejection for r in run.results[1:]], [{1, 5}, {5}])
+
     def test_a_request_without_tokens_costs_the_longest_reply(self) -> None:
         run = self.write("minimal-1", [attempt(None), attempt(None, tokens=None)])
         self.assertEqual([r.cost for r in compare.Run.load(run, 2).results], [20, 210])
