@@ -32,13 +32,14 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-const CHECKERS: [(&str, &str); 6] = [
+const CHECKERS: [(&str, &str); 7] = [
     ("official", "kernel/leanchecker"),
     ("assertions", "kernel/leanchecker-assert"),
     ("con-leche", "lean/bin/con-leche"),
     ("con-ron", "lean/bin/con-ron"),
     ("paranoid", "lean/bin/leanchecker-paranoid"),
     ("release", "release/bin/leanchecker"),
+    ("sokonanoda", "kernel/sokonanoda"),
 ];
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -182,10 +183,24 @@ echo '{name}: accepted 1 declarations (--verified)'"#
             ),
         );
     }
+    script(
+        &kernel.join("sokonanoda"),
+        r#"[ "$#" -eq 5 ] && [ "$*" = "--nat-extension --string-extension --axiom-allow-all --threads=1 input.ndjson" ] || exit 3
+if [ "$(tail -n 1 input.ndjson)" = "{" ]; then
+    printf 'EOF while parsing an object at line 2 column 0\n\nrun with `--help` for command-line options\n' >&2
+    exit 1
+fi
+if grep -q -e REJECT -e letE input.ndjson; then
+    echo 'rejected: type mismatch' >&2
+    exit 1
+fi
+echo 'checked 1 declarations in 0.000s'"#,
+    );
     script(&kernel.join("llvm-profdata"), r#"cp "$3" "$5""#);
     script(&kernel.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
     let record = json!({
-        "commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]
+        "commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"],
+        "sokonanoda": {"repository": "repo", "revision": "abc", "rustc": "rustc 1.98.1"}
     });
     fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
     (pinned, release, kernel)
@@ -556,6 +571,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         assert_eq!(checked["comparisons"]["con-ron"]["verdict"], verdict);
         assert_eq!(checked["comparisons"]["release"]["verdict"], "accepted");
         assert_eq!(checked["comparisons"]["paranoid"]["verdict"], verdict);
+        assert_eq!(checked["comparisons"]["sokonanoda"]["verdict"], verdict);
         if source == AXIOM {
             assert_eq!(
                 checked["comparisons"]["con-leche"]["verdict"],
@@ -579,7 +595,8 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
             "con-leche": {"accepted": 2, "rejected": 1, "unsupported": 1},
             "con-ron": {"accepted": 3, "rejected": 1},
             "paranoid": {"accepted": 3, "rejected": 1},
-            "release": {"accepted": 4}
+            "release": {"accepted": 4},
+            "sokonanoda": {"accepted": 3, "rejected": 1}
         })
     );
     assert_eq!(totals["leads"], 1);
@@ -617,7 +634,10 @@ fn round_trip_errors_are_reported_after_checking_every_site() {
     assert_eq!(totals["wrappers"], json!({}));
     assert_eq!(
         totals["verdicts"],
-        json!({"official": {}, "assertions": {}, "con-leche": {}, "con-ron": {}, "paranoid": {}, "release": {}})
+        json!({
+            "official": {}, "assertions": {}, "con-leche": {}, "con-ron": {},
+            "paranoid": {}, "release": {}, "sokonanoda": {}
+        })
     );
 }
 
@@ -720,15 +740,31 @@ fn run_records_the_configuration_and_toolchain() {
     for (name, path) in CHECKERS {
         let checker = &checkers[name];
         assert_binary(checker, &root.path().join(path));
-        let (version, commit) = if name == "release" {
-            (RELEASE_VERSION.to_owned(), RELEASE_COMMIT)
+        if name == "sokonanoda" {
+            assert_eq!(checker.as_object().unwrap().len(), 7);
+            assert_eq!(checker["repository"], "repo");
+            assert_eq!(checker["revision"], "abc");
+            assert_eq!(checker["rustc"], "rustc 1.98.1");
+            assert!(checker.get("version").is_none() && checker.get("commit").is_none());
         } else {
-            (pinned_version(), COMMIT)
-        };
-        assert_eq!(checker["version"], version, "{name}");
-        assert_eq!(checker["commit"], commit, "{name}");
+            assert_eq!(checker.as_object().unwrap().len(), 6, "{name}");
+            let (version, commit) = if name == "release" {
+                (RELEASE_VERSION.to_owned(), RELEASE_COMMIT)
+            } else {
+                (pinned_version(), COMMIT)
+            };
+            assert_eq!(checker["version"], version, "{name}");
+            assert_eq!(checker["commit"], commit, "{name}");
+        }
         let args = match name {
             "con-leche" | "con-ron" => json!(["--verified", "--jobs=1", "input.ndjson"]),
+            "sokonanoda" => json!([
+                "--nat-extension",
+                "--string-extension",
+                "--axiom-allow-all",
+                "--threads=1",
+                "input.ndjson"
+            ]),
             _ => json!(["--from-export", "input.ndjson"]),
         };
         assert_eq!(checker["args"], args, "{name}");
@@ -858,7 +894,7 @@ fn every_model_request_is_accounted_for() {
     assert!(!prompt.contains("JSON"));
 }
 
-const ALL_ACCEPTED: &str = "official=Accepted/assertions=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted";
+const ALL_ACCEPTED: &str = "official=Accepted/assertions=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted/sokonanoda=Accepted";
 
 #[test]
 fn only_accepted_mutants_add_regions() {
@@ -870,7 +906,7 @@ fn only_accepted_mutants_add_regions() {
         summary["verdicts"],
         json!({
             ALL_ACCEPTED: 1,
-            "official=Rejected/assertions=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted": 1
+            "official=Rejected/assertions=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted/sokonanoda=Rejected": 1
         })
     );
     assert_eq!(summary["new_regions"], 1);
@@ -1020,6 +1056,9 @@ fn setup_errors_stop_model_requests_and_keep_the_failed_attempt() {
         let failure = match name {
             "con-leche" => CON_LECHE_SETUP_ERROR,
             "con-ron" => "echo 'con-ron: input.ndjson: No such file or directory' >&2; exit 3",
+            "sokonanoda" => {
+                r#"printf 'Failed to open export file: No such file or directory\n\nrun with `--help` for command-line options\n' >&2; exit 1"#
+            }
             _ => "echo 'uncaught exception: permission denied (error code: 13)' >&2; exit 1",
         };
         fail_on_check(&root.path().join(binary), 4, failure);
@@ -1080,12 +1119,14 @@ fn only_configured_comparisons_participate() {
     for with_release in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
-        let expected: &[&str] = if with_release {
-            &["assertions", "con-leche", "con-ron", "paranoid", "release"]
-        } else {
+        if !with_release {
             config.harness.release = None;
-            &["assertions", "con-leche", "con-ron", "paranoid"]
-        };
+        }
+        let expected: Vec<_> = CHECKERS[1..]
+            .iter()
+            .map(|&(name, _)| name)
+            .filter(|&name| with_release || name != "release")
+            .collect();
         let summary = replay(&config, &[LET]).unwrap();
         let run = output(&config, "run.json");
         let checkers = run["checkers"].as_object().unwrap();
@@ -1194,7 +1235,7 @@ fn a_declined_seed_is_admitted_and_its_part_selects_comparisons_once_for_edits_a
         for attempt in &log {
             let checked = attempt.outcome.checked().unwrap();
             assert_eq!(checked.comparisons.contains_key("con-leche"), selected);
-            assert_eq!(checked.comparisons.len(), 4 + usize::from(selected));
+            assert_eq!(checked.comparisons.len(), 5 + usize::from(selected));
         }
         // Only the release accepts the let.
         assert_eq!(summary.reproduced_leads, 1);

@@ -289,7 +289,10 @@ mod tests {
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let record = json!({"commit": "c0ffee", "clang": "18", "flags": [], "assertion_flags": []});
+        let record = json!({
+            "commit": "c0ffee", "clang": "18", "flags": [], "assertion_flags": [],
+            "sokonanoda": {"repository": "repo", "revision": "abc", "rustc": "rustc 1.98.1"}
+        });
         fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
         Profiler::new(&Kernel::open(&kernel).unwrap()).unwrap()
     }

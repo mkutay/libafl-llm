@@ -1,4 +1,4 @@
-"""Offline checks for the kernel build, with stubs for Lean, Git and Clang."""
+"""Offline checks for the build, with stubs for Lean, Git, Clang and Cargo."""
 
 import json
 import os
@@ -9,7 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-BUILDER = Path(__file__).with_name("build_kernel.py")
+import build_kernel
+
+BUILDER = Path(build_kernel.__file__)
 STUBS = {
     "lean/bin/lean": "echo c0ffee",
     "lean/bin/leanc": """case "$1" in
@@ -28,6 +30,14 @@ esac
 echo "$*" >> "$LOG"
 while [ "$1" != -o ]; do shift; done
 echo built > "$2" """,
+    "bin/cargo": """case "$*" in
+*"$BROKEN"*) [ -z "$BROKEN" ] || exit 1 ;;
+esac
+echo "$*" >> "$CARGO_LOG"
+while [ "$1" != --root ]; do shift; done
+mkdir -p "$2/bin"
+echo built > "$2/bin/sokonanoda" """,
+    "bin/rustc": "echo 'rustc 1.98.1 (abc 2026-12-01)'",
     "bin/llvm-cov": "",
     "bin/llvm-profdata": "",
 }
@@ -49,6 +59,7 @@ class BuildTests(unittest.TestCase):
             "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
             "LIBAFL_LLM_LEAN": str(self.root / "lean"),
             "LOG": str(self.root / "log"),
+            "CARGO_LOG": str(self.root / "cargo.log"),
             "BROKEN": broken,
         }
         command = [sys.executable, BUILDER, "--output", self.root / "out/kernel"]
@@ -127,12 +138,37 @@ class BuildTests(unittest.TestCase):
         for tool in ("llvm-cov", "llvm-profdata"):
             self.assertEqual((kernel / tool).resolve(), self.root / "bin" / tool)
 
+    def test_cargo_builds_sokonanoda_at_the_pinned_revision(self) -> None:
+        self.assertEqual(self.build(), 0)
+        args = shlex.split((self.root / "cargo.log").read_text())
+        self.assertEqual(args[0], "install")
+        self.assertIn("--locked", args)
+        self.assertEqual(args[args.index("--git") + 1], build_kernel.SOKONANODA)
+        self.assertEqual(
+            args[args.index("--rev") + 1], build_kernel.SOKONANODA_REVISION
+        )
+        self.assertEqual(args[-1], "sokonanoda")
+        kernel = self.root / "out/kernel"
+        self.assertTrue((kernel / "sokonanoda").is_file())
+        record = json.loads((kernel / "kernel.json").read_text())
+        self.assertEqual(
+            record["sokonanoda"],
+            {
+                "repository": build_kernel.SOKONANODA,
+                "revision": build_kernel.SOKONANODA_REVISION,
+                "rustc": "rustc 1.98.1 (abc 2026-12-01)",
+            },
+        )
+
     def test_a_failed_build_keeps_the_last_one(self) -> None:
         self.assertEqual(self.build(), 0)
         kept = self.root / "out/kernel/kept"
         kept.touch()
-        self.assertNotEqual(self.build(broken="level.cpp"), 0)
-        self.assertTrue(kept.exists())
-        self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["kernel"])
+        for broken in ("level.cpp", "sokonanoda"):
+            self.assertNotEqual(self.build(broken=broken), 0)
+            self.assertTrue(kept.exists())
+            self.assertEqual(
+                [p.name for p in (self.root / "out").iterdir()], ["kernel"]
+            )
         self.assertEqual(self.build(), 0)
         self.assertFalse(kept.exists())

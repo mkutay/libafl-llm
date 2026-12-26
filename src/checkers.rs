@@ -13,7 +13,7 @@ use crate::{
     Result,
     coverage::{self, Coverage, Profiler},
     process::{self, Outcome, Record},
-    toolchain::{Binary, Release, Toolchains},
+    toolchain::{Binary, Crate, Release, Toolchains},
 };
 use Verdict::*;
 
@@ -73,6 +73,31 @@ const ASSERTIONS: Checker = Checker {
     name: "assertions",
     program: "leanchecker-assert",
     ..OFFICIAL
+};
+
+/// An independent checker in Rust that accepts every axiom, built by
+/// `scripts/build_kernel.py`.
+const SOKONANODA: Checker = Checker {
+    name: "sokonanoda",
+    program: "sokonanoda",
+    args: &[
+        "--nat-extension",
+        "--string-extension",
+        "--axiom-allow-all",
+        "--threads=1",
+        INPUT,
+    ],
+    rules: &[
+        (0, "checked ", Accepted),
+        (1, "rejected: ", Rejected),
+        (1, "Failed to open export file: ", SetupError),
+        (1, "Failed to map export file: ", SetupError),
+        // It prints this hint after any other error reading the export,
+        // such as `EOF while parsing an object at line 2 column 0`.
+        (1, "run with `--help` for command-line options", ParseError),
+        (2, "declined: ", Unsupported),
+        (2, "error: ", SetupError),
+    ],
 };
 
 /// The official kernel of the latest Lean release.
@@ -212,14 +237,22 @@ impl Checked {
     }
 }
 
+/// Where a checker comes from, as a run records it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+enum Origin {
+    /// A Lean toolchain, or a kernel built from its commit.
+    Lean(Release),
+    Crate(Crate),
+}
+
 /// A checker as a run records it and starts it.
 #[derive(Serialize)]
 struct Program {
     #[serde(flatten)]
     binary: Binary,
-    /// The release it belongs to.
     #[serde(flatten)]
-    release: Release,
+    origin: Origin,
     args: &'static [&'static str],
     env: BTreeMap<&'static str, &'static str>,
     #[serde(skip)]
@@ -227,10 +260,10 @@ struct Program {
 }
 
 impl Program {
-    fn new(checker: &Checker, path: &Path, release: &Release) -> Result<Self> {
+    fn new(checker: &Checker, path: &Path, origin: Origin) -> Result<Self> {
         Ok(Self {
             binary: Binary::of(path)?,
-            release: release.clone(),
+            origin,
             args: checker.args,
             env: BTreeMap::new(),
             rules: checker.rules,
@@ -270,18 +303,25 @@ impl Checkers {
             release,
             kernel,
         } = toolchains;
-        let mut official = Program::new(&OFFICIAL, &kernel.program(OFFICIAL.program), lean)?;
+        let pinned = Origin::Lean(lean.clone());
+        let mut official =
+            Program::new(&OFFICIAL, &kernel.program(OFFICIAL.program), pinned.clone())?;
         official.env.insert("LLVM_PROFILE_FILE", coverage::PROFILE);
         let mut comparisons = BTreeMap::new();
-        let bundled = BUNDLED
-            .iter()
-            .map(|checker| (checker, lean.program(checker.program), lean));
-        let assertions = (&ASSERTIONS, kernel.program(ASSERTIONS.program), lean);
-        let latest = release
-            .iter()
-            .map(|release| (&RELEASE, release.program(RELEASE.program), release));
-        for (checker, path, from) in bundled.chain([assertions]).chain(latest) {
-            let program = Program::new(checker, &path, from)?;
+        let bundled = BUNDLED.iter().map(|checker| (checker, lean));
+        let latest = release.iter().map(|release| (&RELEASE, release));
+        let supplied = bundled.chain(latest).map(|(checker, from)| {
+            (
+                checker,
+                from.program(checker.program),
+                Origin::Lean(from.clone()),
+            )
+        });
+        let assertions = (&ASSERTIONS, kernel.program(ASSERTIONS.program), pinned);
+        let origin = Origin::Crate(kernel.sokonanoda.clone());
+        let sokonanoda = (&SOKONANODA, kernel.program(SOKONANODA.program), origin);
+        for (checker, path, origin) in supplied.chain([assertions, sokonanoda]) {
+            let program = Program::new(checker, &path, origin)?;
             comparisons.insert(checker.name.to_owned(), program);
         }
         Ok(Self {
@@ -371,7 +411,7 @@ mod tests {
         interpret(&run, rules)
     }
 
-    /// What the checkers of the pinned nightly print.
+    /// What the checkers print.
     #[test]
     fn each_answer_has_its_verdict() {
         let lean = |code, output| read(LEANCHECKER, code, output);
@@ -414,11 +454,28 @@ mod tests {
             con_ron(3, "input.ndjson: No such file or directory"),
             SetupError
         );
+
+        let sokonanoda = |code, output: &str| read(SOKONANODA.rules, code, output);
+        assert_eq!(
+            sokonanoda(0, "checked 3 declarations in 0.004s\n"),
+            Accepted
+        );
+        assert_eq!(sokonanoda(1, "rejected: type mismatch\n"), Rejected);
+        let hint = "run with `--help` for command-line options";
+        let malformed = format!("EOF while parsing an object at line 2 column 0\n\n{hint}\n");
+        assert_eq!(sokonanoda(1, &malformed), ParseError);
+        let missing = r#"Failed to open export file: Os { code: 2, kind: NotFound, message: "No such file or directory" }"#;
+        assert_eq!(sokonanoda(1, &format!("{missing}\n\n{hint}\n")), SetupError);
+        let unmapped = format!("Failed to map export file: Invalid argument\n\n{hint}\n");
+        assert_eq!(sokonanoda(1, &unmapped), SetupError);
+        assert_eq!(sokonanoda(2, "declined: an axiom\n"), Unsupported);
+        let unknown = "error: unexpected argument '--fast' found\n";
+        assert_eq!(sokonanoda(2, unknown), SetupError);
     }
 
     #[test]
     fn neither_an_exit_code_nor_a_line_is_an_answer_alone() {
-        for rules in [LEANCHECKER, CON_LECHE, CON_RON] {
+        for rules in [LEANCHECKER, CON_LECHE, CON_RON, SOKONANODA.rules] {
             for code in 0..=3 {
                 assert_eq!(read(rules, code, "unrelated failure\n"), Unknown);
             }
@@ -440,6 +497,12 @@ mod tests {
             let output = format!("{panic}\nLean default kernel accepts the solution\n");
             assert_eq!(read(LEANCHECKER, 0, &output), Panic);
         }
+    }
+
+    #[test]
+    fn sokonanoda_reports_an_internal_error_with_a_rust_panic() {
+        let output = "internal error: \nthread 'main' panicked at src/checker/tc.rs:1:2:\nboom\n";
+        assert_eq!(read(SOKONANODA.rules, 3, output), Panic);
     }
 
     #[test]

@@ -86,8 +86,17 @@ impl Release {
     }
 }
 
-/// The pinned Lean's kernel, built twice by `scripts/build_kernel.py`: with
-/// coverage, and with its assertions on.
+/// A checker that Cargo built from a pinned revision of its repository.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Crate {
+    pub repository: String,
+    pub revision: String,
+    /// The compiler that built it.
+    pub rustc: String,
+}
+
+/// The checkers that `scripts/build_kernel.py` builds: the pinned Lean's kernel
+/// with coverage and with its assertions on, and sokonanoda.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kernel {
     #[serde(skip)]
@@ -98,6 +107,9 @@ pub struct Kernel {
     flags: Vec<String>,
     /// How the kernel with its assertions on was compiled.
     assertion_flags: Vec<String>,
+    /// Recorded with the checker that runs it.
+    #[serde(skip_serializing)]
+    pub sokonanoda: Crate,
 }
 
 impl Kernel {
@@ -213,16 +225,19 @@ mod tests {
         assert!(error(&lean).contains("scripts/build_kernel.py"));
 
         fs::create_dir(&kernel).unwrap();
-        let built = |commit: &str| {
-            let record = serde_json::json!({
-                "commit": commit, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]
-            });
+        // A kernel built before sokonanoda was.
+        let mut record = serde_json::json!({
+            "commit": "c0ffee", "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]
+        });
+        fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
+        assert!(error(&lean).contains("Build the kernel with scripts/build_kernel.py"));
+        record["sokonanoda"] = serde_json::json!({
+            "repository": "repo", "revision": "abc", "rustc": "rustc 1.98.1"
+        });
+        let mut built = |commit: &str| {
+            record["commit"] = serde_json::json!(commit);
             fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
         };
-        // A kernel built before its assertions were.
-        let old = serde_json::json!({"commit": "c0ffee", "clang": "18", "flags": ["-O3"]});
-        fs::write(kernel.join("kernel.json"), old.to_string()).unwrap();
-        assert!(error(&lean).contains("scripts/build_kernel.py"));
         built("beef");
         assert!(error(&lean).contains("was built from commit beef"));
 

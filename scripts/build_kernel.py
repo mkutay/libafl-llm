@@ -1,8 +1,10 @@
-"""Build the official checker of a Lean toolchain twice: with coverage of its
-kernel, and with the kernel's assertions on.
+"""Build the official checker of a Lean toolchain twice, with coverage of its
+kernel and with the kernel's assertions on, and sokonanoda, an independent
+checker that accepts every axiom.
 
 Only the kernel's C++ is compiled, from the sources at the toolchain's commit. The
-rest of `leanchecker` is linked from the libraries that come with the toolchain."""
+rest of `leanchecker` is linked from the libraries that come with the toolchain.
+Cargo builds sokonanoda at a pinned revision."""
 
 import argparse
 import json
@@ -14,6 +16,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LEAN = "https://github.com/leanprover/lean4"
+# Pin the independent checker to the revision whose answers we interpret.
+SOKONANODA = "https://github.com/intgrah/sokonanoda"
+SOKONANODA_REVISION = "273cf2a279ca21e1800efc2bfa458030eae07bf5"
 HOOK = Path(__file__).with_name("coverage.c")
 SKIPPED = Path(__file__).with_name("coverage.list")
 TOOLS = ("llvm-profdata", "llvm-cov")
@@ -53,6 +58,30 @@ def fetch(commit: str, checkout: Path) -> Path:
     run(*git, "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", commit)
     run(*git, "checkout", "--quiet", "FETCH_HEAD")
     return checkout / "src"
+
+
+def build_sokonanoda(scratch: Path, kernel: Path) -> dict[str, str]:
+    """Build sokonanoda with the dependencies that its lock file names."""
+    root = scratch / "sokonanoda"
+    run(
+        "cargo",
+        "install",
+        "--quiet",
+        "--locked",
+        "--git",
+        SOKONANODA,
+        "--rev",
+        SOKONANODA_REVISION,
+        "--root",
+        root,
+        "sokonanoda",
+    )
+    (root / "bin/sokonanoda").rename(kernel / "sokonanoda")
+    return {
+        "repository": SOKONANODA,
+        "revision": SOKONANODA_REVISION,
+        "rustc": run("rustc", "--version").splitlines()[0],
+    }
 
 
 def build(lean: Path, clang: str, scratch: Path) -> Path:
@@ -102,6 +131,7 @@ def build(lean: Path, clang: str, scratch: Path) -> Path:
         "clang": version,
         "flags": [*cflags, *RELEASE],
         "assertion_flags": [*cflags, *ASSERTIONS],
+        "sokonanoda": build_sokonanoda(scratch, kernel),
     }
     (kernel / "kernel.json").write_text(json.dumps(record, indent=2) + "\n")
     return kernel
