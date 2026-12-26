@@ -31,24 +31,28 @@ def classify (msg : MessageData) : TermElabM Refusal := do
     .outOfScope text
   else .invalid text
 
-/-- Parses `src` as one term. Models often add its type, as in `e : T`, which Lean
-reads only in parentheses. -/
-def parseTerm (env : Environment) (src : String) : Option Syntax :=
+/-- Parses `src` as one term, with the text that Lean read. Models often add its
+type, as in `e : T`, which Lean reads only in parentheses. -/
+def parseTerm (env : Environment) (src : String) : Option (Prod Syntax String) :=
   match Parser.runParserCategory env `term src with
-  | .ok stx => some stx
+  | .ok stx => some (stx, src)
   | .error _ =>
-    (Parser.runParserCategory env `term s!"({src}\n)").toOption.filter
-      (fun stx => stx.isOfKind ``Parser.Term.typeAscription)
+    let text := s!"({src}\n)"
+    (Parser.runParserCategory env `term text).toOption.filter
+      (fun stx => stx.isOfKind ``Parser.Term.typeAscription) |>.map (fun stx => (stx, text))
 
 /-- Elaborates `src` under the locals `xs` with no expected type: the checkers
 decide whether it fits the site. Lean binds an undeclared universe name as it
 would an auto-bound one, but no undeclared local, so the scope check below
-refuses both. Exceeding a limit makes the term invalid. -/
+refuses both. Exceeding a limit makes the term invalid. Lean reads the reply as a
+source of its own, so its messages point into it. -/
 def readTerm (xs : Array Expr) (src : String) : TermElabM (Except Refusal Expr) := do
-  let some stx := parseTerm (<- getEnv) src
+  let some (stx, text) := parseTerm (<- getEnv) src
     | return .error (.invalid "expected one Lean term")
   let params <- getLevelNames
-  let elaborate : TermElabM (Except Refusal Expr) := withReader (fun ctx => {ctx with
+  let elaborate : TermElabM (Except Refusal Expr) :=
+    withTheReader Core.Context (fun ctx => {ctx with fileMap := FileMap.ofString text}) <|
+    withReader (fun ctx => {ctx with
       autoBoundImplicitContext := some {autoImplicitEnabled := true}
       autoBoundImplicitForbidden := fun _ => true}) do
     let e <- instantiateMVars (<- elabTermAndSynthesize stx none)

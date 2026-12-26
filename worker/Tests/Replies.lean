@@ -41,4 +41,15 @@ namespace Tests
   expect (<- outcome (edited p `a "0 + 1" (root := .value))) "accepted"
   expect (<- outcome (edited p `a "2" (root := .value))) "rejected"
 
+-- Lean reads a reply as a source of its own, so a message about the reply points
+-- into it, here the warning for a deprecated constant.
+#eval show IO Unit from do
+  let p <- program "def old : Nat := 1\n@[deprecated old (since := \"2026-01-01\")] def older : Nat := 1\n
+    def a : Nat := 0\n"
+  let (env, scope) <- p.scope `a
+  let (positions, _) <- runTerm env scope `a [] do
+    discard <| readTerm #[] "id older"
+    return (<- Core.getMessageLog).toList.map (fun m => m.pos)
+  expect positions [{line := 1, column := 3}]
+
 end Tests
