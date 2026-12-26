@@ -15,6 +15,7 @@ revision and the SHA-256 of each local file.
 | [seeds.json](seeds.json) | 91 tutorials, 97 tests of the kernel changes in Lean 4.38, 45 performance tests, 16 other tests and 4 bugs | Accept |
 | [renovation-binders.json](renovation-binders.json) | The 67 of those tests of Lean 4.38 that have a site with a binder in scope | Accept |
 | [lean-tests.json](lean-tests.json) | 1,479 of Lean's own tests: all that import only `Init`, run no code, have at most 4,000 bytes and declare something with a site | Accept |
+| [lean-tests-growth.json](lean-tests-growth.json) | 60 of those, drawn at random from the ones that no model had seen, for the confirmation with corpus growth | Accept |
 | [controls.json](controls.json) | 6 negative controls | Reject |
 
 ## How the files were adapted
