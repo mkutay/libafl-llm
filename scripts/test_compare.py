@@ -28,6 +28,7 @@ def attempt(
     """A request whose mutant reaches `regions`, or whose reply is invalid."""
     site = {"depth": depth}
     row = {"parent": "p", "site": site, "seed": 7, "intent": "same", "tokens": tokens}
+    row |= {"admitted": False}
     if regions is None:
         return row | {"disposition": "invalid", "error": "expected one Lean term"}
     checked = {"official": {"verdict": verdict}, "coverage": coverage(regions)}
@@ -148,7 +149,7 @@ class CompareTests(unittest.TestCase):
         good, bad = compare.Result(1, True), compare.Result(1)
         arms = ["minimal", "typed"]
 
-        def p(visits: list[compare.Visit]) -> float:
+        def p(visits: Sequence[compare.Visit]) -> float:
             compared = compare.compare(visits, arms, set(), 200)
             return compared["replies that elaborate"]["p"]
 
@@ -159,6 +160,25 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(p(balanced), 1)
         # Twenty visits to one seed are one observation, not twenty.
         self.assertEqual(p([("one", bad, good)] * 20), 1)
+
+    def test_an_admitted_mutant_is_a_parent_in_its_seeds_lineage(self) -> None:
+        joined = attempt({0, 1}, "accepted") | {"admitted": True}
+        child = attempt({0, 1, 5}) | {"parent": "[0, 1]"}
+        run = compare.Run.load(self.write("typed-1", [joined, child]), 2)
+        self.assertEqual(run.visits, [("p", 7, "same")] * 2)
+        self.assertEqual(run.results[1].rejection, {5})
+
+    def test_arms_pair_by_lineage_when_their_corpora_grow_apart(self) -> None:
+        self.write("minimal-1", [attempt({0, 2}), attempt({0, 3})])
+        joined = attempt({0, 1}, "accepted") | {"admitted": True}
+        child = attempt({0, 1, 4}, depth=1) | {"parent": "[0, 1]"}
+        self.write("typed-1", [joined, child])
+        report = self.report()["same"]
+        counts = report["all sites"]["distinct rejections"]
+        self.assertEqual((counts["minimal"], counts["typed"]), (2, 1))
+        # Only typed's second request edits a site with a binder in scope.
+        self.assertEqual(report["a binder in scope"]["visits"], 1)
+        self.assertEqual(report["no binder in scope"]["visits"], 2)
 
     def test_runs_that_are_not_paired_are_refused(self) -> None:
         self.write("minimal-1", [attempt({1})])
