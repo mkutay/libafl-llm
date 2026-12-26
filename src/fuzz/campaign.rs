@@ -34,6 +34,7 @@ use crate::{
     Result,
     arms::{Arm, Intent},
     checkers::{Checked, Verdict},
+    lean::Parents,
     model::Model,
     mutator::{Attempt, Journal, Local, Outcome},
     ollama::{DEFAULTS, Sampling},
@@ -95,48 +96,24 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
         parents,
         kernels,
         seeds,
-        mut profiles,
+        profiles,
         model_digest,
     } = setup(config, &config.harness, Some(model))?;
     let output = &config.harness.output;
     fs::create_dir(output.join("prompts"))?;
     let baseline: BTreeSet<u32> = profiles.values().flatten().copied().collect();
-    let mut ways = HashSet::new();
     let parents = RefCell::new(parents);
     let journal = RefCell::new(Journal::create(&output.join("attempts.jsonl"))?);
+    let mut growth = Growth {
+        parents: &parents,
+        kernels: &kernels,
+        profiles,
+        ways: HashSet::new(),
+    };
     let mut feedback = Judge {
         name: Cow::Borrowed("admitted"),
         journal: &journal,
-        test: &mut |checked, parent, input| {
-            if !config.grow || checked.official.verdict != Verdict::Accepted {
-                return Ok(false);
-            }
-            let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete) else {
-                return Ok(false);
-            };
-            // The way to an acceptance, taken like the way to a rejection.
-            let before = profiles.get(parent).ok_or("a parent has no profile")?;
-            let way: Vec<u32> = (profile.regions.iter().copied())
-                .filter(|id| before.binary_search(id).is_err())
-                .collect();
-            if way.is_empty() || ways.contains(&way) {
-                return Ok(false);
-            }
-            let mut parents = parents.borrow_mut();
-            let hash = sha256(input.as_ref());
-            let sites = parents.frontend.inspect()?;
-            let eligible = parents.admit(&hash, sites.eligible)?;
-            if eligible.sites == 0 {
-                return Ok(false);
-            }
-            ways.insert(way);
-            profiles.insert(hash.clone(), profile.regions.clone());
-            kernels
-                .compared
-                .borrow_mut()
-                .insert(hash, checked.accepted_by());
-            Ok(true)
-        },
+        test: &mut |checked, parent, input| Ok(config.grow && growth.admit(checked, parent, input)?),
     };
     let mut objective = Judge {
         name: Cow::Borrowed("lead"),
@@ -295,6 +272,48 @@ impl<EM, S: HasExecutions, Z> Executor<EM, BytesInput, S, Z> for KernelExecutor<
         } else {
             ExitKind::Ok
         })
+    }
+}
+
+/// Admits accepted mutants that reach a kernel region their parent does not, in
+/// a way that no admitted mutant took from its parent. This is the way to an
+/// acceptance, taken like the way to a rejection.
+struct Growth<'a> {
+    parents: &'a RefCell<Parents>,
+    kernels: &'a Kernels,
+    /// The regions that each corpus entry reaches, by its SHA-256.
+    profiles: HashMap<String, Vec<u32>>,
+    /// The ways that admitted mutants took from their parents.
+    ways: HashSet<Vec<u32>>,
+}
+
+impl Growth<'_> {
+    /// Whether the checked mutant `input` of the corpus entry `parent` joins
+    /// the corpus, with its sites, profile and comparison checkers.
+    fn admit(&mut self, checked: &Checked, parent: &str, input: &BytesInput) -> Result<bool> {
+        if checked.official.verdict != Verdict::Accepted {
+            return Ok(false);
+        }
+        let Some(profile) = checked.coverage.as_ref().filter(|p| p.complete) else {
+            return Ok(false);
+        };
+        let before = self.profiles.get(parent).ok_or("a parent has no profile")?;
+        let way: Vec<u32> = (profile.regions.iter().copied())
+            .filter(|id| before.binary_search(id).is_err())
+            .collect();
+        if way.is_empty() || self.ways.contains(&way) {
+            return Ok(false);
+        }
+        let mut parents = self.parents.borrow_mut();
+        let hash = sha256(input.as_ref());
+        let sites = parents.frontend.inspect()?;
+        if parents.admit(&hash, sites.eligible)?.sites == 0 {
+            return Ok(false);
+        }
+        self.ways.insert(way);
+        self.profiles.insert(hash.clone(), profile.regions.clone());
+        (self.kernels.compared.borrow_mut()).insert(hash, checked.accepted_by());
+        Ok(true)
     }
 }
 
