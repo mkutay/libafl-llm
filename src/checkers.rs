@@ -176,12 +176,13 @@ impl Checked {
             .collect()
     }
 
-    /// An acceptance disagreement, or an outcome that no checker should have.
+    /// An acceptance disagreement, or an outcome that no checker should have. A
+    /// checker that cannot run or declines the export takes no side.
     pub fn lead(&self) -> bool {
         let official = self.official.verdict;
         self.verdicts().any(|(_, verdict)| match verdict {
             Panic | Signal | Timeout | Unknown => true,
-            SetupError => false,
+            SetupError | Unsupported => false,
             _ => official != SetupError && (verdict == Accepted) != (official == Accepted),
         })
     }
@@ -424,10 +425,13 @@ mod tests {
         for (official, comparison, lead) in [
             (Accepted, Accepted, false),
             (Accepted, Rejected, true),
+            (Accepted, ParseError, true),
             (Accepted, SetupError, false),
+            (Accepted, Unsupported, false),
             (Accepted, Panic, true),
             (Rejected, Rejected, false),
             (Rejected, ParseError, false),
+            (Rejected, Unsupported, false),
             (Rejected, Accepted, true),
             (Rejected, Panic, true),
             (Rejected, Timeout, true),
