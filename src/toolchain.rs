@@ -86,28 +86,34 @@ impl Release {
     }
 }
 
-/// An instrumented build of the pinned Lean's kernel.
+/// The pinned Lean's kernel, built twice by `scripts/build_kernel.py`: with
+/// coverage, and with its assertions on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kernel {
     #[serde(skip)]
     directory: PathBuf,
     commit: String,
     clang: String,
+    /// How the kernel with coverage was compiled.
     flags: Vec<String>,
+    /// How the kernel with its assertions on was compiled.
+    assertion_flags: Vec<String>,
 }
 
 impl Kernel {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
         let record = directory.join("kernel.json");
-        let bytes = fs::read(&record).map_err(|error| {
+        let unbuilt = |error: &dyn std::fmt::Display| {
             format!(
                 "{}: {error}. Build the kernel with scripts/build_kernel.py",
                 record.display()
             )
-        })?;
+        };
+        let bytes = fs::read(&record).map_err(|error| unbuilt(&error))?;
+        let kernel: Self = serde_json::from_slice(&bytes).map_err(|error| unbuilt(&error))?;
         Ok(Self {
             directory: canonical(directory)?,
-            ..serde_json::from_slice(&bytes)?
+            ..kernel
         })
     }
 
@@ -208,9 +214,15 @@ mod tests {
 
         fs::create_dir(&kernel).unwrap();
         let built = |commit: &str| {
-            let record = serde_json::json!({"commit": commit, "clang": "18", "flags": ["-O3"]});
+            let record = serde_json::json!({
+                "commit": commit, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]
+            });
             fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
         };
+        // A kernel built before its assertions were.
+        let old = serde_json::json!({"commit": "c0ffee", "clang": "18", "flags": ["-O3"]});
+        fs::write(kernel.join("kernel.json"), old.to_string()).unwrap();
+        assert!(error(&lean).contains("scripts/build_kernel.py"));
         built("beef");
         assert!(error(&lean).contains("was built from commit beef"));
 

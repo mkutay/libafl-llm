@@ -32,8 +32,9 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-const CHECKERS: [(&str, &str); 5] = [
+const CHECKERS: [(&str, &str); 6] = [
     ("official", "kernel/leanchecker"),
+    ("assertions", "kernel/leanchecker-assert"),
     ("con-leche", "lean/bin/con-leche"),
     ("con-ron", "lean/bin/con-ron"),
     ("paranoid", "lean/bin/leanchecker-paranoid"),
@@ -142,6 +143,7 @@ fn checkers(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
 
     let standard = format!("reject='REJECT|letE'\n{LEANCHECKER}");
     script(&bin.join("leanchecker-paranoid"), &standard);
+    script(&kernel.join("leanchecker-assert"), &standard);
     script(
         &latest.join("leanchecker"),
         &format!("reject=REJECT\n{LEANCHECKER}"),
@@ -173,7 +175,9 @@ echo '{name}: accepted 1 declarations (--verified)'"#
     }
     script(&kernel.join("llvm-profdata"), r#"cp "$3" "$5""#);
     script(&kernel.join("llvm-cov"), r#"cat "${3#-instr-profile=}""#);
-    let record = json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"]});
+    let record = json!({
+        "commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]
+    });
     fs::write(kernel.join("kernel.json"), record.to_string()).unwrap();
     (pinned, release, kernel)
 }
@@ -521,6 +525,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
             "accepted"
         };
         assert_eq!(checked["official"]["verdict"], verdict);
+        assert_eq!(checked["comparisons"]["assertions"]["verdict"], verdict);
         assert_eq!(checked["comparisons"]["con-ron"]["verdict"], verdict);
         assert_eq!(checked["comparisons"]["release"]["verdict"], "accepted");
         assert_eq!(checked["comparisons"]["paranoid"]["verdict"], verdict);
@@ -540,6 +545,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
         totals["verdicts"],
         json!({
             "official": {"accepted": 3, "rejected": 1},
+            "assertions": {"accepted": 3, "rejected": 1},
             "con-leche": {"accepted": 2, "rejected": 1},
             "con-ron": {"accepted": 3, "rejected": 1},
             "paranoid": {"accepted": 3, "rejected": 1},
@@ -581,7 +587,7 @@ fn round_trip_errors_are_reported_after_checking_every_site() {
     assert_eq!(totals["wrappers"], json!({}));
     assert_eq!(
         totals["verdicts"],
-        json!({"official": {}, "con-leche": {}, "con-ron": {}, "paranoid": {}, "release": {}})
+        json!({"official": {}, "assertions": {}, "con-leche": {}, "con-ron": {}, "paranoid": {}, "release": {}})
     );
 }
 
@@ -709,7 +715,7 @@ fn run_records_the_configuration_and_toolchain() {
     }
     assert_eq!(
         run["coverage"]["kernel"],
-        json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"]})
+        json!({"commit": COMMIT, "clang": "18", "flags": ["-O3"], "assertion_flags": ["-O3"]})
     );
 
     let calibration = output(&config, "calibration.json");
@@ -822,8 +828,7 @@ fn every_model_request_is_accounted_for() {
     assert!(!prompt.contains("JSON"));
 }
 
-const ALL_ACCEPTED: &str =
-    "official=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted";
+const ALL_ACCEPTED: &str = "official=Accepted/assertions=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted";
 
 #[test]
 fn only_accepted_mutants_add_regions() {
@@ -835,7 +840,7 @@ fn only_accepted_mutants_add_regions() {
         summary["verdicts"],
         json!({
             ALL_ACCEPTED: 1,
-            "official=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted": 1
+            "official=Rejected/assertions=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted": 1
         })
     );
     assert_eq!(summary["new_regions"], 1);
@@ -1046,10 +1051,10 @@ fn only_configured_comparisons_participate() {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
         let expected: &[&str] = if with_release {
-            &["con-leche", "con-ron", "paranoid", "release"]
+            &["assertions", "con-leche", "con-ron", "paranoid", "release"]
         } else {
             config.harness.release = None;
-            &["con-leche", "con-ron", "paranoid"]
+            &["assertions", "con-leche", "con-ron", "paranoid"]
         };
         let summary = replay(&config, &[LET]).unwrap();
         let run = output(&config, "run.json");
@@ -1138,7 +1143,10 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
     );
     let accepting_comparisons = |checked: &Value| {
         let names = checked["comparisons"].as_object().unwrap().keys();
-        assert!(names.eq(["con-ron", "paranoid", "release"]), "{checked}");
+        assert!(
+            names.eq(["assertions", "con-ron", "paranoid", "release"]),
+            "{checked}"
+        );
     };
     for attempt in attempts(&config) {
         accepting_comparisons(&json!(attempt.outcome.checked().unwrap()));
@@ -1153,11 +1161,11 @@ fn the_official_kernel_admits_seeds_and_only_accepting_comparisons_check_mutants
         summary.totals.verdicts,
         BTreeMap::from([
             (
-                "official=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted".into(),
+                "official=Accepted/assertions=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted".into(),
                 1
             ),
             (
-                "official=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted".into(),
+                "official=Rejected/assertions=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted".into(),
                 1
             ),
         ])
@@ -1182,7 +1190,7 @@ fn an_admitted_mutant_is_compared_like_its_parent() {
             checked
                 .comparisons
                 .keys()
-                .eq(["con-ron", "paranoid", "release"])
+                .eq(["assertions", "con-ron", "paranoid", "release"])
         );
     }
 }

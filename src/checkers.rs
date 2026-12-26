@@ -67,6 +67,14 @@ const BUNDLED: [Checker; 3] = [
     },
 ];
 
+/// The pinned Lean's kernel with its assertions on, which stops at a broken
+/// invariant that the official build passes over.
+const ASSERTIONS: Checker = Checker {
+    name: "assertions",
+    program: "leanchecker-assert",
+    ..OFFICIAL
+};
+
 /// The official kernel of the latest Lean release.
 const RELEASE: Checker = Checker {
     name: "release",
@@ -101,9 +109,15 @@ const CON_RON: &[Rule] = &[
     (3, "con-ron: unknown option ", SetupError),
 ];
 
-/// How a panic in Lean, in its runtime and in Rust starts. Lean's `panic!`
-/// prints and carries on, so a checker can still give an answer after one.
-const PANICS: [&str; 3] = ["PANIC at ", "INTERNAL PANIC: ", "thread '"];
+/// How a panic in Lean, in its runtime and in Rust starts, and a failed
+/// assertion in Lean's C++. Lean's `panic!` prints and carries on, so a checker
+/// can still give an answer after one; a failed assertion aborts.
+const PANICS: [&str; 4] = [
+    "PANIC at ",
+    "INTERNAL PANIC: ",
+    "thread '",
+    "LEAN ASSERTION VIOLATION",
+];
 
 /// One checker's judgement of an export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -123,19 +137,22 @@ pub enum Verdict {
     Unknown,
 }
 
-/// The verdict of the first rule that a finished run matches.
+/// What a run means: a timeout, a panic however else the run ended, a signal,
+/// or the verdict of the first rule that the finished run matches.
 fn interpret(run: &Record, rules: &[Rule]) -> Verdict {
     let says = |start: &str| {
         let mut lines = run.stdout.lines().chain(run.stderr.lines());
         lines.any(|line| line.starts_with(start))
     };
-    if PANICS.into_iter().any(says) {
-        return Panic;
+    match run.outcome {
+        Outcome::Timeout => Timeout,
+        _ if PANICS.into_iter().any(says) => Panic,
+        Outcome::Signal => Signal,
+        Outcome::Exited => rules
+            .iter()
+            .find(|(code, start, _)| run.exit_code == Some(*code) && says(start))
+            .map_or(Unknown, |&(_, _, verdict)| verdict),
     }
-    rules
-        .iter()
-        .find(|(code, start, _)| run.exit_code == Some(*code) && says(start))
-        .map_or(Unknown, |&(_, _, verdict)| verdict)
 }
 
 /// A single checker's result for an export.
@@ -221,11 +238,7 @@ impl Program {
             .map(|(&name, &value)| (name, value))
             .collect();
         let run = process::run(&self.binary.path, self.args, &env, dir, timeout)?;
-        let verdict = match run.outcome {
-            Outcome::Timeout => Timeout,
-            Outcome::Signal => Signal,
-            Outcome::Exited => interpret(&run, self.rules),
-        };
+        let verdict = interpret(&run, self.rules);
         let seconds = run.seconds;
         Ok((CheckResult { verdict, seconds }, run))
     }
@@ -253,10 +266,15 @@ impl Checkers {
         let mut official = Program::new(&OFFICIAL, &kernel.program(OFFICIAL.program), lean)?;
         official.env.insert("LLVM_PROFILE_FILE", coverage::PROFILE);
         let mut comparisons = BTreeMap::new();
-        let bundled = BUNDLED.iter().map(|checker| (checker, lean));
-        let latest = release.iter().map(|release| (&RELEASE, release));
-        for (checker, from) in bundled.chain(latest) {
-            let program = Program::new(checker, &from.program(checker.program), from)?;
+        let bundled = BUNDLED
+            .iter()
+            .map(|checker| (checker, lean.program(checker.program), lean));
+        let assertions = (&ASSERTIONS, kernel.program(ASSERTIONS.program), lean);
+        let latest = release
+            .iter()
+            .map(|release| (&RELEASE, release.program(RELEASE.program), release));
+        for (checker, path, from) in bundled.chain([assertions]).chain(latest) {
+            let program = Program::new(checker, &path, from)?;
             comparisons.insert(checker.name.to_owned(), program);
         }
         Ok(Self {
@@ -398,10 +416,30 @@ mod tests {
             "PANIC at Lean.Expr.bindingBody! Lean.Expr:9:2: binding expected",
             "INTERNAL PANIC: out of memory",
             "\nthread 'check-0' (7) panicked at src/lib.rs:1:2:",
+            "LEAN ASSERTION VIOLATION\nFile: src/kernel/type_checker.cpp\nLine: 270",
         ] {
             let output = format!("{panic}\nLean default kernel accepts the solution\n");
             assert_eq!(read(LEANCHECKER, 0, &output), Panic);
         }
+    }
+
+    #[test]
+    fn a_failed_assertion_is_a_panic_although_it_aborts() {
+        let stopped = |outcome, stderr: &str| {
+            let run = Record {
+                outcome,
+                exit_code: None,
+                signal: Some(6),
+                seconds: 0.0,
+                stdout: String::new(),
+                stderr: stderr.into(),
+            };
+            interpret(&run, LEANCHECKER)
+        };
+        let assertion = "LEAN ASSERTION VIOLATION\nFile: src/kernel/type_checker.cpp\nLine: 270\ni < args.size()\n";
+        assert_eq!(stopped(Outcome::Signal, assertion), Panic);
+        assert_eq!(stopped(Outcome::Signal, ""), Signal);
+        assert_eq!(stopped(Outcome::Timeout, assertion), Timeout);
     }
 
     fn checked(official: Verdict, comparisons: &[(&str, Verdict)]) -> Checked {

@@ -1,4 +1,5 @@
-"""Build the official checker of a Lean toolchain with coverage of its kernel.
+"""Build the official checker of a Lean toolchain twice: with coverage of its
+kernel, and with the kernel's assertions on.
 
 Only the kernel's C++ is compiled, from the sources at the toolchain's commit. The
 rest of `leanchecker` is linked from the libraries that come with the toolchain."""
@@ -18,6 +19,14 @@ SKIPPED = Path(__file__).with_name("coverage.list")
 TOOLS = ("llvm-profdata", "llvm-cov")
 # Lean's release options for C++ that `leanc --print-cflags`, meant for C, leaves out.
 RELEASE = ("-std=c++20", "-stdlib=libc++", "-O3", "-DNDEBUG", "-DLEAN_MULTI_THREAD")
+# As Lean's `RelWithAssert` build type compiles: optimized, with `lean_assert` checked.
+ASSERTIONS = (
+    "-std=c++20",
+    "-stdlib=libc++",
+    "-O3",
+    "-DLEAN_DEBUG",
+    "-DLEAN_MULTI_THREAD",
+)
 # The coverage map leaves out system headers, which here are all but the kernel's.
 COVERAGE = (
     "-fcoverage-mapping",
@@ -52,26 +61,35 @@ def build(lean: Path, clang: str, scratch: Path) -> Path:
     cflags = run(leanc, "--print-cflags").split()
     ldflags = run(leanc, "--print-ldflags").split()
     source = fetch(commit, scratch / "lean4")
-    objects, kernel = scratch / "objects", scratch / "kernel"
-    objects.mkdir()
-    kernel.mkdir()
+    kernel = scratch / "kernel"
+    for directory in ("covered", "asserted", "kernel"):
+        (scratch / directory).mkdir()
 
-    def compile(file: Path) -> Path:
+    def compile(file: Path, objects: str, *flags: object) -> Path:
+        output = scratch / objects / f"{file.name}.o"
+        run(clang, *cflags, QUIET, *flags, "-c", file, "-o", output)
+        return output
+
+    def covered(file: Path) -> Path:
         flags = (*RELEASE, *COVERAGE, f"-I{source}")
         if file == HOOK:
             flags = ()
         elif file.name == "environment.cpp":
             flags = (*flags, "-Dlean_add_decl=kernel_add_decl")
-        output = objects / f"{file.name}.o"
-        run(clang, *cflags, QUIET, PROFILE, *flags, "-c", file, "-o", output)
-        return output
+        return compile(file, "covered", PROFILE, *flags)
 
+    def asserted(file: Path) -> Path:
+        return compile(file, "asserted", *ASSERTIONS, f"-I{source}")
+
+    units = list(source.glob("kernel/*.cpp"))
     with ThreadPoolExecutor() as pool:
-        compiled = list(pool.map(compile, [*source.glob("kernel/*.cpp"), HOOK]))
+        coverage = list(pool.map(covered, [*units, HOOK]))
+        assertions = list(pool.map(asserted, units))
     # Lean links its own static checker, `leanchecker-paranoid`, like this.
     checker = (lean / "lib/lean/libLeanChecker.a", "-linitialize_minimal")
     libraries = (f"-L{lean / 'lib'}", *ldflags)
-    run(clang, PROFILE, "-o", kernel / "leanchecker", *compiled, *checker, *libraries)
+    run(clang, PROFILE, "-o", kernel / "leanchecker", *coverage, *checker, *libraries)
+    run(clang, "-o", kernel / "leanchecker-assert", *assertions, *checker, *libraries)
 
     for tool in TOOLS:
         path = shutil.which(run(clang, f"-print-prog-name={tool}").strip())
@@ -79,7 +97,12 @@ def build(lean: Path, clang: str, scratch: Path) -> Path:
             raise SystemExit(f"{tool} is missing beside {clang}")
         (kernel / tool).symlink_to(path)
     version = run(clang, "--version").splitlines()[0]
-    record = {"commit": commit, "clang": version, "flags": [*cflags, *RELEASE]}
+    record = {
+        "commit": commit,
+        "clang": version,
+        "flags": [*cflags, *RELEASE],
+        "assertion_flags": [*cflags, *ASSERTIONS],
+    }
     (kernel / "kernel.json").write_text(json.dumps(record, indent=2) + "\n")
     return kernel
 

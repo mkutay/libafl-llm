@@ -55,26 +55,64 @@ class BuildTests(unittest.TestCase):
         result = subprocess.run(command, check=False, env=env, capture_output=True)
         return result.returncode
 
+    def commands(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        """The compilations, by build and object as `covered/level.cpp`, and the
+        links, by program."""
+        lines = (self.root / "log").read_text().splitlines()
+        compiled, linked = {}, {}
+        for args in map(shlex.split, lines):
+            output = Path(args[args.index("-o") + 1])
+            if "-c" in args:
+                compiled[f"{output.parent.name}/{output.stem}"] = args
+            else:
+                linked[output.name] = args
+        return compiled, linked
+
     def test_only_the_kernel_is_compiled_with_coverage(self) -> None:
         self.assertEqual(self.build(), 0)
-        log = (self.root / "log").read_text().splitlines()
-        commands = [shlex.split(line) for line in log]
-        units = {
-            Path(args[args.index("-c") + 1]).name: args
-            for args in commands
-            if "-c" in args
+        compiled, linked = self.commands()
+        covered = {
+            name: args for name, args in compiled.items() if name.startswith("covered/")
         }
-        self.assertEqual(set(units), {"environment.cpp", "level.cpp", "coverage.c"})
-        for name, args in units.items():
+        units = {"covered/environment.cpp", "covered/level.cpp", "covered/coverage.c"}
+        self.assertEqual(set(covered), units)
+        for name, args in covered.items():
             self.assertIn("-fPIC", args)
+            self.assertIn("-fprofile-instr-generate", args)
             kernel = name.endswith(".cpp")
             self.assertEqual("-fcoverage-mapping" in args, kernel)
             self.assertEqual("-std=c++20" in args, kernel)
+            self.assertEqual("-DNDEBUG" in args, kernel)
             renamed = "-Dlean_add_decl=kernel_add_decl" in args
-            self.assertEqual(renamed, name == "environment.cpp")
-        link = commands[-1]
+            self.assertEqual(renamed, name == "covered/environment.cpp")
+        link = linked["leanchecker"]
+        self.assertIn("-fprofile-instr-generate", link)
         self.assertEqual(sum(arg.endswith(".o") for arg in link), 3)
         self.assertIn(str(self.root / "lean/lib/lean/libLeanChecker.a"), link)
+        self.assertEqual(link[-2:], ["-lLean", "-lleanrt"])
+
+    def test_the_kernel_is_also_built_with_its_assertions(self) -> None:
+        self.assertEqual(self.build(), 0)
+        compiled, linked = self.commands()
+        asserted = {
+            name: args
+            for name, args in compiled.items()
+            if name.startswith("asserted/")
+        }
+        self.assertEqual(
+            set(asserted), {"asserted/environment.cpp", "asserted/level.cpp"}
+        )
+        for args in asserted.values():
+            self.assertIn("-fPIC", args)
+            self.assertIn("-DLEAN_DEBUG", args)
+            for flag in ("-DNDEBUG", "-fcoverage-mapping", "-fprofile-instr-generate"):
+                self.assertNotIn(flag, args)
+            self.assertNotIn("-Dlean_add_decl=kernel_add_decl", args)
+        link = linked["leanchecker-assert"]
+        self.assertNotIn("-fprofile-instr-generate", link)
+        objects = [Path(arg) for arg in link if arg.endswith(".o")]
+        self.assertEqual({path.parent.name for path in objects}, {"asserted"})
+        self.assertEqual(len(objects), 2)
         self.assertEqual(link[-2:], ["-lLean", "-lleanrt"])
 
     def test_the_build_records_its_origin_and_finds_the_matching_tools(self) -> None:
@@ -83,6 +121,9 @@ class BuildTests(unittest.TestCase):
         record = json.loads((kernel / "kernel.json").read_text())
         self.assertEqual(record["commit"], "c0ffee")
         self.assertEqual(record["clang"], "clang version 18")
+        self.assertIn("-DNDEBUG", record["flags"])
+        self.assertIn("-DLEAN_DEBUG", record["assertion_flags"])
+        self.assertNotIn("-DNDEBUG", record["assertion_flags"])
         for tool in ("llvm-cov", "llvm-profdata"):
             self.assertEqual((kernel / tool).resolve(), self.root / "bin" / tool)
 
