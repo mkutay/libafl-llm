@@ -6,7 +6,7 @@ Lean generates the checker exports at run time.
 
 Most sources are adapted from [Lean Kernel Arena at d39766b](https://github.com/leanprover/lean-kernel-arena/tree/d39766b27adcae3380009247bfdb85255e876d3b).
 The files in [lean-tests](lean-tests/) are unchanged copies of tests from
-[Lean at v4.38.0-rc2](https://github.com/leanprover/lean4/tree/f0762daa887268d43a6198ba4c4eed7f8e3ad59b/tests/elab).
+[Lean at nightly-2026-12-25](https://github.com/leanprover/lean4/tree/33d75f63a2f8574414ef1960563242930c45438f/tests/elab).
 Both are under the [Apache 2.0 license](LICENSE). Each manifest records the upstream
 revision and the SHA-256 of each local file.
 
@@ -14,7 +14,7 @@ revision and the SHA-256 of each local file.
 | --- | --- | --- |
 | [seeds.json](seeds.json) | 91 tutorials, 97 tests of the kernel changes in Lean 4.38, 45 performance tests, 16 other tests and 4 bugs | Accept |
 | [renovation-binders.json](renovation-binders.json) | The 67 of those tests of Lean 4.38 that have a site with a binder in scope | Accept |
-| [lean-tests.json](lean-tests.json) | 200 of Lean's own tests, drawn at random from those that import only `Init`, run no code and have at most 4,000 bytes | Accept |
+| [lean-tests.json](lean-tests.json) | 1,479 of Lean's own tests: all that import only `Init`, run no code, have at most 4,000 bytes and declare something with a site | Accept |
 | [controls.json](controls.json) | 6 negative controls | Reject |
 
 ## How the files were adapted
