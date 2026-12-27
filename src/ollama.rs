@@ -3,7 +3,7 @@
 
 use std::{num::NonZeroU32, sync::LazyLock, time::Duration};
 
-use clap::Args;
+use clap::{ArgAction, Args};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use ureq::{Agent, Body, http::Response};
@@ -39,6 +39,9 @@ pub struct Sampling {
     /// Maximum output tokens per reply. A reply that reaches it fails.
     #[arg(long, default_value = "256")]
     pub num_predict: NonZeroU32,
+    /// End each reply at its first blank line.
+    #[arg(long, action = ArgAction::Set, default_value_t = false)]
+    pub stop_at_blank_line: bool,
 }
 
 impl Sampling {
@@ -80,7 +83,7 @@ impl Ollama {
     }
 
     fn request(&self, prompt: &str, seed: u32) -> serde_json::Value {
-        json!({
+        let mut request = json!({
             "model": self.model,
             "prompt": prompt,
             "stream": false,
@@ -92,7 +95,11 @@ impl Ollama {
                 "num_ctx": self.sampling.num_ctx,
                 "num_predict": self.sampling.num_predict,
             },
-        })
+        });
+        if self.sampling.stop_at_blank_line {
+            request["options"]["stop"] = json!(["\n\n"]);
+        }
+        request
     }
 }
 
@@ -149,7 +156,7 @@ mod tests {
 
     #[test]
     fn generation_requests_plain_text() {
-        let client = Ollama::new(
+        let mut client = Ollama::new(
             "localhost",
             "test",
             Duration::from_secs(1),
@@ -158,6 +165,7 @@ mod tests {
                 top_p: 1.0,
                 num_ctx: NonZeroU32::MIN,
                 num_predict: NonZeroU32::MIN,
+                stop_at_blank_line: false,
             },
         );
         let request = client.request("example := Prop", 23);
@@ -166,6 +174,11 @@ mod tests {
         assert!(request.get("format").is_none());
         assert_eq!(request["think"], false);
         assert_eq!(request["stream"], false);
+        assert!(request["options"].get("stop").is_none());
+
+        client.sampling.stop_at_blank_line = true;
+        let request = client.request("example := Prop", 23);
+        assert_eq!(request["options"]["stop"], json!(["\n\n"]));
     }
 
     #[test]

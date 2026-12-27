@@ -372,6 +372,7 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             top_p: 0.8,
             num_ctx: 4096.try_into().unwrap(),
             num_predict: 256.try_into().unwrap(),
+            stop_at_blank_line: false,
         },
     }
 }
@@ -747,7 +748,13 @@ fn run_records_the_configuration_and_toolchain() {
     );
     assert_eq!(
         run["sampling"],
-        json!({"temperature": 0.2, "top_p": 0.8, "num_ctx": 4096, "num_predict": 256})
+        json!({
+            "temperature": 0.2,
+            "top_p": 0.8,
+            "num_ctx": 4096,
+            "num_predict": 256,
+            "stop_at_blank_line": false,
+        })
     );
     let checkers = &run["checkers"];
     assert_eq!(checkers.as_object().unwrap().len(), CHECKERS.len());

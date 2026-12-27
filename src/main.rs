@@ -130,18 +130,22 @@ mod tests {
         assert_eq!(default.sampling.top_p, 0.9);
         assert_eq!(default.sampling.num_ctx.get(), 8192);
         assert_eq!(default.sampling.num_predict.get(), 256);
+        assert!(!default.sampling.stop_at_blank_line);
         let custom = config(&[
             "--model-timeout-ms=25",
             "--num-predict=512",
             "--grow=false",
             "--floor",
             "false",
+            "--stop-at-blank-line",
+            "true",
             "--intents=same,near,near,boundary",
         ]);
         assert_eq!(custom.model_timeout_ms, 25);
         assert_eq!(custom.sampling.num_predict.get(), 512);
         assert!(!custom.grow);
         assert!(!custom.floor);
+        assert!(custom.sampling.stop_at_blank_line);
         use Intent::*;
         assert_eq!(custom.intents, [Same, Near, Near, Boundary]);
     }
