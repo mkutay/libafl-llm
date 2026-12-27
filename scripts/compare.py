@@ -7,9 +7,10 @@ the same request seed and intent in both arms, even when their corpora grow
 apart. Visits are grouped by intent and by whether a binder is in scope at the
 site that each arm edits. In each group, an arm's requests count in order until
 the cost of the cheaper arm is spent. A mutant's way starts from its parent's
-whole program. The floor is the rejections that constant replies give at any
-visited site. The p-values are two-sided and come from swapping the arms, for
-all visits to a seed's lineage at once, so that no single seed decides."""
+whole program. The floor, if the runs measured it, is the rejections that
+constant replies give at any visited site. The p-values are two-sided and come
+from swapping the arms, for all visits to a seed's lineage at once, so that no
+single seed decides."""
 
 import argparse
 import json
@@ -49,14 +50,16 @@ Floor = set[frozenset[int]]
 """The ways to a rejection that constant replies take."""
 
 
-def measures(results: list[Result], floor: Floor) -> dict[str, int]:
+def measures(results: list[Result], floor: Floor | None) -> dict[str, int]:
     ways = {r.rejection for r in results if r.rejection}
-    return {
+    counts = {
         "replies that elaborate": sum(r.elaborates for r in results),
         "accepted mutants": len({r.accepted for r in results if r.accepted}),
         "distinct rejections": len(ways),
-        "distinct rejections above the floor": len(ways - floor),
     }
+    if floor is not None:
+        counts["distinct rejections above the floor"] = len(ways - floor)
+    return counts
 
 
 def regions(coverage: dict | None) -> frozenset[int]:
@@ -74,7 +77,7 @@ class Run:
     visits: list[tuple[str, int, str]]
     """The seed whose lineage each request edits, its request seed and intent."""
     results: list[Result]
-    floor: Floor
+    floor: Floor | None
 
     @classmethod
     def load(cls, directory: Path, k: float) -> "Run":
@@ -84,7 +87,7 @@ class Run:
         read("summary.json")  # A run without a summary did not finish.
         run = read("run.json")
         version = run.get("schema_version")
-        if version not in (7, 8):
+        if version not in (7, 8, 9):
             raise SystemExit(f"{directory}: unsupported run schema version {version}")
         lines = (directory / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
         attempts = [json.loads(line) for line in lines]
@@ -130,19 +133,22 @@ class Run:
             binders = attempt["site"]["depth"]
             return replace(made, cost=prompt + k * output, binders=binders)
 
+        floor = None
+        if version < 9 or run["floor"]:
+            floor = {
+                judged(c, c["checked"]).rejection
+                for c in read("floor.json")
+                if "checked" in c
+            }
         return cls(
             settings={k: v for k, v in run.items() if k not in ("arm", "seed")},
             visits=[(lineage[a["parent"]], a["seed"], a["intent"]) for a in attempts],
             results=[result(a) for a in attempts],
-            floor={
-                judged(c, c["checked"]).rejection
-                for c in read("floor.json")
-                if "checked" in c
-            },
+            floor=floor,
         )
 
 
-def counts(visits: Sequence[Visit], floor: Floor) -> list[dict[str, int]]:
+def counts(visits: Sequence[Visit], floor: Floor | None) -> list[dict[str, int]]:
     """Every measure of both arms, within the cost of the cheaper one."""
     _, *visited = zip(*visits, strict=True)
     arms = [[r for r in arm if r is not None] for arm in visited]
@@ -155,7 +161,9 @@ def counts(visits: Sequence[Visit], floor: Floor) -> list[dict[str, int]]:
     return [measures(arm, floor) for arm in within]
 
 
-def compare(visits: Sequence[Visit], arms: list[str], floor: Floor, swaps: int) -> dict:
+def compare(
+    visits: Sequence[Visit], arms: list[str], floor: Floor | None, swaps: int
+) -> dict:
     first, second = counts(visits, floor)
     extreme = dict.fromkeys(first, 0)
     seeds = sorted({seed for seed, _, _ in visits})
@@ -193,11 +201,14 @@ def main() -> None:
         for seed in range(1, options.seeds + 1)
     ]
     settings = runs[0][0].settings
+    floors = []
     for run in (run for pair in runs for run in pair):
         keys = settings.keys() | run.settings.keys()
         if differ := sorted(k for k in keys if settings.get(k) != run.settings.get(k)):
             raise SystemExit(f"the runs differ in {', '.join(differ)}")
-    floor = set().union(*(run.floor for pair in runs for run in pair)) - {frozenset()}
+        if run.floor is not None:
+            floors.append(run.floor)
+    floor = set().union(*floors) - {frozenset()} if floors else None
     groups = defaultdict(list)
     for seed, (first, second) in enumerate(runs, start=1):
         if first.visits != second.visits:
@@ -213,7 +224,8 @@ def main() -> None:
     compared = defaultdict(dict)
     for (goal, site), visits in sorted(groups.items()):
         compared[goal][site] = compare(visits, options.arms, floor, options.swaps)
-    print(json.dumps({"floor": len(floor)} | compared, indent=2))
+    size = len(floor) if floor is not None else None
+    print(json.dumps({"floor": size} | compared, indent=2))
 
 
 if __name__ == "__main__":

@@ -52,9 +52,9 @@ class AnalyzeTests(unittest.TestCase):
             {"intent": "same", "reply": "Prop", "checked": None},
             {"intent": "same", "reply": "Prop", "disposition": "unchanged"},
         ]
-        for version in range(2, 9):
+        for version in range(2, 10):
             with self.subTest(version=version):
-                if version == 8:
+                if version >= 8:
                     attempts[1]["admitted"] = True
                     attempts[1]["whole"] = attempt(20, 42, True)["checked"]
                 report = analyze({"schema_version": version}, attempts)

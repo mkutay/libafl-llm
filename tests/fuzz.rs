@@ -363,6 +363,7 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
         requests: requests.try_into().unwrap(),
         seed: 1,
         grow,
+        floor: true,
         model: "test-model".into(),
         ollama: "fixture".into(),
         model_timeout_ms: 15_000,
@@ -527,7 +528,7 @@ fn check_sites_round_trips_the_corpus_and_samples_each_root() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(String::from_utf8(result.stdout).unwrap().lines().count(), 1);
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 8);
+    assert_eq!(run["schema_version"], 9);
     let parts = rows(&config, "parts.jsonl");
     assert_eq!(parts.len(), 1);
     assert_eq!(
@@ -699,7 +700,7 @@ fn run_records_the_configuration_and_toolchain() {
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
     replay(&config, &["Prop"]).unwrap();
     let run = output(&config, "run.json");
-    assert_eq!(run["schema_version"], 8);
+    assert_eq!(run["schema_version"], 9);
     assert_eq!(run["seeds"], json!(config.harness.seeds));
     assert_eq!(run["group"], config.harness.group);
     assert_eq!(run["controls"], json!(config.harness.controls));
@@ -714,6 +715,7 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["arm"], "typed");
     assert_eq!(run["intents"], json!(config.intents));
     assert_eq!(run["grow"], false);
+    assert_eq!(run["floor"], true);
     assert_eq!(run["seed"], config.seed);
     assert_eq!(run["frontend"]["timeout_ms"], 60_000);
     assert_binary(
@@ -992,6 +994,19 @@ fn the_trivial_floor_tries_each_constant_once_at_every_visited_site() {
     assert_eq!(rejected["checked"]["comparisons"], json!({}));
     let unchanged = rows.iter().find(|row| row["reply"] == "Prop").unwrap();
     assert_eq!(unchanged["disposition"], "unchanged");
+}
+
+#[test]
+fn a_campaign_can_finish_without_measuring_the_trivial_floor() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
+    config.floor = false;
+    replay(&config, &["Prop"]).unwrap();
+    let run = output(&config, "run.json");
+    assert_eq!(run["schema_version"], 9);
+    assert_eq!(run["floor"], false);
+    assert!(!config.harness.output.join("floor.json").exists());
+    assert!(config.harness.output.join("summary.json").is_file());
 }
 
 #[test]

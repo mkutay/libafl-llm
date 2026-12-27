@@ -71,6 +71,10 @@ pub struct Config {
     /// not, in a way that no admitted mutant took from its parent.
     #[arg(long, action = ArgAction::Set, default_value_t = true)]
     pub grow: bool,
+    /// Measure the trivial floor after the requests by trying constant replies
+    /// at every visited site and writing the results to `floor.json`.
+    #[arg(long, action = ArgAction::Set, default_value_t = true)]
+    pub floor: bool,
     /// Ollama model name.
     #[arg(long, default_value = DEFAULTS.model.as_str())]
     pub model: String,
@@ -179,7 +183,9 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     });
     write_json(&output.join("leads.json"), &leads)?;
     rechecks?;
-    trivial_floor(&attempts, &mut parents.into_inner(), &kernels, output)?;
+    if config.floor {
+        trivial_floor(&attempts, &mut parents.into_inner(), &kernels, output)?;
+    }
     fs::remove_dir_all(&kernels.work)?;
 
     let model_unchanged = model

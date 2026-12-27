@@ -44,7 +44,7 @@ class CompareTests(unittest.TestCase):
         self.settings = {"schema_version": 7, "sampling": {"num_predict": 100}}
 
     def write(
-        self, name: str, attempts: list[dict], floor: Sequence[dict] = ()
+        self, name: str, attempts: list[dict], floor: Sequence[dict] | None = ()
     ) -> Path:
         """A run whose only parent reaches region 0, with `self.settings`."""
         run = self.root / name
@@ -58,9 +58,10 @@ class CompareTests(unittest.TestCase):
             "summary.json": {},
             "calibration.json": {"seeds": [parent, {"admitted": False}]},
             "run.json": self.settings | dict(zip(("arm", "seed"), name.split("-"))),
-            "floor.json": list(floor),
         }.items():
             (run / file).write_text(json.dumps(content))
+        if floor is not None:
+            (run / "floor.json").write_text(json.dumps(list(floor)))
         lines = "".join(json.dumps(a) + "\n" for a in attempts)
         (run / "attempts.jsonl").write_text(lines)
         return run
@@ -122,6 +123,7 @@ class CompareTests(unittest.TestCase):
         costly = [attempt({1}, tokens=(30, 5)), attempt({2, 9}, "rejected", 1, (30, 5))]
         self.write("typed-1", costly)
         report = self.report()
+        self.assertEqual(report["floor"], 0)
         self.assertEqual(report["same"], report["all intents"])
         everywhere = report["same"]["all sites"]
         self.assertEqual(everywhere["visits"], 2)
@@ -130,6 +132,7 @@ class CompareTests(unittest.TestCase):
             ("replies that elaborate", 2, 1),
             ("accepted mutants", 0, 0),
             ("distinct rejections", 2, 1),
+            ("distinct rejections above the floor", 2, 1),
         ):
             counts = everywhere[name]
             self.assertEqual((counts["minimal"], counts["typed"]), (minimal, typed))
@@ -151,6 +154,28 @@ class CompareTests(unittest.TestCase):
         ):
             counts = everywhere[name]
             self.assertEqual((counts["minimal"], counts["typed"]), (count, count))
+
+    def test_runs_without_a_floor_keep_the_other_measures(self) -> None:
+        self.settings.update(schema_version=9, floor=False)
+        for arm in ("minimal", "typed"):
+            self.write(f"{arm}-1", [attempt({1})], floor=None)
+        report = self.report()
+        self.assertIsNone(report["floor"])
+        everywhere = report["same"]["all sites"]
+        self.assertNotIn("distinct rejections above the floor", everywhere)
+        for name, count in (
+            ("replies that elaborate", 1),
+            ("accepted mutants", 0),
+            ("distinct rejections", 1),
+        ):
+            self.assertEqual(
+                everywhere[name], {"minimal": count, "typed": count, "p": 1}
+            )
+
+    def test_schema_9_reads_a_measured_floor(self) -> None:
+        self.settings.update(schema_version=9, floor=True)
+        run = self.write("minimal-1", [attempt({1})], [attempt({0, 1})])
+        self.assertEqual(compare.Run.load(run, 2).floor, {frozenset({1})})
 
     def test_only_a_consistent_difference_gets_a_small_p(self) -> None:
         good, bad = compare.Result(1, True), compare.Result(1)
