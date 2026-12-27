@@ -2,5 +2,5 @@
 # whose probes and collisions differ between runs on the same input.
 [clang]
 default:allow
-function:_ZN*4lean13replace_cache*=skip
+function:_ZN*4lean18replace_cache_core*=skip
 function:_ZN*4lean12ptr_pair_set*=skip

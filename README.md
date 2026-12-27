@@ -62,10 +62,10 @@ A region is a span of C++ under `src/kernel/` in the Lean code.
 
 ## Setup
 
-Use Rust 1.93.1+, Python 3.12+ and Clang. Download the [Lean nightly](https://github.com/leanprover/lean4-nightly/releases/tag/nightly-2026-12-25) that `lean-toolchain` names, which includes the other checkers, and the latest release, [Lean 4.38.0-rc2](https://github.com/leanprover/lean4/releases/tag/v4.38.0-rc2), if you want to compare its kernel too. Then build the official kernel three times, with coverage, with its assertions on and with sanitizers, and sokonanoda, which takes about a minute.
+Use Rust 1.93.1+, Python 3.12+ and Clang. Download the [Lean nightly](https://github.com/leanprover/lean4-nightly/releases/tag/nightly-2026-12-26) that `lean-toolchain` names, which includes the other checkers, and the latest release, [Lean 4.38.0-rc2](https://github.com/leanprover/lean4/releases/tag/v4.38.0-rc2), if you want to compare its kernel too. Then build the official kernel three times, with coverage, with its assertions on and with sanitizers, and sokonanoda, which takes about a minute.
 
 ```sh
-export LIBAFL_LLM_LEAN=~/lean-4.39.0-nightly-2026-12-25-darwin_aarch64
+export LIBAFL_LLM_LEAN=~/lean-4.39.0-nightly-2026-12-26-darwin_aarch64
 export LIBAFL_LLM_RELEASE=~/lean-4.38.0-rc2-darwin_aarch64 # optional
 python3 scripts/build_kernel.py
 ```

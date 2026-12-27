@@ -16,8 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # The nightly that `lean-toolchain` names, without Lean's own sources and
 # language-server indexes, and only the kernel of the latest release.
 FROM base AS lean
-ARG LEAN_VERSION=4.39.0-nightly-2026-12-25
-ARG LEAN_SHA256=59bfc911d390d5e9bb81798b74318740d878dc6fde5651b3b66954cd06a42217
+ARG LEAN_VERSION=4.39.0-nightly-2026-12-26
+ARG LEAN_SHA256=484f1fb6e6f8494b76bb70ebea86eaeab03705bf31f43ab109b63b4b097615c3
 ARG RELEASE_VERSION=4.38.0-rc2
 ARG RELEASE_SHA256=b812fbdacc61221f732a61f451e5a67a334e271a634272d4fca2f537a2e4f84a
 WORKDIR /tmp
