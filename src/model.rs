@@ -70,17 +70,17 @@ const SYNTAX: &str = "\
 fn level_goal(intent: Intent) -> &'static str {
     match intent {
         Intent::Same => {
-            "-- Replace the universe level inside `Sort (...)` with a different level expression that always denotes the same universe, so that the declaration is still accepted.\n\
+            "-- Replace the universe level in the final `#check Sort (...)` line with a different level expression that always denotes the same universe, so that the declaration is still accepted.\n\
              -- The kernel must show that your level equals the original, for example by `max` or `imax` normalisation, commutativity or absorption.\n\
              -- Your replacement scores when the kernel accepts it after level-checking work that the original did not need.\n"
         }
         Intent::Near => {
-            "-- Replace the universe level inside `Sort (...)` with a level that is nearly the same but differs in one small detail, such as `+ 1`, `0`, another declared universe variable, or `max` in place of `imax`.\n\
+            "-- Replace the universe level in the final `#check Sort (...)` line with a level that is nearly the same but differs in one small detail, such as `+ 1`, `0`, another declared universe variable, or `max` in place of `imax`.\n\
              -- The kernel will usually reject it, which is expected.\n\
              -- Your replacement scores by how much checking the kernel does before it finds the universe difference.\n"
         }
         Intent::Boundary => {
-            "-- Replace the universe level inside `Sort (...)` with a level at the boundary of the kernel's universe rules, such as `0` (`Prop`), `imax` collapsing to `0` when its second argument is `0`, nested `max`/`imax` normalisation or off-by-one offsets.\n\
+            "-- Replace the universe level in the final `#check Sort (...)` line with a level at the boundary of the kernel's universe rules, such as `0` (`Prop`), `imax` collapsing to `0` when its second argument is `0`, nested `max`/`imax` normalisation or off-by-one offsets.\n\
              -- Your replacement scores when whether the kernel accepts it depends on exactly how the kernel normalises and compares universe levels.\n"
         }
     }
