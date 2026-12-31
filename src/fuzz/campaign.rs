@@ -156,6 +156,7 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
         journal: &journal,
         seen,
         intents: &config.intents,
+        visited: HashMap::new(),
     };
     // One iteration per stage run, so each corpus entry yields one request.
     let mut stages = tuple_list!(StdMutationalStage::with_max_iterations(

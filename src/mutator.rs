@@ -4,8 +4,9 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
+    num::NonZeroUsize,
     path::Path,
     time::Instant,
 };
@@ -17,7 +18,10 @@ use libafl::{
     mutators::{MutationResult, Mutator},
     state::HasRand,
 };
-use libafl_bolts::{Named, rands::Rand};
+use libafl_bolts::{
+    Named,
+    rands::{Rand, fast_bound},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -267,6 +271,38 @@ pub(crate) struct Local<'a> {
     pub(crate) seen: HashSet<String>,
     /// The intents that requests draw from.
     pub(crate) intents: &'a [Intent],
+    /// The declaration and site indices that each parent has had with each
+    /// intent in the current cycle.
+    pub(crate) visited: HashMap<(String, Intent), HashSet<(usize, usize)>>,
+}
+
+/// The declaration and site that two draws pick, first a declaration and then
+/// one of its sites, among the sites that `visited` lacks, which then records
+/// the pick. A new cycle starts once every site is visited, so a cycle's first
+/// pick is the one the draws make among all sites.
+fn choose<T>(
+    visited: &mut HashSet<(usize, usize)>,
+    targets: &[Vec<T>],
+    [first, second]: [u64; 2],
+) -> Option<(usize, usize)> {
+    if visited.len() == targets.iter().map(Vec::len).sum::<usize>() {
+        visited.clear();
+    }
+    let open: Vec<Vec<usize>> = targets
+        .iter()
+        .enumerate()
+        .map(|(d, sites)| {
+            (0..sites.len())
+                .filter(|&s| !visited.contains(&(d, s)))
+                .collect()
+        })
+        .collect();
+    let declarations: Vec<usize> = (0..open.len()).filter(|&d| !open[d].is_empty()).collect();
+    let declaration = declarations[fast_bound(first, NonZeroUsize::new(declarations.len())?)];
+    let sites = &open[declaration];
+    let site = sites[fast_bound(second, NonZeroUsize::new(sites.len())?)];
+    visited.insert((declaration, site));
+    Some((declaration, site))
 }
 
 impl Named for Local<'_> {
@@ -288,10 +324,13 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             .entries
             .get(&parent)
             .ok_or_else(|| Error::illegal_state("missing prepared sites"))?;
-        let sites = &targets[state.rand_mut().below_or_zero(targets.len())];
-        let prepared = &sites[state.rand_mut().below_or_zero(sites.len())];
+        let draws = [state.rand_mut().next(), state.rand_mut().next()];
         let seed = (state.rand_mut().next() >> 32) as u32;
         let intent = self.intents[state.rand_mut().below_or_zero(self.intents.len())];
+        let visited = self.visited.entry((parent.clone(), intent)).or_default();
+        let (declaration, site) = choose(visited, targets, draws)
+            .ok_or_else(|| Error::illegal_state("a parent without sites"))?;
+        let prepared = &targets[declaration][site];
         let started = Instant::now();
         let prompt = model::prompt(prepared, intent, self.arm);
         let hash = sha256(prompt.as_bytes());
@@ -344,5 +383,36 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
         self.journal
             .borrow_mut()
             .finish_pending(corpus_id.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use libafl_bolts::rands::StdRand;
+
+    use super::*;
+
+    #[test]
+    fn a_parent_revisits_a_site_only_after_every_site() {
+        let targets = [vec![(); 3], vec![()], vec![(); 2]];
+        let mut rand = StdRand::with_seed(7);
+        let mut old = rand;
+        let mut visited = HashSet::new();
+        let mut pick = || choose(&mut visited, &targets, [rand.next(), rand.next()]).unwrap();
+        let first = pick();
+        let declaration = old.below_or_zero(targets.len());
+        assert_eq!(
+            first,
+            (declaration, old.below_or_zero(targets[declaration].len()))
+        );
+        let cycle: BTreeSet<_> = std::iter::once(first)
+            .chain((1..6).map(|_| pick()))
+            .collect();
+        assert_eq!(cycle.len(), 6);
+        assert!(cycle.contains(&pick()));
+        assert_eq!(visited.len(), 1);
+        assert_eq!(choose::<()>(&mut HashSet::new(), &[], [0, 0]), None);
     }
 }
