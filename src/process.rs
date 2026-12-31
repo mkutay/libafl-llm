@@ -9,26 +9,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
 use wait_timeout::ChildExt;
 
 use crate::{Result, canonical};
 
-/// How a process ended. Its exit code and signal are recorded separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
+/// How a process ended. Its exit code is recorded separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
     Exited,
     Signal,
     Timeout,
 }
 
 /// What one process did.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Record {
-    pub outcome: Outcome,
+    pub exit: Exit,
     pub exit_code: Option<i32>,
-    pub signal: Option<i32>,
     pub seconds: f64,
     pub stdout: String,
     pub stderr: String,
@@ -66,15 +63,14 @@ pub fn run(
     }
     let seconds = start.elapsed().as_secs_f64();
     let status = status?;
-    let outcome = match status {
-        None => Outcome::Timeout,
-        Some(status) if status.signal().is_some() => Outcome::Signal,
-        Some(_) => Outcome::Exited,
+    let exit = match status {
+        None => Exit::Timeout,
+        Some(status) if status.signal().is_some() => Exit::Signal,
+        Some(_) => Exit::Exited,
     };
     Ok(Record {
-        outcome,
+        exit,
         exit_code: status.and_then(|s| s.code()),
-        signal: status.and_then(|s| s.signal()),
         seconds,
         stdout: read_output(stdout)?,
         stderr: read_output(stderr)?,
@@ -112,24 +108,20 @@ mod tests {
         );
         assert_eq!(record.stdout, "output");
         assert_eq!(record.stderr, "diagnostic");
-        assert_eq!(
-            (record.outcome, record.exit_code),
-            (Outcome::Exited, Some(20))
-        );
+        assert_eq!((record.exit, record.exit_code), (Exit::Exited, Some(20)));
     }
 
     #[test]
     fn distinguishes_signals_and_deadlines() {
         let signal = shell("kill -TERM $$", Duration::from_secs(1));
-        assert_eq!(signal.outcome, Outcome::Signal);
-        assert!(signal.signal.is_some());
+        assert_eq!(signal.exit, Exit::Signal);
         assert_eq!(signal.exit_code, None);
         let timeout = shell(
             "printf 'before deadline'; while :; do :; done",
             Duration::from_millis(50),
         );
-        assert_eq!(timeout.outcome, Outcome::Timeout);
-        assert_eq!((timeout.signal, timeout.exit_code), (None, None));
+        assert_eq!(timeout.exit, Exit::Timeout);
+        assert_eq!(timeout.exit_code, None);
         assert_eq!(timeout.stdout, "before deadline");
     }
 
@@ -139,10 +131,7 @@ mod tests {
             "dd if=/dev/zero bs=65536 count=4 2>/dev/null",
             Duration::from_secs(5),
         );
-        assert_eq!(
-            (record.outcome, record.exit_code),
-            (Outcome::Exited, Some(0))
-        );
+        assert_eq!((record.exit, record.exit_code), (Exit::Exited, Some(0)));
         assert_eq!(record.stdout.len(), 262_144);
     }
 }

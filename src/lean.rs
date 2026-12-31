@@ -275,7 +275,7 @@ impl Frontend {
         if run.exit_code != Some(0) {
             return Err(format!(
                 "Lean worker {:?} ({:?}): {}{}",
-                run.outcome, run.exit_code, run.stdout, run.stderr
+                run.exit, run.exit_code, run.stdout, run.stderr
             )
             .into());
         }

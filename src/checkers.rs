@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result,
     coverage::{self, Coverage, Profiler},
-    process::{self, Outcome, Record},
+    process::{self, Exit, Record},
     toolchain::{Binary, Crate, Release, Toolchains},
 };
 use Verdict::*;
@@ -194,11 +194,11 @@ fn interpret(run: &Record, rules: &[Rule]) -> Verdict {
         let mut lines = run.stdout.lines().chain(run.stderr.lines());
         lines.any(|line| line.starts_with(start))
     };
-    match run.outcome {
-        Outcome::Timeout => Timeout,
+    match run.exit {
+        Exit::Timeout => Timeout,
         _ if PANICS.into_iter().any(says) => Panic,
-        Outcome::Signal => Signal,
-        Outcome::Exited => rules
+        Exit::Signal => Signal,
+        Exit::Exited => rules
             .iter()
             .find(|(code, start, _)| run.exit_code == Some(*code) && says(start))
             .map_or(Unknown, |&(_, _, verdict)| verdict),
@@ -425,7 +425,7 @@ impl Checkers {
         if official.verdict == SetupError {
             return Ok(checked);
         }
-        checked.coverage = self.profiler.read(dir, run.outcome == Outcome::Exited)?;
+        checked.coverage = self.profiler.read(dir, run.exit == Exit::Exited)?;
         checked.comparisons = self.compare(export, dir, selected)?;
         Ok(checked)
     }
@@ -469,9 +469,8 @@ mod tests {
 
     fn read(rules: &[Rule], code: i32, output: &str) -> Verdict {
         let run = Record {
-            outcome: Outcome::Exited,
+            exit: Exit::Exited,
             exit_code: Some(code),
-            signal: None,
             seconds: 0.0,
             stdout: String::new(),
             stderr: output.into(),
@@ -575,11 +574,10 @@ mod tests {
 
     #[test]
     fn a_failed_assertion_is_a_panic_although_it_aborts() {
-        let stopped = |outcome, stderr: &str| {
+        let stopped = |exit, stderr: &str| {
             let run = Record {
-                outcome,
+                exit,
                 exit_code: None,
-                signal: Some(6),
                 seconds: 0.0,
                 stdout: String::new(),
                 stderr: stderr.into(),
@@ -587,9 +585,9 @@ mod tests {
             interpret(&run, LEANCHECKER)
         };
         let assertion = "LEAN ASSERTION VIOLATION\nFile: src/kernel/type_checker.cpp\nLine: 270\ni < args.size()\n";
-        assert_eq!(stopped(Outcome::Signal, assertion), Panic);
-        assert_eq!(stopped(Outcome::Signal, ""), Signal);
-        assert_eq!(stopped(Outcome::Timeout, assertion), Timeout);
+        assert_eq!(stopped(Exit::Signal, assertion), Panic);
+        assert_eq!(stopped(Exit::Signal, ""), Signal);
+        assert_eq!(stopped(Exit::Timeout, assertion), Timeout);
     }
 
     fn checked(official: Verdict, comparisons: &[(&str, Verdict)]) -> Checked {
