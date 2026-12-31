@@ -87,7 +87,7 @@ fn level_goal(intent: Intent) -> &'static str {
 }
 
 const LEVEL_SYNTAX: &str = "\
-    -- Write one Lean universe level such as `0`, `1`, `2`, a universe variable declared above, an offset such as `1 + 1`, `max 1 2` or `imax 1 0`.\n\
+    -- Write one Lean universe level such as `0`, `1`, `2`, a universe variable declared above, an offset such as `1 + 1`, or `max 1 2`.\n\
     -- Use only universe variables that a `universe` command above declares; local term variables and `_` are not universe levels.\n\
     -- Reply with only the replacement universe level, without `Sort` or Markdown, and keep it short.\n";
 
