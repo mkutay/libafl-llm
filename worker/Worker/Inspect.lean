@@ -62,32 +62,35 @@ def scopeDeclarations (xs : Array Expr) :
   let declarations := universes ps ++ (if binders.isEmpty then "" else "variable" ++ binders ++ "\n")
   return (ps, names, declarations)
 
+/-- A site whose original reads back unchanged, with the declarations in scope, then a
+comment heading and the `#check` line that `check` prints. -/
+def finishPreparation (site : Site) (xs : Array Expr) (original heading : String)
+    (check : TermElabM String) : TermElabM Prepared := do
+  let (ps, names, declarations) <- scopeDeclarations xs
+  let context := declarations ++ "\n-- " ++ heading ++ "\n#check " ++ (<- check) ++ "\n\n"
+  return {site, original, universes := ps, locals := names, context}
+
 def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
   let raw <- printExpr (e.instantiateRev xs) termBytes
   let original := if e.isLambda then "@(" ++ raw ++ ")" else raw
   let .ok recovered <- readTerm xs original | throwError "term failed to round trip"
   unless same recovered e do throwError "round trip changed expression"
-  let (ps, names, declarations) <- scopeDeclarations xs
-  let ty <- printExpr expected expectedBytes
-  let context := declarations ++ "\n-- Expected type of the replacement\n#check (" ++ ty ++ ")\n\n"
-  return {site, original, universes := ps, locals := names, context}
+  finishPreparation site xs original "Expected type of the replacement" do
+    return "(" ++ (<- printExpr expected expectedBytes) ++ ")"
 
 def prepareLevel (site : Site) (xs : Array Expr) (host : Expr) (hostType : Option Expr)
     (l : Level) : TermElabM Prepared := do
   let original <- printLevel l levelBytes
   let .ok recovered <- readLevel original | throwError "level failed to round trip"
   unless recovered == l do throwError "round trip changed level"
-  let (ps, names, declarations) <- scopeDeclarations xs
-  let hostText <- printExpr (host.instantiateRev xs) termBytes
-  let ty? <- match hostType with
-    | some t => bounded (printExpr t expectedBytes)
-    | none => pure none
-  let check := match ty? with
-    | some ty => "(" ++ hostText ++ " : " ++ ty ++ ")"
-    | none => "(" ++ hostText ++ ")"
-  let context := declarations ++
-    "\n-- Term whose universe level is being replaced\n#check " ++ check ++ "\n\n"
-  return {site, original, universes := ps, locals := names, context}
+  finishPreparation site xs original "Term whose universe level is being replaced" do
+    let hostText <- printExpr (host.instantiateRev xs) termBytes
+    let ty? <- match hostType with
+      | some t => bounded (printExpr t expectedBytes)
+      | none => pure none
+    return match ty? with
+      | some ty => "(" ++ hostText ++ " : " ++ ty ++ ")"
+      | none => "(" ++ hostText ++ ")"
 
 structure CandidateWalk where
   visits : Nat := 0
