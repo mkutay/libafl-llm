@@ -7,7 +7,7 @@ use serde::Serialize;
 use super::{Kernels, require_checker_setup, write_json};
 use crate::{
     Result,
-    lean::{Parents, Site},
+    lean::{Parents, Site, SiteKind},
     mutator::{Attempt, Outcome, edit},
     sha256,
 };
@@ -45,13 +45,12 @@ pub(super) fn trivial_floor(
             .get(parent)
             .and_then(|targets| targets.iter().flatten().find(|p| p.site == *site))
             .ok_or("a visited site was not prepared")?;
-        let (constants, nearest) = if site.is_level() {
-            (
+        let (constants, nearest) = match prepared.kind {
+            SiteKind::Term => (CONSTANTS, prepared.locals.last().map(String::as_str)),
+            SiteKind::Level => (
                 LEVEL_CONSTANTS,
                 prepared.universes.last().map(String::as_str),
-            )
-        } else {
-            (CONSTANTS, prepared.locals.last().map(String::as_str))
+            ),
         };
         for reply in constants.into_iter().chain(nearest) {
             let outcome = match edit(frontend, parent, site, reply) {

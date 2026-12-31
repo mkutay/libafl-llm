@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Result,
     checkers::Verdict,
-    lean::{Frontend, Prepared, Root, Site},
+    lean::{Frontend, Prepared, Root, Site, SiteKind},
     mutator::{Disposition, Outcome, edit},
     sha256, write_json_line,
 };
@@ -125,10 +125,9 @@ impl Wrapper {
         // `(e :)` elaborates a term by itself, as the worker does with a reply,
         // and `@y` stops Lean inserting implicit arguments; `max (l) 0` wraps a
         // universe level in a distinct expression for the same universe.
-        let reply = if prepared.site.is_level() {
-            format!("max ({}) 0", prepared.original)
-        } else {
-            format!("let y := ({} :); @y", prepared.original)
+        let reply = match prepared.kind {
+            SiteKind::Term => format!("let y := ({} :); @y", prepared.original),
+            SiteKind::Level => format!("max ({}) 0", prepared.original),
         };
         let outcome = match edit(frontend, parent, &prepared.site, &reply) {
             Err(outcome) => outcome,
@@ -159,13 +158,11 @@ fn sample_indices(n: usize, k: usize) -> impl Iterator<Item = usize> {
 fn sample_wrappers(group: &[Prepared], k: usize) -> Vec<bool> {
     let mut sampled = vec![false; group.len()];
     for root in [Root::Type, Root::Value] {
-        for is_level in [false, true] {
+        for kind in [SiteKind::Term, SiteKind::Level] {
             let indices: Vec<_> = group
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| {
-                    (p.site.root == root && p.site.is_level() == is_level).then_some(i)
-                })
+                .filter_map(|(i, p)| (p.site.root == root && p.kind == kind).then_some(i))
                 .collect();
             for i in sample_indices(indices.len(), k) {
                 sampled[indices[i]] = true;

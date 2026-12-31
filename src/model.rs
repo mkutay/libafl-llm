@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::{
     Result,
     arms::{Arm, Intent},
-    lean::Prepared,
+    lean::{Prepared, SiteKind},
 };
 
 /// A live model or a replay of its replies. The campaign checks the model's
@@ -132,18 +132,20 @@ pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
         Arm::Minimal => names(&prepared.universes, &prepared.locals),
         Arm::Typed => prepared.context.clone(),
     };
-    if prepared.site.is_level() {
-        return format!(
+    match prepared.kind {
+        SiteKind::Term => {
+            let rhs = prepared.original.replace('\n', "\n  ");
+            format!(
+                "-- You are testing the Lean 4 kernel's type checker.\n{}{SYNTAX}\n{scope}example :=\n  {rhs}\n",
+                goal(intent)
+            )
+        }
+        SiteKind::Level => format!(
             "-- You are testing the Lean 4 kernel's universe-level checker.\n{}{LEVEL_SYNTAX}\n{scope}#check Sort ({})\n",
             level_goal(intent),
             prepared.original
-        );
+        ),
     }
-    let rhs = prepared.original.replace('\n', "\n  ");
-    format!(
-        "-- You are testing the Lean 4 kernel's type checker.\n{}{SYNTAX}\n{scope}example :=\n  {rhs}\n",
-        goal(intent)
-    )
 }
 
 #[cfg(test)]
@@ -155,6 +157,7 @@ mod tests {
     fn paired_fragments_share_only_the_task_and_original() {
         let prepared = Prepared {
             site: Site { declaration: "example".into(), root: Root::Value, depth: 2, path: vec![] },
+            kind: SiteKind::Term,
             locals: vec!["x1".into(), "x2".into()],
             original: "@PSigma.{u, v} x1 x2".into(),
             universes: vec!["u".into(), "v".into()],
@@ -185,6 +188,7 @@ mod tests {
                 depth: 2,
                 path: vec![Step::Function, Step::ConstLevel(0)],
             },
+            kind: SiteKind::Level,
             locals: vec!["x1".into(), "x2".into()],
             original: "max u v".into(),
             universes: vec!["u".into(), "v".into()],

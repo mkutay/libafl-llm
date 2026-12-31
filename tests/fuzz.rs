@@ -323,6 +323,7 @@ fn prepared(
 ) -> Value {
     json!({
         "site": {"declaration": declaration, "root": root, "path": path, "depth": locals.len()},
+        "kind": "term",
         "original": original, "universes": [], "locals": locals, "context": "#check (Type)\n\n",
     })
 }
@@ -353,6 +354,7 @@ fn fixture(name: &str) -> Value {
                     "path": ["function", {"constLevel": 0}],
                     "depth": 1,
                 },
+                "kind": "level",
                 "original": "u_1",
                 "universes": ["u_1", "u_2"],
                 "locals": ["x1"],

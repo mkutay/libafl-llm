@@ -21,11 +21,6 @@ inductive Step where
   | levelBase | levelMaxLeft | levelMaxRight | levelImaxLeft | levelImaxRight
   deriving BEq, FromJson, ToJson
 
-def Step.isLevel : Step -> Bool
-  | .sortLevel | .constLevel _ | .levelBase
-  | .levelMaxLeft | .levelMaxRight | .levelImaxLeft | .levelImaxRight => true
-  | _ => false
-
 /-- A path from a declaration's type or value to one subterm or universe level under `depth` binders. -/
 structure Site where
   declaration : Name
@@ -34,8 +29,10 @@ structure Site where
   depth : Nat
   deriving FromJson, ToJson
 
-def Site.isLevel (s : Site) : Bool :=
-  s.path.back?.any Step.isLevel
+/-- Whether a site expects a term or a universe level. -/
+inductive SiteKind where
+  | term | level
+  deriving BEq, ToJson
 
 /-- One universe level of a term or level: the step to it and how to replace it. -/
 structure LevelBranch (alpha : Type) where

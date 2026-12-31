@@ -13,6 +13,7 @@ namespace Worker
 /-- A site whose original reads back unchanged, with what each arm shows of it. -/
 structure Prepared where
   site : Site
+  kind : SiteKind
   original : String
   universes : List Name
   locals : Array Name
@@ -64,18 +65,18 @@ def scopeDeclarations (xs : Array Expr) :
 
 /-- A site whose original reads back unchanged, with the declarations in scope, then a
 comment heading and the `#check` line that `check` prints. -/
-def finishPreparation (site : Site) (xs : Array Expr) (original heading : String)
+def finishPreparation (site : Site) (kind : SiteKind) (xs : Array Expr) (original heading : String)
     (check : TermElabM String) : TermElabM Prepared := do
   let (ps, names, declarations) <- scopeDeclarations xs
   let context := declarations ++ "\n-- " ++ heading ++ "\n#check " ++ (<- check) ++ "\n\n"
-  return {site, original, universes := ps, locals := names, context}
+  return {site, kind, original, universes := ps, locals := names, context}
 
 def prepare (site : Site) (xs : Array Expr) (e expected : Expr) : TermElabM Prepared := do
   let raw <- printExpr (e.instantiateRev xs) termBytes
   let original := if e.isLambda then "@(" ++ raw ++ ")" else raw
   let .ok recovered <- readTerm xs original | throwError "term failed to round trip"
   unless same recovered e do throwError "round trip changed expression"
-  finishPreparation site xs original "Expected type of the replacement" do
+  finishPreparation site .term xs original "Expected type of the replacement" do
     return "(" ++ (<- printExpr expected expectedBytes) ++ ")"
 
 def prepareLevel (site : Site) (xs : Array Expr) (host : Expr) (hostType : Option Expr)
@@ -83,7 +84,7 @@ def prepareLevel (site : Site) (xs : Array Expr) (host : Expr) (hostType : Optio
   let original <- printLevel l levelBytes
   let .ok recovered <- readLevel original | throwError "level failed to round trip"
   unless recovered == l do throwError "round trip changed level"
-  finishPreparation site xs original "Term whose universe level is being replaced" do
+  finishPreparation site .level xs original "Term whose universe level is being replaced" do
     let hostText <- printExpr (host.instantiateRev xs) termBytes
     let ty? <- match hostType with
       | some t => bounded (printExpr t expectedBytes)

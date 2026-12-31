@@ -21,8 +21,8 @@ namespace Tests
   expect (found.targets, found.eligible.size) (1, 1)
   let sites := found.eligible.flatten
   let valueSites := sites.filter (fun s => s.site.root == .value)
-  let terms := (valueSites.filter (fun s => !s.site.isLevel)).map Prepared.original
-  let levels := (valueSites.filter (fun s => s.site.isLevel)).map Prepared.original
+  let terms := (valueSites.filter (fun s => s.kind == .term)).map Prepared.original
+  let levels := (valueSites.filter (fun s => s.kind == .level)).map Prepared.original
   expect terms.toList ["@(fun (\u03b1 : Type) (a : \u03b1) => (fun (x : \u03b1) => x) a)", "Type",
     "@(fun (a : x1) => (fun (x : x1) => x) a)", "x1", "(fun (x : x1) => x) x2",
     "@(fun (x : x1) => x)", "x1", "x3", "x2"]

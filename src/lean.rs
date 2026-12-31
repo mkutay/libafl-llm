@@ -46,12 +46,6 @@ pub struct Site {
     pub depth: u32,
 }
 
-impl Site {
-    pub fn is_level(&self) -> bool {
-        self.path.last().is_some_and(|step| step.is_level())
-    }
-}
-
 /// The part of a declaration that an edit changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -84,24 +78,18 @@ pub enum Step {
     LevelImaxRight,
 }
 
-impl Step {
-    pub fn is_level(self) -> bool {
-        matches!(
-            self,
-            Self::SortLevel
-                | Self::ConstLevel(_)
-                | Self::LevelBase
-                | Self::LevelMaxLeft
-                | Self::LevelMaxRight
-                | Self::LevelImaxLeft
-                | Self::LevelImaxRight
-        )
-    }
+/// Whether a site expects a term or a universe level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SiteKind {
+    Term,
+    Level,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prepared {
     pub site: Site,
+    pub kind: SiteKind,
     pub original: String,
     pub universes: Vec<String>,
     pub locals: Vec<String>,
@@ -617,17 +605,5 @@ for line in sys.stdin:
         );
         let decoded: Vec<Step> = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.as_slice(), &steps);
-        let term_site = Site {
-            declaration: "f".into(),
-            root: Root::Value,
-            path: vec![Step::Function],
-            depth: 0,
-        };
-        let level_site = Site {
-            path: vec![Step::Function, Step::ConstLevel(0)],
-            ..term_site.clone()
-        };
-        assert!(!term_site.is_level());
-        assert!(level_site.is_level());
     }
 }
