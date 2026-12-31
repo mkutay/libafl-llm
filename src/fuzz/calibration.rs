@@ -10,7 +10,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Harness, Kernels, Setup, require_checker_setup, write_json};
+use super::{Harness, Kernels, Setup, input_path, require_checker_setup, write_json};
 use crate::{
     Result,
     checkers::{Checkers, Verdict},
@@ -215,10 +215,7 @@ impl Setup {
                     row["skipped"] = json!({"reason": "no_eligible_sites"});
                     return Ok(());
                 }
-                fs::write(
-                    output.join(format!("inputs/{}.ndjson", seed.sha256)),
-                    &seed.bytes,
-                )?;
+                fs::write(input_path(output, &seed.sha256), &seed.bytes)?;
                 compared.insert(seed.sha256.clone(), checked.accepted_by());
                 if let Some(coverage) = checked.coverage {
                     self.profiles.insert(seed.sha256.clone(), coverage.regions);

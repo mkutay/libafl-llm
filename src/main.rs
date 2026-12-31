@@ -11,6 +11,7 @@ use libafl_llm::{
     fuzz::{self, CheckerOptions, Config, SiteCheckConfig},
     mutator::Disposition,
     ollama::Ollama,
+    write_json_line,
 };
 
 #[derive(Parser)]
@@ -80,8 +81,7 @@ fn check_exports(options: &CheckerOptions, names: Vec<String>) -> Result<()> {
         }
         let export = fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
         let results = checkers.check_with_output(&export, work.path(), &selected)?;
-        serde_json::to_writer(&mut stdout, &results)?;
-        writeln!(stdout)?;
+        write_json_line(&mut stdout, &results)?;
         stdout.flush()?;
     }
     Ok(())

@@ -13,7 +13,6 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::Display,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -29,6 +28,7 @@ use crate::{
     lean::{Export, Frontend, Parents},
     sha256,
     toolchain::Toolchains,
+    write_json_line,
 };
 
 /// Toolchains and deadline for the kernel checkers.
@@ -160,7 +160,7 @@ impl Kernels {
                 "parent": parent, "declaration": declaration,
                 "part": sha256(&bytes), "comparisons": comparisons,
             });
-            writeln!(&self.part_log, "{row}")?;
+            write_json_line(&self.part_log, &row)?;
             for (name, result) in comparisons {
                 match result.verdict {
                     Verdict::Accepted | Verdict::Unsupported => {
@@ -193,6 +193,11 @@ fn require_checker_setup(checked: &Checked, context: impl Display) -> Result<()>
         return Err(format!("{name} setup error {context}").into());
     }
     Ok(())
+}
+
+/// Where a run keeps the export with this SHA-256.
+pub(crate) fn input_path(output: &Path, hash: &str) -> PathBuf {
+    output.join("inputs").join(format!("{hash}.ndjson"))
 }
 
 fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {

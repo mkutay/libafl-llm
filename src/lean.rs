@@ -154,6 +154,9 @@ pub(crate) enum Refusal {
     Unchanged,
 }
 
+/// An edit's export or the worker's refusal.
+type EditResult = std::result::Result<Vec<u8>, Refusal>;
+
 #[derive(Deserialize)]
 pub(crate) struct Sites {
     pub(crate) targets: usize,
@@ -317,10 +320,7 @@ impl Frontend {
         }
     }
 
-    fn request_export(
-        &mut self,
-        query: impl Serialize,
-    ) -> Result<std::result::Result<Vec<u8>, Refusal>> {
+    fn request_export(&mut self, query: impl Serialize) -> Result<EditResult> {
         let path = self.dir.path().join("input.ndjson");
         fs::write(&path, [])?;
         match self.query(query)? {
@@ -336,7 +336,7 @@ impl Frontend {
         }
     }
 
-    fn produce(&mut self, recipe: Recipe) -> Result<std::result::Result<Vec<u8>, Refusal>> {
+    fn produce(&mut self, recipe: Recipe) -> Result<EditResult> {
         self.pending = None;
         let result = self.request_export(&recipe)?;
         if result.is_ok() {
@@ -417,12 +417,7 @@ impl Frontend {
     }
 
     /// The export of `parent` with the term `reply` at `site`.
-    pub(crate) fn edit(
-        &mut self,
-        parent: &str,
-        site: &Site,
-        reply: &str,
-    ) -> Result<std::result::Result<Vec<u8>, Refusal>> {
+    pub(crate) fn edit(&mut self, parent: &str, site: &Site, reply: &str) -> Result<EditResult> {
         self.restore(parent)?;
         self.produce(Recipe::Edit(Edit {
             parent: parent.to_owned(),

@@ -6,7 +6,6 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     fs::{self, File},
-    io::Write,
     path::Path,
     time::Instant,
 };
@@ -25,10 +24,10 @@ use crate::{
     Result,
     arms::{Arm, Intent},
     checkers::Checked,
-    fuzz::failure,
+    fuzz::input_path,
     lean::{Frontend, Parents, Refusal, Site},
     model::{self, Model, Reply},
-    sha256,
+    sha256, write_json_line,
 };
 
 /// What became of a reply. A mutant is the SHA-256 of its export. `inputs/` keeps
@@ -65,6 +64,9 @@ pub enum Outcome {
     },
 }
 
+/// A request's export or the outcome that ends the request.
+type RequestResult = std::result::Result<Vec<u8>, Outcome>;
+
 /// The kind of an `Outcome`, for counting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +85,15 @@ impl Outcome {
             error: error.to_string(),
             mutant: None,
             checked: None,
+        }
+    }
+
+    /// A mutant checked without its whole program.
+    pub(crate) fn checked_mutant(mutant: String, checked: Checked) -> Self {
+        Self::Checked {
+            mutant,
+            checked: Box::new(checked),
+            whole: None,
         }
     }
 
@@ -112,7 +123,7 @@ pub(crate) fn edit(
     parent: &str,
     site: &Site,
     reply: &str,
-) -> std::result::Result<Vec<u8>, Outcome> {
+) -> RequestResult {
     match frontend.edit(parent, site, model::term_text(reply)) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(Refusal::Invalid(error))) => Err(Outcome::Invalid { error }),
@@ -143,11 +154,7 @@ pub struct Request {
 
 impl Request {
     /// Records the reply before parsing it, so that failed ones count too.
-    fn apply(
-        &mut self,
-        reply: Result<Reply>,
-        frontend: &mut Frontend,
-    ) -> std::result::Result<Vec<u8>, Outcome> {
+    fn apply(&mut self, reply: Result<Reply>, frontend: &mut Frontend) -> RequestResult {
         let reply = reply.map_err(Outcome::failed)?;
         self.tokens = reply.tokens();
         let truncated = reply.truncated();
@@ -243,9 +250,7 @@ impl Journal {
             outcome,
             admitted,
         };
-        let mut line = serde_json::to_vec(&attempt).map_err(failure)?;
-        line.push(b'\n');
-        self.file.write_all(&line)?;
+        write_json_line(&mut self.file, &attempt)?;
         self.attempts.push(attempt);
         Ok(())
     }
@@ -312,7 +317,7 @@ impl<S: HasRand> Mutator<BytesInput, S> for Local<'_> {
             Ok(bytes) => {
                 let mutant = sha256(&bytes);
                 if self.seen.insert(mutant.clone()) {
-                    let path = self.output.join("inputs").join(format!("{mutant}.ndjson"));
+                    let path = input_path(self.output, &mutant);
                     journal.pending = Some(Pending {
                         request,
                         mutant,

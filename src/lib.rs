@@ -20,9 +20,11 @@ pub mod toolchain;
 
 use std::{
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -33,6 +35,16 @@ pub fn sha256(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Writes one compact JSON value followed by a newline.
+pub fn write_json_line(
+    mut writer: impl Write,
+    value: &(impl Serialize + ?Sized),
+) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    writer.write_all(&line)
 }
 
 /// The canonical form of a path that must exist, naming it on error.

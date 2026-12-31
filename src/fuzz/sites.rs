@@ -1,17 +1,19 @@
 //! Check eligible sites without a model and sample wrappers per declaration root.
 
-use std::{collections::BTreeMap, fmt::Display, fs, io::Write, path::Path, time::Instant};
+use std::{collections::BTreeMap, fmt::Display, fs, path::Path, time::Instant};
 
 use clap::Args;
 use serde::Serialize;
 
-use super::{Harness, Kernels, Setup, calibration::setup, require_checker_setup, write_json};
+use super::{
+    Harness, Kernels, Setup, calibration::setup, input_path, require_checker_setup, write_json,
+};
 use crate::{
     Result,
     checkers::Verdict,
     lean::{Frontend, Prepared, Root, Site},
     mutator::{Disposition, Outcome, edit},
-    sha256,
+    sha256, write_json_line,
 };
 
 /// Settings for checking eligible sites without a model, serialized into `run.json`.
@@ -132,16 +134,10 @@ impl Wrapper {
             Err(outcome) => outcome,
             Ok(bytes) => {
                 let mutant = sha256(&bytes);
-                let path = output.join("inputs").join(format!("{mutant}.ndjson"));
-                fs::write(path, &bytes)?;
+                fs::write(input_path(output, &mutant), &bytes)?;
                 let comparisons =
                     kernels.comparisons(frontend, parent, &prepared.site.declaration)?;
-                let checked = Box::new(kernels.check(&bytes, &comparisons)?);
-                Outcome::Checked {
-                    mutant,
-                    checked,
-                    whole: None,
-                }
+                Outcome::checked_mutant(mutant, kernels.check(&bytes, &comparisons)?)
             }
         };
         Ok(Self { reply, outcome })
@@ -220,9 +216,7 @@ pub fn check_sites(config: &SiteCheckConfig) -> Result<SiteCheck> {
                         })
                         .transpose()?,
                 };
-                let mut line = serde_json::to_vec(&row)?;
-                line.push(b'\n');
-                log.write_all(&line)?;
+                write_json_line(&mut log, &row)?;
                 totals.record(&row)?;
             }
         }

@@ -57,14 +57,9 @@ pub(super) fn trivial_floor(
             let outcome = match edit(frontend, parent, site, reply) {
                 Err(outcome) => outcome,
                 Ok(bytes) => {
-                    let checked = Box::new(kernels.check_official(&bytes)?);
+                    let checked = kernels.check_official(&bytes)?;
                     require_checker_setup(&checked, "while checking the trivial floor")?;
-                    let mutant = sha256(&bytes);
-                    Outcome::Checked {
-                        mutant,
-                        checked,
-                        whole: None,
-                    }
+                    Outcome::checked_mutant(sha256(&bytes), checked)
                 }
             };
             floor.push(Constant {
