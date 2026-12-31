@@ -53,4 +53,20 @@ namespace Tests
   let locals := found.eligible.flatten.flatMap Prepared.locals
   expect (locals.contains `x1, locals.contains `x2) (false, true)
 
+-- Roots with more than `maxEligible` sites are sampled evenly across the whole
+-- walk instead of stopping after the first 128 in preorder, so deep binder bodies
+-- at the end of a declaration remain reachable.
+#eval show IO Unit from do
+  let binders := String.intercalate " " ((List.range 20).map fun i => s!"(a{i} : Nat)")
+  let sum := String.intercalate " + " ((List.range 35).map fun i => s!"a{i % 20}")
+  let src := s!"def deep {binders} : Nat := {sum}\n"
+  let found <- (<- program src).inspect
+  let valueSites := found.eligible.flatten.filter (fun s => s.site.root == .value)
+  expect valueSites.size maxEligible
+  expect (found.sites > 2 * maxEligible : Bool) true
+  let maxDepth := valueSites.foldl (fun d s => Nat.max d s.site.depth) 0
+  expect maxDepth 20
+  let deepCount := (valueSites.filter (fun s => s.site.depth == 20)).size
+  expect (deepCount > maxEligible / 2 : Bool) true
+
 end Tests
