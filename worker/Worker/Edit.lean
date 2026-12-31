@@ -38,10 +38,24 @@ structure Edit where
   reply : String
   deriving FromJson
 
-/-- `e` with the term `src` in place of the subterm at `site`. -/
+/-- `l` with the universe level `src` in place of the sub-level at `site.path[i:]`. -/
+partial def replaceLevel (site : Site) (src : String) (l : Level) (i : Nat) :
+    TermElabM (Except Refusal Level) := do
+  if let some step := site.path[i]? then
+    let some b := (levelBranches l).find? (fun b => b.step == step)
+      | throwError "invalid level site path"
+    return (<- replaceLevel site src b.level (i + 1)).map b.replace
+  match <- readLevel src with
+  | .ok r => return if l == r then .error .unchanged else .ok r
+  | .error error => return .error error
+
+/-- `e` with the term or universe level `src` in place of the target at `site`. -/
 partial def replace (site : Site) (src : String) (e : Expr) (xs : Array Expr := #[])
     (i : Nat := 0) : TermElabM (Except Refusal Expr) := do
   if let some step := site.path[i]? then
+    if let some (_, l, setLevel) := (exprLevels e).find? (fun (s, _, _) => s == step) then
+      if xs.size != site.depth then throwError "invalid site depth"
+      return (<- replaceLevel site src l (i + 1)).map setLevel
     let some b := (branches e).find? (fun b => b.step == step) | throwError "invalid site path"
     return <- b.enter xs fun ys =>
       (fun result => result.map b.replace) <$> replace site src b.expr ys (i+1)

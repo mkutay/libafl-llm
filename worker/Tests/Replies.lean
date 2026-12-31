@@ -52,4 +52,23 @@ namespace Tests
     return (<- Core.getMessageLog).toList.map (fun m => m.pos)
   expect positions [{line := 1, column := 3}]
 
+-- Universe-level edits reach the kernel unsimplified and check universe scope.
+#eval show IO Unit from do
+  let p <- program "universe u\ndef sameLevel (\u03b1 : Sort u) (a : \u03b1) : @Eq.{u} \u03b1 a a := @Eq.refl.{u} \u03b1 a\n"
+  let site : Array Step := #[.lamBody, .lamBody, .function, .function, .constLevel 0]
+  let cases := [
+    ("u", "unchanged"),
+    ("max u 0", "accepted"),
+    ("imax 0 u", "accepted"),
+    ("imax (u + 1) u", "rejected"),
+    ("u + 1", "rejected"),
+    ("0", "rejected"),
+    ("w", "out of scope"),
+    ("x1", "out of scope"),
+    ("_", "invalid"),
+    ("u +", "invalid")
+  ]
+  for (reply, expected) in cases do
+    expect (reply, <- outcome (edited p `sameLevel reply site 2 .value)) (reply, expected)
+
 end Tests

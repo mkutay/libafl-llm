@@ -67,6 +67,30 @@ const SYNTAX: &str = "\
     -- Give every `fun` and `∀` binder a type; a `let` can leave its type out, as in `let y := v; b`. `_` is only the name of a binder you do not use, never a term, so a `let` still needs a body. For example, `@Eq.refl.{1} A a` proves `@Eq.{1} A a a`.\n\
     -- Notation such as numerals, `+`, `∧` or `if` works where the environment declares what it stands for. Use only constants that the environment declares. Reply with only the replacement Lean term, without its type or Markdown, and keep it short.\n";
 
+fn level_goal(intent: Intent) -> &'static str {
+    match intent {
+        Intent::Same => {
+            "-- Replace the universe level inside `Sort (...)` with a different level expression that always denotes the same universe, so that the declaration is still accepted.\n\
+             -- The kernel must show that your level equals the original, for example by `max` or `imax` normalisation, commutativity or absorption.\n\
+             -- Your replacement scores when the kernel accepts it after level-checking work that the original did not need.\n"
+        }
+        Intent::Near => {
+            "-- Replace the universe level inside `Sort (...)` with a level that is nearly the same but differs in one small detail, such as `+ 1`, `0`, another declared universe variable, or `max` in place of `imax`.\n\
+             -- The kernel will usually reject it, which is expected.\n\
+             -- Your replacement scores by how much checking the kernel does before it finds the universe difference.\n"
+        }
+        Intent::Boundary => {
+            "-- Replace the universe level inside `Sort (...)` with a level at the boundary of the kernel's universe rules, such as `0` (`Prop`), `imax` collapsing to `0` when its second argument is `0`, nested `max`/`imax` normalisation or off-by-one offsets.\n\
+             -- Your replacement scores when whether the kernel accepts it depends on exactly how the kernel normalises and compares universe levels.\n"
+        }
+    }
+}
+
+const LEVEL_SYNTAX: &str = "\
+    -- Write one Lean universe level such as `0`, `1`, `2`, a universe variable declared above, an offset such as `1 + 1`, `max 1 2` or `imax 1 0`.\n\
+    -- Use only universe variables that a `universe` command above declares; local term variables and `_` are not universe levels.\n\
+    -- Reply with only the replacement universe level, without `Sort` or Markdown, and keep it short.\n";
+
 /// The universe and local variables in scope, declared as typed declares
 /// them but without types.
 fn names(universes: &[String], locals: &[String]) -> String {
@@ -108,6 +132,13 @@ pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
         Arm::Minimal => names(&prepared.universes, &prepared.locals),
         Arm::Typed => prepared.context.clone(),
     };
+    if prepared.site.is_level() {
+        return format!(
+            "-- You are testing the Lean 4 kernel's universe-level checker.\n{}{LEVEL_SYNTAX}\n{scope}#check Sort ({})\n",
+            level_goal(intent),
+            prepared.original
+        );
+    }
     let rhs = prepared.original.replace('\n', "\n  ");
     format!(
         "-- You are testing the Lean 4 kernel's type checker.\n{}{SYNTAX}\n{scope}example :=\n  {rhs}\n",
@@ -118,7 +149,7 @@ pub fn prompt(prepared: &Prepared, intent: Intent, arm: Arm) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lean::{Root, Site};
+    use crate::lean::{Root, Site, Step};
 
     #[test]
     fn paired_fragments_share_only_the_task_and_original() {
@@ -146,12 +177,46 @@ mod tests {
         }
         let goals: std::collections::BTreeSet<_> = Intent::ALL.map(goal).into();
         assert_eq!(goals.len(), Intent::ALL.len());
+
+        let level = Prepared {
+            site: Site {
+                declaration: "example".into(),
+                root: Root::Value,
+                depth: 2,
+                path: vec![Step::Function, Step::ConstLevel(0)],
+            },
+            locals: vec!["x1".into(), "x2".into()],
+            original: "max u v".into(),
+            universes: vec!["u".into(), "v".into()],
+            context: "universe u v\nvariable (x1 : Sort u) (x2 : x1 → Sort v)\n\n-- Term whose universe level is being replaced\n#check (@PSigma.{max u v, v})\n\n".into(),
+        };
+        for intent in Intent::ALL {
+            let minimal = prompt(&level, intent, Arm::Minimal);
+            let typed = prompt(&level, intent, Arm::Typed);
+            assert!(minimal.contains(scope));
+            assert!(!minimal.contains("variable (") && !minimal.contains("@PSigma"));
+            assert!(minimal.contains(LEVEL_SYNTAX) && typed.contains(LEVEL_SYNTAX));
+            assert!(typed.contains(&level.context));
+            assert_eq!(
+                minimal.replace(scope, ""),
+                typed.replace(&level.context, "")
+            );
+            assert!(minimal.ends_with("#check Sort (max u v)\n"));
+            assert!(minimal.contains(level_goal(intent)));
+        }
+        let level_goals: std::collections::BTreeSet<_> = Intent::ALL.map(level_goal).into();
+        assert_eq!(level_goals.len(), Intent::ALL.len());
     }
 
     #[test]
     fn shared_text_suggests_no_nat_list_or_universe_variable() {
-        for text in Intent::ALL.map(goal).into_iter().chain([SYNTAX]) {
-            for name in ["Nat", "nat_lit", "List", "Sort u", ".{u"] {
+        for text in Intent::ALL
+            .map(goal)
+            .into_iter()
+            .chain(Intent::ALL.map(level_goal))
+            .chain([SYNTAX, LEVEL_SYNTAX])
+        {
+            for name in ["Nat", "nat_lit", "List", "Sort u", ".{u", "max u", "imax u"] {
                 assert!(!text.contains(name), "{name} in {text}");
             }
         }

@@ -13,19 +13,57 @@ inductive Root where
   | type | value
   deriving BEq, FromJson, ToJson
 
-/-- One step into a subterm. -/
+/-- One step into a subterm or universe level. -/
 inductive Step where
   | function | argument | lamType | lamBody | forallType | forallBody
   | letType | letValue | letBody | projStruct | mdataExpr
+  | sortLevel | constLevel : Nat -> Step
+  | levelBase | levelMaxLeft | levelMaxRight | levelImaxLeft | levelImaxRight
   deriving BEq, FromJson, ToJson
 
-/-- A path from a declaration's type or value to one subterm under `depth` binders. -/
+def Step.isLevel : Step -> Bool
+  | .sortLevel | .constLevel _ | .levelBase
+  | .levelMaxLeft | .levelMaxRight | .levelImaxLeft | .levelImaxRight => true
+  | _ => false
+
+/-- A path from a declaration's type or value to one subterm or universe level under `depth` binders. -/
 structure Site where
   declaration : Name
   root : Root
   path : Array Step
   depth : Nat
   deriving FromJson, ToJson
+
+def Site.isLevel (s : Site) : Bool :=
+  s.path.back?.any Step.isLevel
+
+/-- One child of a universe level: the step to it and how to replace it. -/
+structure LevelBranch where
+  step : Step
+  level : Level
+  replace : Level -> Level
+
+def exprLevels (e : Expr) : Array (Prod Step (Prod Level (Level -> Expr))) :=
+  match e with
+  | .sort l => #[(.sortLevel, l, Expr.sort)]
+  | .const c us => us.toArray.mapIdx fun i l => (.constLevel i, l, fun l' => .const c (us.set i l'))
+  | _ => #[]
+
+def levelBranches (l : Level) : Array LevelBranch :=
+  match l with
+  | .max a b =>
+    #[.mk .levelMaxLeft a (fun a => .max a b),
+      .mk .levelMaxRight b (.max a)]
+  | .imax a b =>
+    #[.mk .levelImaxLeft a (fun a => .imax a b),
+      .mk .levelImaxRight b (.imax a)]
+  | .succ _ =>
+    let base := l.getLevelOffset
+    let k := l.getOffset
+    if base.isMax || base.isIMax then
+      #[.mk .levelBase base (fun b => b.addOffset k)]
+    else #[]
+  | _ => #[]
 
 /-- One child of a term: the step to it, how to replace it and the binder it is under. -/
 structure Branch where

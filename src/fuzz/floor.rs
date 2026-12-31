@@ -14,6 +14,7 @@ use crate::{
 
 /// Replies that take nothing from their site. Its nearest variable is one more.
 const CONSTANTS: [&str; 3] = ["Prop", "Type", "fun (x : Prop) => x"];
+const LEVEL_CONSTANTS: [&str; 3] = ["0", "1", "2"];
 
 /// A row of `floor.json`: what became of a constant reply at a visited site.
 #[derive(Serialize)]
@@ -44,8 +45,15 @@ pub(super) fn trivial_floor(
             .get(parent)
             .and_then(|targets| targets.iter().flatten().find(|p| p.site == *site))
             .ok_or("a visited site was not prepared")?;
-        let nearest = prepared.locals.last().map(String::as_str);
-        for reply in CONSTANTS.into_iter().chain(nearest) {
+        let (constants, nearest) = if site.is_level() {
+            (
+                LEVEL_CONSTANTS,
+                prepared.universes.last().map(String::as_str),
+            )
+        } else {
+            (CONSTANTS, prepared.locals.last().map(String::as_str))
+        };
+        for reply in constants.into_iter().chain(nearest) {
             let outcome = match edit(frontend, parent, site, reply) {
                 Err(outcome) => outcome,
                 Ok(bytes) => {

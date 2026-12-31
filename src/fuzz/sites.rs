@@ -120,9 +120,14 @@ impl Wrapper {
         parent: &str,
         prepared: &Prepared,
     ) -> Result<Self> {
-        // `(e :)` elaborates the original by itself, as the worker does with a
-        // reply, and `@y` stops Lean inserting implicit arguments.
-        let reply = format!("let y := ({} :); @y", prepared.original);
+        // `(e :)` elaborates a term by itself, as the worker does with a reply,
+        // and `@y` stops Lean inserting implicit arguments; `max (l) 0` wraps a
+        // universe level in a distinct expression for the same universe.
+        let reply = if prepared.site.is_level() {
+            format!("max ({}) 0", prepared.original)
+        } else {
+            format!("let y := ({} :); @y", prepared.original)
+        };
         let outcome = match edit(frontend, parent, &prepared.site, &reply) {
             Err(outcome) => outcome,
             Ok(bytes) => {
@@ -158,13 +163,17 @@ fn sample_indices(n: usize, k: usize) -> impl Iterator<Item = usize> {
 fn sample_wrappers(group: &[Prepared], k: usize) -> Vec<bool> {
     let mut sampled = vec![false; group.len()];
     for root in [Root::Type, Root::Value] {
-        let indices: Vec<_> = group
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| (p.site.root == root).then_some(i))
-            .collect();
-        for i in sample_indices(indices.len(), k) {
-            sampled[indices[i]] = true;
+        for is_level in [false, true] {
+            let indices: Vec<_> = group
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    (p.site.root == root && p.site.is_level() == is_level).then_some(i)
+                })
+                .collect();
+            for i in sample_indices(indices.len(), k) {
+                sampled[indices[i]] = true;
+            }
         }
     }
     sampled

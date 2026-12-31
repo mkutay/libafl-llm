@@ -231,6 +231,8 @@ const SITE_SAMPLE: &str = "site sample";
 const BAD_EDITS: &str = "bad edits";
 /// One declaration with five sites, two of them eligible.
 const IDENTITY: &str = "id";
+/// One declaration with a universe-level site.
+const LEVEL_SITE: &str = "level site";
 /// One declaration with a site but no eligible one.
 const NO_ELIGIBLE: &str = "no eligible site";
 const BETA: &str = "(fun (x : Type) => x) Prop";
@@ -272,6 +274,21 @@ fn fixture(name: &str) -> Value {
             (2, 3, json!([[invalid, error], [prop]]))
         }
         IDENTITY => (1, 5, json!([[id, domain]])),
+        LEVEL_SITE => {
+            let lvl = json!({
+                "site": {
+                    "declaration": "poly",
+                    "root": "value",
+                    "path": ["function", {"constLevel": 0}],
+                    "depth": 1,
+                },
+                "original": "u_1",
+                "universes": ["u_1", "u_2"],
+                "locals": ["x1"],
+                "context": "universe u_1 u_2\nvariable (x1 : Sort u_1)\n\n-- Term whose universe level is being replaced\n#check (@Eq.refl.{u_1})\n\n",
+            });
+            (1, 2, json!([[lvl]]))
+        }
         NO_ELIGIBLE => (1, 1, json!([])),
         "reject" => (0, 0, json!([])),
         _ => panic!("unknown fixture {name}"),
@@ -295,6 +312,12 @@ fn fixture(name: &str) -> Value {
             "Type": let_,
             NESTED: {"bytes": format!("{bytes}{{\"app\":\"nested\"}}\n")},
             "let y := (Prop :); @y": wrapper,
+            "u_1": {"refused": "unchanged"},
+            "0": let_,
+            "1": app,
+            "2": let_,
+            "u_2": app,
+            "max (u_1) 0": wrapper,
         },
     });
     if name == SITE_SAMPLE {
@@ -1001,6 +1024,35 @@ fn the_trivial_floor_tries_each_constant_once_at_every_visited_site() {
     assert_eq!(rejected["checked"]["comparisons"], json!({}));
     let unchanged = rows.iter().find(|row| row["reply"] == "Prop").unwrap();
     assert_eq!(unchanged["disposition"], "unchanged");
+}
+
+#[test]
+fn universe_level_sites_wrap_with_max_zero_and_use_level_constants_for_the_floor() {
+    let root = tempfile::tempdir().unwrap();
+    let check_cfg = config(root.path(), &[LEVEL_SITE], Arm::Typed, 1, false);
+    let summary = fuzz::check_sites(&SiteCheckConfig {
+        harness: check_cfg.harness.clone(),
+        wrappers: 1,
+    })
+    .unwrap();
+    assert_eq!(summary.admitted_seeds, 1);
+    assert_eq!(summary.eligible_sites, 1);
+    assert_eq!(summary.wrappers_sampled, 1);
+    let site_rows = sites(&check_cfg);
+    assert_eq!(site_rows[0]["wrapper"]["reply"], "max (u_1) 0");
+    assert_eq!(site_rows[0]["wrapper"]["disposition"], "checked");
+
+    let run_root = tempfile::tempdir().unwrap();
+    let campaign_cfg = config(run_root.path(), &[LEVEL_SITE], Arm::Typed, 2, false);
+    replay(&campaign_cfg, &["1", "u_1"]).unwrap();
+    let floor = output(&campaign_cfg, "floor.json");
+    let replies: Vec<_> = floor
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["reply"].as_str().unwrap())
+        .collect();
+    assert_eq!(replies, ["0", "1", "2", "u_2"]);
 }
 
 #[test]

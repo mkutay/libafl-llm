@@ -17,6 +17,14 @@ def printExpr (e : Expr) (limit : Nat) : TermElabM String :=
     if s.utf8ByteSize > limit then throwError "field too long"
     return s
 
+def printLevel (l : Level) (limit : Nat) : TermElabM String := do
+  if l.hasMVar then throwError "incomplete universe level"
+  let s := toString l
+  if s.utf8ByteSize > limit then throwError "field too long"
+  return s
+
+def maxLevelOffset : Nat := 1024
+
 /-- Why a reply does not replace a term. -/
 inductive Refusal where
   | invalid : String -> Refusal
@@ -71,6 +79,44 @@ def readTerm (xs : Array Expr) (src : String) : TermElabM (Except Refusal Expr) 
   if closed.getUsedConstants.any (fun n => (env.find? n).all ConstantInfo.isUnsafe) then
     return .error (.outOfScope "constant unavailable to a safe declaration")
   return .ok closed
+
+/-- Builds a raw `Level` from parsed `level` syntax without pre-simplifying
+`max` or `imax`, so that unsimplified universe expressions reach the kernel. -/
+partial def elabRawLevel (params : List Name) (stx : Syntax) : Except Refusal Level := do
+  let kind := stx.getKind
+  if kind == ``Lean.Parser.Level.paren then
+    elabRawLevel params stx[1]
+  else if kind == ``Lean.Parser.Level.max then
+    let args := stx[1].getArgs
+    let some last := args.back? | .error (.invalid "expected universe level")
+    args[:args.size - 1].foldrM (fun a acc => return .max (<- elabRawLevel params a) acc)
+      (<- elabRawLevel params last)
+  else if kind == ``Lean.Parser.Level.imax then
+    let args := stx[1].getArgs
+    let some last := args.back? | .error (.invalid "expected universe level")
+    args[:args.size - 1].foldrM (fun a acc => return .imax (<- elabRawLevel params a) acc)
+      (<- elabRawLevel params last)
+  else if kind == ``Lean.Parser.Level.addLit then
+    let base <- elabRawLevel params stx[0]
+    let some k := stx[2].isNatLit? | .error (.invalid "expected universe level offset")
+    if k > maxLevelOffset then .error (.invalid "universe level offset too large")
+    else .ok (base.addOffset k)
+  else if kind == ``Lean.Parser.Level.hole then
+    .error (.invalid "incomplete universe level")
+  else if let some k := stx.isNatLit? then
+    if k > maxLevelOffset then .error (.invalid "universe level too large")
+    else .ok (Level.ofNat k)
+  else if stx.isIdent then
+    let id := stx.getId
+    if params.contains id then .ok (.param id)
+    else .error (.outOfScope s!"unknown universe level '{id}'")
+  else
+    .error (.invalid "expected one Lean universe level")
+
+def readLevel (src : String) : TermElabM (Except Refusal Level) := do
+  match Parser.runParserCategory (<- getEnv) `level src with
+  | .ok stx => return elabRawLevel (<- getLevelNames) stx
+  | .error _ => return .error (.invalid "expected one Lean universe level")
 
 partial def stripMetadata (e : Expr) : Expr :=
   e.replace fun

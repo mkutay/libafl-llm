@@ -37,13 +37,19 @@ const PACKAGE: &[(&str, &str)] = package![
 /// The worker's stack in KB. The deepest seed terms overflow 192 MB.
 const STACK: &str = "524288";
 
-/// A path from a declaration's type or value to one occurrence.
+/// A path from a declaration's type or value to one subterm or universe level.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Site {
     pub declaration: String,
     pub root: Root,
     pub path: Vec<Step>,
     pub depth: u32,
+}
+
+impl Site {
+    pub fn is_level(&self) -> bool {
+        self.path.last().is_some_and(|step| step.is_level())
+    }
 }
 
 /// The part of a declaration that an edit changes.
@@ -54,7 +60,7 @@ pub enum Root {
     Value,
 }
 
-/// One step into a subterm.
+/// One step into a subterm or universe level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Step {
@@ -69,6 +75,28 @@ pub enum Step {
     LetBody,
     ProjStruct,
     MdataExpr,
+    SortLevel,
+    ConstLevel(usize),
+    LevelBase,
+    LevelMaxLeft,
+    LevelMaxRight,
+    LevelImaxLeft,
+    LevelImaxRight,
+}
+
+impl Step {
+    pub fn is_level(self) -> bool {
+        matches!(
+            self,
+            Self::SortLevel
+                | Self::ConstLevel(_)
+                | Self::LevelBase
+                | Self::LevelMaxLeft
+                | Self::LevelMaxRight
+                | Self::LevelImaxLeft
+                | Self::LevelImaxRight
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -568,5 +596,43 @@ for line in sys.stdin:
             error.to_string().contains("differs from the original"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn level_steps_match_the_worker_json_encoding() {
+        let steps = [
+            Step::Function,
+            Step::SortLevel,
+            Step::ConstLevel(2),
+            Step::LevelBase,
+            Step::LevelMaxLeft,
+            Step::LevelImaxRight,
+        ];
+        let encoded = serde_json::to_value(steps).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!([
+                "function",
+                "sortLevel",
+                {"constLevel": 2},
+                "levelBase",
+                "levelMaxLeft",
+                "levelImaxRight",
+            ])
+        );
+        let decoded: Vec<Step> = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.as_slice(), &steps);
+        let term_site = Site {
+            declaration: "f".into(),
+            root: Root::Value,
+            path: vec![Step::Function],
+            depth: 0,
+        };
+        let level_site = Site {
+            path: vec![Step::Function, Step::ConstLevel(0)],
+            ..term_site.clone()
+        };
+        assert!(!term_site.is_level());
+        assert!(level_site.is_level());
     }
 }

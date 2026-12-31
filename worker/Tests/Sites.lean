@@ -20,15 +20,32 @@ namespace Tests
   let found <- (<- program choose).inspect
   expect (found.targets, found.eligible.size) (1, 1)
   let sites := found.eligible.flatten
-  let terms := (sites.filter (fun s => s.site.root == .value)).map Prepared.original
+  let valueSites := sites.filter (fun s => s.site.root == .value)
+  let terms := (valueSites.filter (fun s => !s.site.isLevel)).map Prepared.original
+  let levels := (valueSites.filter (fun s => s.site.isLevel)).map Prepared.original
   expect terms.toList ["@(fun (\u03b1 : Type) (a : \u03b1) => (fun (x : \u03b1) => x) a)", "Type",
     "@(fun (a : x1) => (fun (x : x1) => x) a)", "x1", "(fun (x : x1) => x) x2",
     "@(fun (x : x1) => x)", "x1", "x3", "x2"]
+  expect levels.toList ["1"]
   -- A prompt shows the binders in scope and the type that the site needs.
   let some last := sites.back? | throw (IO.userError "no site")
   expect last.locals #[`x1, `x2]
   expect last.context
     "variable (x1 : Type) (x2 : x1)\n\n-- Expected type of the replacement\n#check (x1)\n\n"
+
+-- Universe levels in sorts and constants are visited with their sub-levels and context.
+#eval show IO Unit from do
+  let poly := "universe u v\ndef pair (\u03b1 : Sort (max u (imax v u))) (a : \u03b1) : @Eq.{max u (imax v u)} \u03b1 a a := @Eq.refl.{max u (imax v u)} \u03b1 a\n"
+  let found <- (<- program poly).inspect
+  let sites := found.eligible.flatten
+  let constLevels := sites.filter fun s =>
+    s.site.root == .value && s.site.path.contains (.constLevel 0)
+  expect (constLevels.map Prepared.original).toList ["max u (imax v u)", "u", "imax v u", "v", "u"]
+  let some first := constLevels[0]? | throw (IO.userError "missing constant level site")
+  expect first.site.depth 2
+  expect first.universes [`u, `v]
+  expect first.locals #[`x1, `x2]
+  expect (first.context.startsWith "universe u v\nvariable (x1 : Sort (max u (imax v u))) (x2 : x1)\n\n-- Term whose universe level is being replaced\n#check (@Eq.refl.{max u (imax v u)} : ") true
 
 -- The names of binders avoid those of constants.
 #eval show IO Unit from do
