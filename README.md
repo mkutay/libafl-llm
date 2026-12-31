@@ -95,7 +95,7 @@ Only use sources you trust, since Lean runs commands such as `run_cmd` while ela
 
 To check the Lean worker without Ollama, run `check-sites` with the same options except `--arm`. It reads every eligible site back and, by default, wraps one site per declaration and root in a `let` and checks the export (`--wrappers 0` skips this). The worker's own tests run with `lake test` in `worker/`, using the `lake` in the release.
 
-The directory provided in `--output` receives the recorded run if everything succeeds and any preliminary results on error. In `scripts`, `analyze.py` summarises one run, `compare.py` compares two arms at the same inference cost and `minimize.py` shrinks a lead export while preserving its checker verdicts.
+The directory provided in `--output` receives the recorded run if everything succeeds and any preliminary results on error. In `scripts`, `analyze.py` summarises one run, `compare.py` compares two arms at the same inference cost and `minimize.py` shrinks a lead export while keeping the checker verdicts you specify. It asks `check-exports`, which reads export paths from standard input and prints every checker's verdict on each as one JSON line.
 
 ## Limits
 

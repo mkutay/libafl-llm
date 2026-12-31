@@ -15,187 +15,11 @@ Reduces an export in four de-Bruijn- and DAG-safe passes:
 import argparse
 import copy
 import json
-import os
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
-
-INPUT = "input.ndjson"
-
-PANICS = (
-    "PANIC at ",
-    "INTERNAL PANIC: ",
-    "thread '",
-    "LEAN ASSERTION VIOLATION",
-)
-
-Rule = tuple[int, str, str]
-
-LEANCHECKER_ARGS = ("--from-export", INPUT)
-LEANCHECKER_RULES: tuple[Rule, ...] = (
-    (0, "Lean default kernel accepts the solution", "accepted"),
-    (1, "Lean default kernel rejects the solution: ", "rejected"),
-    (1, "uncaught exception: line ", "parse_error"),
-    (1, "uncaught exception: no such file", "setup_error"),
-    (1, "uncaught exception: permission denied", "setup_error"),
-)
-
-CON_ARGS = ("--verified", "--jobs=1", INPUT)
-CON_LECHE_RULES: tuple[Rule, ...] = (
-    (0, "con-leche: accepted ", "accepted"),
-    (1, f"con-leche: invalid: {INPUT}:", "parse_error"),
-    (1, "con-leche: invalid: ", "rejected"),
-    (2, "con-leche: not implemented yet: ", "unsupported"),
-    (3, "con-leche: internal error: no such file", "setup_error"),
-    (3, "con-leche: internal error: permission", "setup_error"),
-    (3, "con-leche: unknown option ", "setup_error"),
-)
-CON_RON_RULES: tuple[Rule, ...] = (
-    (0, "con-ron: accepted ", "accepted"),
-    (1, f"con-ron: invalid: {INPUT}:", "parse_error"),
-    (1, "con-ron: rejected: ", "rejected"),
-    (2, "con-ron: declined: ", "unsupported"),
-    (3, f"con-ron: {INPUT}: ", "setup_error"),
-    (3, "con-ron: unknown option ", "setup_error"),
-)
-SOKONANODA_ARGS = (
-    "--nat-extension",
-    "--string-extension",
-    "--axiom-allow-all",
-    "--threads=1",
-    INPUT,
-)
-SOKONANODA_RULES: tuple[Rule, ...] = (
-    (0, "checked ", "accepted"),
-    (1, "rejected: ", "rejected"),
-    (1, "Failed to open export file: ", "setup_error"),
-    (1, "Failed to map export file: ", "setup_error"),
-    (1, "run with `--help` for command-line options", "parse_error"),
-    (2, "declined: ", "unsupported"),
-    (2, "error: ", "setup_error"),
-)
-
-VERDICTS = frozenset(
-    {
-        "accepted",
-        "rejected",
-        "panic",
-        "parse_error",
-        "setup_error",
-        "unsupported",
-        "signal",
-        "timeout",
-        "unknown",
-    }
-)
-
-
-@dataclass(frozen=True)
-class CheckerSpec:
-    name: str
-    binary: Path
-    args: tuple[str, ...]
-    env: tuple[tuple[str, str], ...]
-    rules: tuple[Rule, ...]
-
-
-@dataclass(frozen=True)
-class CheckOutput:
-    verdict: str
-    output: str
-
-
-def interpret(
-    returncode: int | None, stdout: str, stderr: str, rules: Sequence[Rule]
-) -> str:
-    """Classify a checker process run using the same precedence as checkers.rs."""
-    if returncode is None:
-        return "timeout"
-    lines = [*stdout.splitlines(), *stderr.splitlines()]
-    if any(line.startswith(prefix) for line in lines for prefix in PANICS):
-        return "panic"
-    if returncode < 0:
-        return "signal"
-    for code, prefix, verdict in rules:
-        if returncode == code and any(line.startswith(prefix) for line in lines):
-            return verdict
-    return "unknown"
-
-
-def resolve_checker(
-    name: str,
-    lean: Path | None,
-    kernel: Path,
-    release: Path | None,
-) -> CheckerSpec:
-    def need_lean() -> Path:
-        if lean is None:
-            raise ValueError(f"checker '{name}' requires --lean or $LIBAFL_LLM_LEAN")
-        return lean
-
-    def need_release() -> Path:
-        if release is None:
-            raise ValueError(
-                "checker 'release' requires --release or $LIBAFL_LLM_RELEASE"
-            )
-        return release
-
-    match name:
-        case "official":
-            binary = need_lean() / "bin/leanchecker"
-            return CheckerSpec(name, binary, LEANCHECKER_ARGS, (), LEANCHECKER_RULES)
-        case "paranoid":
-            binary = need_lean() / "bin/leanchecker-paranoid"
-            return CheckerSpec(name, binary, LEANCHECKER_ARGS, (), LEANCHECKER_RULES)
-        case "assertions":
-            binary = kernel / "leanchecker-assert"
-            return CheckerSpec(name, binary, LEANCHECKER_ARGS, (), LEANCHECKER_RULES)
-        case "sanitizers":
-            binary = kernel / "leanchecker-sanitize"
-            env = (
-                ("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0:use_sigaltstack=0"),
-                ("UBSAN_OPTIONS", "abort_on_error=1:print_stacktrace=1"),
-            )
-            return CheckerSpec(name, binary, LEANCHECKER_ARGS, env, LEANCHECKER_RULES)
-        case "con-leche":
-            binary = need_lean() / "bin/con-leche"
-            return CheckerSpec(name, binary, CON_ARGS, (), CON_LECHE_RULES)
-        case "con-ron":
-            binary = need_lean() / "bin/con-ron"
-            return CheckerSpec(name, binary, CON_ARGS, (), CON_RON_RULES)
-        case "sokonanoda":
-            binary = kernel / "sokonanoda"
-            return CheckerSpec(name, binary, SOKONANODA_ARGS, (), SOKONANODA_RULES)
-        case "release":
-            binary = need_release() / "bin/leanchecker"
-            return CheckerSpec(name, binary, LEANCHECKER_ARGS, (), LEANCHECKER_RULES)
-        case _:
-            raise ValueError(f"unknown checker '{name}'")
-
-
-def run_checker(
-    spec: CheckerSpec, export: bytes, work: Path, timeout_s: float
-) -> CheckOutput:
-    (work / INPUT).write_bytes(export)
-    try:
-        done = subprocess.run(
-            [str(spec.binary), *spec.args],
-            cwd=work,
-            env=dict(spec.env),
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-        return CheckOutput("timeout", f"{out}\n{err}".strip())
-    verdict = interpret(done.returncode, done.stdout, done.stderr, spec.rules)
-    return CheckOutput(verdict, f"{done.stdout}\n{done.stderr}".strip())
 
 
 class Export:
@@ -1189,59 +1013,92 @@ def parse_pair(item: str, flag: str) -> tuple[str, str]:
     return name, value
 
 
-def build_predicate(
-    expects: Sequence[tuple[str, str]],
-    contains: Sequence[tuple[str, str]],
-    *,
-    lean: Path | None,
-    kernel: Path,
-    release: Path | None,
-    work: Path,
-    timeout_ms: int,
-) -> tuple[Predicate, Callable[[bytes], dict[str, CheckOutput]]]:
+Judgement = dict[str, tuple[str, str]]
+"""Each checker's verdict on an export and what it printed."""
+
+
+def expectation(
+    expects: Sequence[tuple[str, str]], contains: Sequence[tuple[str, str]]
+) -> Callable[[Judgement], bool]:
+    """Whether a judgement gives every expected verdict and output."""
     if not expects:
         raise ValueError("at least one --expect CHECKER=VERDICT is required")
-    specs: dict[str, CheckerSpec] = {}
-    expected_verdicts: dict[str, str] = {}
+    expected: dict[str, str] = {}
     for name, verdict in expects:
-        if verdict not in VERDICTS:
-            valid = ", ".join(sorted(VERDICTS))
-            raise ValueError(f"unknown verdict '{verdict}' (expected one of: {valid})")
-        if name in expected_verdicts and expected_verdicts[name] != verdict:
+        if expected.setdefault(name, verdict) != verdict:
             raise ValueError(f"conflicting --expect verdicts for '{name}'")
-        expected_verdicts[name] = verdict
-        specs[name] = resolve_checker(name, lean, kernel, release)
 
-    required_text: dict[str, list[str]] = {}
-    for name, snippet in contains:
-        if name not in specs:
-            specs[name] = resolve_checker(name, lean, kernel, release)
-        required_text.setdefault(name, []).append(snippet)
+    def holds(judgement: Judgement) -> bool:
+        return all(
+            judgement[name][0] == verdict for name, verdict in expected.items()
+        ) and all(text in judgement[name][1] for name, text in contains)
 
-    for spec in specs.values():
-        if not spec.binary.is_file():
-            raise ValueError(f"checker binary not found: {spec.binary}")
+    return holds
 
-    timeout_s = timeout_ms / 1000.0
-    ordered_names = list(specs.keys())
 
-    def inspect_all(export: bytes) -> dict[str, CheckOutput]:
-        return {
-            name: run_checker(specs[name], export, work, timeout_s)
-            for name in ordered_names
-        }
+@contextmanager
+def check_exports(
+    binary: Path, names: Sequence[str], timeout_ms: int | None
+) -> Generator[Callable[[bytes], Judgement]]:
+    """A `check-exports` process of `binary` that judges exports with the named checkers."""
+    command = [binary.absolute(), "check-exports", "--checkers", ",".join(names)]
+    if timeout_ms is not None:
+        command.extend(["--timeout-ms", str(timeout_ms)])
 
-    def predicate(export: bytes) -> bool:
-        for name in ordered_names:
-            res = run_checker(specs[name], export, work, timeout_s)
-            if name in expected_verdicts and res.verdict != expected_verdicts[name]:
-                return False
-            for snippet in required_text.get(name, ()):
-                if snippet not in res.output:
-                    return False
-        return True
+    with (
+        tempfile.TemporaryDirectory() as scratch,
+        tempfile.TemporaryFile() as stderr,
+        subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            encoding="utf-8",
+        ) as process,
+    ):
+        candidate = Path(scratch) / "candidate.ndjson"
+        stdin, stdout = process.stdin, process.stdout
+        assert stdin is not None and stdout is not None
 
-    return predicate, inspect_all
+        def failure(reason: str) -> ValueError:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            stderr.seek(0)
+            detail = stderr.read().decode("utf-8", errors="replace").strip()
+            if detail:
+                reason = f"{reason}: {detail}"
+            return ValueError(f"check-exports {reason}")
+
+        def judge(export: bytes) -> Judgement:
+            candidate.write_bytes(export)
+            try:
+                print(candidate, file=stdin, flush=True)
+                line = stdout.readline()
+            except BrokenPipeError as error:
+                # Closing the pipe retries the failed flush.
+                with suppress(BrokenPipeError):
+                    stdin.close()
+                raise failure("exited before replying") from error
+            except UnicodeDecodeError as error:
+                raise failure("returned invalid UTF-8") from error
+            if not line.endswith("\n"):
+                raise failure("exited before returning a complete JSON line")
+            try:
+                results = json.loads(line)
+                return {
+                    name: (results[name]["verdict"], results[name]["output"])
+                    for name in names
+                }
+            except json.JSONDecodeError as error:
+                raise failure(f"returned invalid JSON ({error})") from error
+            except (KeyError, TypeError) as error:
+                raise failure("returned an invalid checker result") from error
+
+        yield judge
+        stdin.close()
+        if process.wait() != 0:
+            raise failure(f"exited with status {process.returncode}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1264,32 +1121,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="CHECKER=TEXT",
         help="substring that CHECKER's output must contain (repeatable)",
     )
-    lean_env = os.environ.get("LIBAFL_LLM_LEAN")
-    release_env = os.environ.get("LIBAFL_LLM_RELEASE")
-    kernel_env = os.environ.get("LIBAFL_LLM_KERNEL", "target/kernel")
     parser.add_argument(
-        "--lean",
+        "--binary",
         type=Path,
-        default=Path(lean_env) if lean_env else None,
-        help="directory of the pinned Lean toolchain (default: $LIBAFL_LLM_LEAN)",
-    )
-    parser.add_argument(
-        "--kernel",
-        type=Path,
-        default=Path(kernel_env),
-        help="directory of built checkers (default: $LIBAFL_LLM_KERNEL or target/kernel)",
-    )
-    parser.add_argument(
-        "--release",
-        type=Path,
-        default=Path(release_env) if release_env else None,
-        help="directory of the comparison Lean release (default: $LIBAFL_LLM_RELEASE)",
+        default=Path("target/release/libafl-llm"),
+        metavar="PATH",
+        help="libafl-llm executable (default: %(default)s)",
     )
     parser.add_argument(
         "--timeout-ms",
         type=int,
-        default=5000,
-        help="deadline per checker run in milliseconds (default: %(default)s)",
+        help="deadline per checker run in milliseconds",
     )
     parser.add_argument(
         "--no-axioms",
@@ -1297,7 +1139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="do not stub preceding definitions or theorems to axioms",
     )
     args = parser.parse_args(argv)
-    if args.timeout_ms <= 0:
+    if args.timeout_ms is not None and args.timeout_ms <= 0:
         parser.error("--timeout-ms must be positive")
 
     try:
@@ -1310,25 +1152,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             for name, verdict in expects
         )
         allow_axioms = not args.no_axioms and not verified_only
+        holds = expectation(expects, contains)
+        names = list(dict.fromkeys(name for name, _ in [*expects, *contains]))
 
-        with tempfile.TemporaryDirectory() as scratch:
-            work = Path(scratch)
-            predicate, inspect_all = build_predicate(
-                expects,
-                contains,
-                lean=args.lean,
-                kernel=args.kernel,
-                release=args.release,
-                work=work,
-                timeout_ms=args.timeout_ms,
-            )
-            if not predicate(raw):
-                observed = {k: v.verdict for k, v in inspect_all(raw).items()}
+        with check_exports(args.binary, names, args.timeout_ms) as judge:
+            first = judge(raw)
+            if not holds(first):
+                observed = {name: verdict for name, (verdict, _) in first.items()}
                 raise ValueError(
                     f"initial export failed expectations; observed verdicts: {observed}"
                 )
             minimized, final_bytes, evaluations = minimize_export(
-                raw, predicate, allow_axioms=allow_axioms
+                raw, lambda export: holds(judge(export)), allow_axioms=allow_axioms
             )
     except (OSError, ValueError) as error:
         parser.error(str(error))

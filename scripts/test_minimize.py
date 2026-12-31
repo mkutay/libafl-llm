@@ -1,7 +1,6 @@
 """Offline unit tests for the LeanExport (.ndjson) lead minimizer."""
 
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -12,6 +11,13 @@ from pathlib import Path
 import minimize
 
 SCRIPT = Path(minimize.__file__)
+
+
+def stub_binary(root: Path, body: str) -> Path:
+    binary = root / "libafl-llm"
+    binary.write_text("#!/usr/bin/env python3\nimport sys\n" + body, encoding="utf-8")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    return binary
 
 
 def make_fixture_export() -> bytes:
@@ -158,42 +164,6 @@ def make_fixture_export() -> bytes:
 
 
 class MinimizeUnitTests(unittest.TestCase):
-    def test_verdict_interpretation_matches_checker_rules(self) -> None:
-        self.assertEqual(
-            minimize.interpret(
-                0,
-                "Lean default kernel accepts the solution\n",
-                "",
-                minimize.LEANCHECKER_RULES,
-            ),
-            "accepted",
-        )
-        self.assertEqual(
-            minimize.interpret(
-                1,
-                "Lean default kernel rejects the solution: type mismatch\n",
-                "",
-                minimize.LEANCHECKER_RULES,
-            ),
-            "rejected",
-        )
-        # Panic outranks exit code 0!
-        self.assertEqual(
-            minimize.interpret(
-                0,
-                "Lean default kernel accepts the solution\n",
-                "thread 'main' panicked at src/positivity.rs:200:5:\n",
-                minimize.LEANCHECKER_RULES,
-            ),
-            "panic",
-        )
-        self.assertEqual(
-            minimize.interpret(None, "", "", minimize.LEANCHECKER_RULES), "timeout"
-        )
-        self.assertEqual(
-            minimize.interpret(-6, "", "", minimize.LEANCHECKER_RULES), "signal"
-        )
-
     def test_lower_bvars_respects_bound_variable_capture(self) -> None:
         raw = make_fixture_export()
         exp = minimize.Export.parse(raw)
@@ -276,53 +246,41 @@ class MinimizeUnitTests(unittest.TestCase):
             ],
         )
 
-    def test_cli_end_to_end_with_stub_checkers_and_contains_filter(self) -> None:
+    def test_cli_end_to_end_with_check_exports_and_contains_filter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            lean_bin = root / "lean/bin"
-            kernel_dir = root / "kernel"
-            lean_bin.mkdir(parents=True)
-            kernel_dir.mkdir(parents=True)
+            binary = stub_binary(
+                root,
+                """
+import json
+from pathlib import Path
 
-            # Stub `official` leanchecker: rejects any export containing `"Bad"`
-            official_script = lean_bin / "leanchecker"
-            official_script.write_text(
-                f"#!/usr/bin/env python3\n"
-                f"from pathlib import Path\n"
-                f"import sys\n"
-                f"txt = Path('{minimize.INPUT}').read_text()\n"
-                f"if '\"Bad\"' in txt:\n"
-                f"    print('Lean default kernel rejects the solution: bad constant')\n"
-                f"    sys.exit(1)\n"
-                f"print('Lean default kernel accepts the solution')\n",
-                encoding="utf-8",
+assert sys.argv[1:] == ["check-exports", "--checkers", "official,sokonanoda"]
+Path(__file__).with_suffix(".started").touch(exist_ok=False)
+for path in sys.stdin:
+    text = Path(path.rstrip()).read_text()
+    bad = '"Bad"' in text
+    location = "positivity.rs:200" if '"target"' in text else "other.rs:1"
+    results = {
+        "official": {
+            "verdict": "rejected" if bad else "accepted",
+            "seconds": 0.01,
+            "output": "",
+        },
+        "sokonanoda": {
+            "verdict": "panic" if bad else "accepted",
+            "seconds": 0.02,
+            "output": location if bad else "",
+        },
+    }
+    print(json.dumps(results), flush=True)
+""",
             )
-            official_script.chmod(official_script.stat().st_mode | stat.S_IEXEC)
-
-            # Stub `sokonanoda`: panics at `positivity.rs:200` when both `"Bad"` and `"target"` exist,
-            # or panics at `other.rs:1` if `"Bad"` exists without `"target"`.
-            soko_script = kernel_dir / "sokonanoda"
-            soko_script.write_text(
-                f"#!/usr/bin/env python3\n"
-                f"from pathlib import Path\n"
-                f"import sys\n"
-                f"txt = Path('{minimize.INPUT}').read_text()\n"
-                f"if '\"Bad\"' in txt and '\"target\"' in txt:\n"
-                f"    sys.stderr.write(\"thread 'main' panicked at src/positivity.rs:200:\\n\")\n"
-                f"    sys.exit(101)\n"
-                f"if '\"Bad\"' in txt:\n"
-                f"    sys.stderr.write(\"thread 'main' panicked at src/other.rs:1:\\n\")\n"
-                f"    sys.exit(101)\n"
-                f"print('checked 1 declarations in 0.001s')\n",
-                encoding="utf-8",
-            )
-            soko_script.chmod(soko_script.stat().st_mode | stat.S_IEXEC)
 
             inp = root / "lead.ndjson"
             out = root / "min.ndjson"
             inp.write_bytes(make_fixture_export())
 
-            env = os.environ.copy()
             done = subprocess.run(
                 [
                     sys.executable,
@@ -330,10 +288,8 @@ class MinimizeUnitTests(unittest.TestCase):
                     str(inp),
                     "--output",
                     str(out),
-                    "--lean",
-                    str(root / "lean"),
-                    "--kernel",
-                    str(kernel_dir),
+                    "--binary",
+                    str(binary),
                     "--expect",
                     "official=rejected",
                     "--expect",
@@ -341,7 +297,6 @@ class MinimizeUnitTests(unittest.TestCase):
                     "--contains",
                     "sokonanoda=positivity.rs:200",
                 ],
-                env=env,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -352,6 +307,100 @@ class MinimizeUnitTests(unittest.TestCase):
             self.assertEqual(report["declarations_after"], 2)
             # `--contains sokonanoda=positivity.rs:200` kept `target` instead of slipping into `other.rs:1`!
             self.assertTrue(any("def target" in line for line in report["witness"]))
+
+    def test_initial_failure_reports_all_requested_verdicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = stub_binary(
+                root,
+                """
+assert sys.argv[1:] == ["check-exports", "--checkers", "a,b", "--timeout-ms", "17"]
+reply = '{"a":{"verdict":"yes","output":""},"b":{"verdict":"no","output":""}}'
+for path in sys.stdin:
+    print(reply, flush=True)
+""",
+            )
+            inp = root / "lead.ndjson"
+            inp.write_bytes(make_fixture_export())
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    str(inp),
+                    "--output",
+                    str(root / "min.ndjson"),
+                    "--binary",
+                    str(binary),
+                    "--timeout-ms",
+                    "17",
+                    "--expect",
+                    "a=yes",
+                    "--contains",
+                    "b=missing",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("observed verdicts: {'a': 'yes', 'b': 'no'}", done.stderr)
+            self.assertFalse((root / "min.ndjson").exists())
+
+    def test_expectation_needs_consistent_verdicts_and_every_snippet(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least one --expect"):
+            minimize.expectation([], [("a", "x")])
+        with self.assertRaisesRegex(ValueError, "conflicting --expect verdicts"):
+            minimize.expectation([("a", "rejected"), ("a", "accepted")], [])
+        holds = minimize.expectation(
+            [("a", "rejected"), ("a", "rejected")], [("b", "positivity.rs")]
+        )
+        self.assertTrue(
+            holds({"a": ("rejected", ""), "b": ("panic", "at positivity.rs:200")})
+        )
+        self.assertFalse(holds({"a": ("rejected", ""), "b": ("panic", "other.rs")}))
+        self.assertFalse(
+            holds({"a": ("accepted", ""), "b": ("panic", "positivity.rs")})
+        )
+
+    def test_check_exports_errors_include_stderr(self) -> None:
+        for reply, message in [
+            ("sys.exit(2)", "exited"),
+            ("print('bad reply', flush=True)", "invalid JSON"),
+            ("print('{}', flush=True)", "invalid checker result"),
+        ]:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:
+                binary = stub_binary(
+                    Path(tmp),
+                    "print('diagnostic', file=sys.stderr, flush=True)\n" + reply,
+                )
+                with (
+                    self.assertRaisesRegex(
+                        ValueError, f"check-exports .*{message}.*diagnostic"
+                    ),
+                    minimize.check_exports(binary, ["a"], None) as judge,
+                ):
+                    judge(make_fixture_export())
+
+    def test_broken_pipe_preserves_check_exports_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = stub_binary(
+                Path(tmp),
+                """
+import os
+sys.stdin.readline()
+os.close(0)
+print("stopping early", file=sys.stderr, flush=True)
+print('{"a":{"verdict":"yes","output":""}}', flush=True)
+""",
+            )
+            with (
+                self.assertRaisesRegex(
+                    ValueError, "check-exports exited.*stopping early"
+                ),
+                minimize.check_exports(binary, ["a"], None) as judge,
+            ):
+                self.assertEqual(judge(b"first"), {"a": ("yes", "")})
+                judge(b"second")
 
     def test_shrinks_nested_subterm_in_place_under_used_let_binder(self) -> None:
         exp = minimize.Export.parse(make_fixture_export())

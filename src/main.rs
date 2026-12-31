@@ -1,9 +1,14 @@
-use std::{env, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    io::{self, Write},
+    time::Duration,
+};
 
 use clap::{CommandFactory, Parser};
 use libafl_llm::{
     Result,
-    fuzz::{self, Config, SiteCheckConfig},
+    fuzz::{self, CheckerOptions, Config, SiteCheckConfig},
     mutator::Disposition,
     ollama::Ollama,
 };
@@ -15,6 +20,14 @@ enum Cli {
     Fuzz(Config),
     /// Check eligible sites and sampled wrappers without a model.
     CheckSites(SiteCheckConfig),
+    /// Read export paths on standard input and print the verdicts as one JSON line per export.
+    CheckExports {
+        #[command(flatten)]
+        options: CheckerOptions,
+        /// Comma-separated checker names. Defaults to all available checkers.
+        #[arg(long, value_name = "LIST", value_delimiter = ',')]
+        checkers: Vec<String>,
+    },
 }
 
 fn main() {
@@ -36,7 +49,42 @@ fn run() -> Result<()> {
             println!("{}", fuzz::check_sites(&config)?);
             Ok(())
         }
+        Cli::CheckExports { options, checkers } => check_exports(&options, checkers),
     }
+}
+
+fn check_exports(options: &CheckerOptions, names: Vec<String>) -> Result<()> {
+    let checkers = options.open()?;
+    let available: Vec<_> = checkers.names().collect();
+    let selected: BTreeSet<_> = if names.is_empty() {
+        available.into_iter().map(str::to_owned).collect()
+    } else {
+        for name in &names {
+            if !available.contains(&name.as_str()) {
+                return Err(format!(
+                    "unknown checker '{name}', available: {}",
+                    available.join(", ")
+                )
+                .into());
+            }
+        }
+        names.into_iter().collect()
+    };
+
+    let work = tempfile::tempdir()?;
+    let mut stdout = io::stdout().lock();
+    for line in io::stdin().lines() {
+        let path = line?;
+        if path.is_empty() {
+            continue;
+        }
+        let export = fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+        let results = checkers.check_with_output(&export, work.path(), &selected)?;
+        serde_json::to_writer(&mut stdout, &results)?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+    }
+    Ok(())
 }
 
 fn campaign(config: &Config) -> Result<()> {
@@ -67,7 +115,10 @@ mod tests {
     use std::path::Path;
 
     fn parse(command: &str, options: &[&str]) -> Cli {
-        let mut args = vec!["libafl-llm", command, "--lean", "lean", "--output", "out"];
+        let mut args = vec!["libafl-llm", command, "--lean", "lean"];
+        if command != "check-exports" {
+            args.extend(["--output", "out"]);
+        }
         if command == "fuzz" {
             args.extend(["--arm", "typed"]);
         }
@@ -76,17 +127,47 @@ mod tests {
     }
 
     #[test]
-    fn both_commands_share_seed_selection_and_timeouts() {
+    fn all_commands_share_checker_options() {
+        for command in ["fuzz", "check-sites", "check-exports"] {
+            let options = |args: &[&str]| match parse(command, args) {
+                Cli::Fuzz(c) => c.harness.checkers,
+                Cli::CheckSites(c) => c.harness.checkers,
+                Cli::CheckExports { options, .. } => options,
+            };
+            assert_eq!(options(&[]).checker_timeout_ms, 30_000);
+            let custom = options(&["--release=latest", "--kernel=built", "--timeout-ms=15"]);
+            assert_eq!(custom.lean, Path::new("lean"));
+            assert_eq!(custom.release.as_deref(), Some(Path::new("latest")));
+            assert_eq!(custom.kernel, Path::new("built"));
+            assert_eq!(custom.checker_timeout_ms, 15);
+        }
+    }
+
+    #[test]
+    fn check_exports_takes_an_optional_list_of_checkers() {
+        let names = |args: &[&str]| match parse("check-exports", args) {
+            Cli::CheckExports { checkers, .. } => checkers,
+            _ => unreachable!(),
+        };
+        assert!(names(&[]).is_empty());
+        assert_eq!(
+            names(&["--checkers", "con-ron,official"]),
+            ["con-ron", "official"]
+        );
+    }
+
+    #[test]
+    fn fuzz_and_check_sites_share_seed_selection_and_worker_timeout() {
         for command in ["fuzz", "check-sites"] {
             let harness = |options: &[&str]| match parse(command, options) {
                 Cli::Fuzz(c) => c.harness,
                 Cli::CheckSites(c) => c.harness,
+                _ => unreachable!(),
             };
             let default = harness(&[]);
             assert_eq!(default.seeds, Path::new("seeds/seeds.json"));
             assert_eq!(default.controls, Path::new("seeds/controls.json"));
             assert_eq!(default.group, "tutorial/");
-            assert_eq!(default.checker_timeout_ms, 30_000);
             assert_eq!(default.worker_timeout_ms, 60_000);
             assert_eq!(harness(&["--group", ""]).group, "");
             assert_eq!(harness(&["--seeds", "seeds/seeds.json"]).group, "");
@@ -95,12 +176,10 @@ mod tests {
                 "--seeds=mine",
                 "--group=test",
                 "--controls=bad",
-                "--timeout-ms=15",
                 "--worker-timeout-ms=300000",
             ]);
             assert_eq!(custom.group, "test");
             assert_eq!(custom.controls, Path::new("bad"));
-            assert_eq!(custom.checker_timeout_ms, 15);
             assert_eq!(custom.worker_timeout_ms, 300_000);
         }
     }

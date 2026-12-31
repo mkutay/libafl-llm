@@ -19,7 +19,6 @@ use crate::{
     model::Model,
     seed::{self, LeanSource},
     sha256,
-    toolchain::Toolchains,
 };
 
 #[derive(Serialize)]
@@ -45,16 +44,12 @@ pub(super) fn setup(
 ) -> Result<Setup> {
     let candidates = seed::load(&harness.seeds, &harness.group)?;
     let controls = seed::load(&harness.controls, "")?;
-    let toolchains = Toolchains::open(&harness.lean, harness.release.as_deref(), &harness.kernel)?;
-    let checkers = Checkers::new(
-        &toolchains,
-        Duration::from_millis(harness.checker_timeout_ms),
-    )?;
+    let checkers = harness.checkers.open()?;
     let model_digest = model.map(Model::digest).transpose()?;
 
     let worker_timeout = Duration::from_millis(harness.worker_timeout_ms);
     let parents = Parents {
-        frontend: Frontend::new(&toolchains.lean.directory, worker_timeout)?,
+        frontend: Frontend::new(&harness.checkers.lean, worker_timeout)?,
         entries: Default::default(),
     };
     let output = &harness.output;

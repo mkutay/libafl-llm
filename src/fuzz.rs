@@ -15,6 +15,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::{Args, builder::ArgPredicate};
@@ -27,12 +28,12 @@ use crate::{
     checkers::{Checked, Checkers, Verdict},
     lean::{Export, Frontend, Parents},
     sha256,
+    toolchain::Toolchains,
 };
 
-/// Shared settings for campaigns and site checks. Run records identify the
-/// programs by their hashes and record the worker timeout with the frontend.
+/// Toolchains and deadline for the kernel checkers.
 #[derive(Args, Clone, Serialize)]
-pub struct Harness {
+pub struct CheckerOptions {
     /// Directory of the Lean nightly that lean-toolchain names.
     #[arg(
         long,
@@ -61,6 +62,29 @@ pub struct Harness {
     )]
     #[serde(skip)]
     pub kernel: PathBuf,
+    /// Deadline for each checker process in milliseconds.
+    #[arg(
+        long = "timeout-ms",
+        value_name = "TIMEOUT_MS",
+        default_value_t = 30_000
+    )]
+    pub checker_timeout_ms: u64,
+}
+
+impl CheckerOptions {
+    pub fn open(&self) -> Result<Checkers> {
+        let toolchains = Toolchains::open(&self.lean, self.release.as_deref(), &self.kernel)?;
+        Checkers::new(&toolchains, Duration::from_millis(self.checker_timeout_ms))
+    }
+}
+
+/// Shared settings for campaigns and site checks. Run records identify the
+/// programs by their hashes and record the worker timeout with the frontend.
+#[derive(Args, Clone, Serialize)]
+pub struct Harness {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub checkers: CheckerOptions,
     /// New directory for the run.
     #[arg(long, value_name = "NEW_DIR")]
     #[serde(skip)]
@@ -81,13 +105,6 @@ pub struct Harness {
     /// Separate JSON manifest of Lean sources the checkers must reject.
     #[arg(long, value_name = "PATH", default_value = "seeds/controls.json")]
     pub controls: PathBuf,
-    /// Deadline for each checker process in milliseconds.
-    #[arg(
-        long = "timeout-ms",
-        value_name = "TIMEOUT_MS",
-        default_value_t = 30_000
-    )]
-    pub checker_timeout_ms: u64,
     /// Deadline for each Lean worker request in milliseconds.
     #[arg(long, default_value_t = 60_000)]
     #[serde(skip)]

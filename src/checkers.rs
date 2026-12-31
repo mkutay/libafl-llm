@@ -212,6 +212,23 @@ pub struct CheckResult {
     pub seconds: f64,
 }
 
+/// A checker's result with its standard output and standard error.
+#[derive(Serialize)]
+pub struct CheckOutput {
+    #[serde(flatten)]
+    pub result: CheckResult,
+    pub output: String,
+}
+
+impl CheckOutput {
+    fn new((result, run): (CheckResult, Record)) -> Self {
+        Self {
+            result,
+            output: format!("{}\n{}", run.stdout, run.stderr),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Checked {
     pub official: CheckResult,
@@ -368,12 +385,37 @@ impl Checkers {
         self.comparisons.keys().cloned().collect()
     }
 
+    fn check_official(&self, export: &[u8], dir: &Path) -> Result<(CheckResult, Record)> {
+        self.profiler.clear(dir)?;
+        self.official.check(export, dir, self.timeout)
+    }
+
+    /// Run every selected checker, keeping its output instead of coverage.
+    pub fn check_with_output(
+        &self,
+        export: &[u8],
+        dir: &Path,
+        selected: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, CheckOutput>> {
+        let mut results = BTreeMap::new();
+        if selected.contains(OFFICIAL.name) {
+            let run = self.check_official(export, dir)?;
+            results.insert(OFFICIAL.name.to_owned(), CheckOutput::new(run));
+        }
+        for (name, program) in &self.comparisons {
+            if selected.contains(name) {
+                let run = program.check(export, dir, self.timeout)?;
+                results.insert(name.clone(), CheckOutput::new(run));
+            }
+        }
+        Ok(results)
+    }
+
     /// Read the official profile before running the comparison checkers among
     /// `selected`, stopping at the first setup error and returning the results
     /// collected so far.
     pub fn check(&self, export: &[u8], dir: &Path, selected: &BTreeSet<String>) -> Result<Checked> {
-        self.profiler.clear(dir)?;
-        let (official, run) = self.official.check(export, dir, self.timeout)?;
+        let (official, run) = self.check_official(export, dir)?;
         let mut checked = Checked {
             official,
             comparisons: BTreeMap::new(),

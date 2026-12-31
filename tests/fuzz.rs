@@ -5,14 +5,14 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use libafl_llm::{
     Result,
     arms::{Arm, Intent},
     checkers::{Checked, Verdict},
-    fuzz::{self, Config, Harness, SiteCheckConfig},
+    fuzz::{self, CheckerOptions, Config, Harness, SiteCheckConfig},
     model::{Model, Reply},
     mutator::{Attempt, Disposition, Outcome},
     ollama::Sampling,
@@ -216,6 +216,77 @@ echo 'checked 1 declarations in 0.000s'"#,
     (pinned, release, kernel)
 }
 
+#[test]
+fn check_exports_runs_the_selected_checkers_on_each_path() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (lean, release, kernel) = checkers(root);
+    script(
+        &kernel.join("leanchecker"),
+        r#"[ ! -e "$LLVM_PROFILE_FILE" ] || exit 2
+touch "$LLVM_PROFILE_FILE"
+echo 'Lean default kernel accepts the solution'
+printf diagnostic >&2"#,
+    );
+    fs::write(root.join("first export"), HEADER).unwrap();
+    fs::write(root.join("second"), "{\n").unwrap();
+    let run = |args: &[&str], paths: &str| {
+        let input = root.join("paths");
+        fs::write(&input, paths).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_libafl-llm"))
+            .current_dir(root)
+            .env("LIBAFL_LLM_LEAN", &lean)
+            .env("LIBAFL_LLM_KERNEL", &kernel)
+            .env_remove("LIBAFL_LLM_RELEASE")
+            .arg("check-exports")
+            .args(args)
+            .stdin(Stdio::from(fs::File::open(input).unwrap()))
+            .output()
+            .unwrap()
+    };
+    let output = run(
+        &["--checkers", "con-ron,official"],
+        "first export\n\nsecond\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.as_object().unwrap().len(), 2);
+        let official = &row["official"];
+        assert_eq!(official["verdict"], "accepted");
+        assert!(official["seconds"].is_number());
+        assert_eq!(
+            official["output"],
+            "Lean default kernel accepts the solution\n\ndiagnostic"
+        );
+    }
+    assert_eq!(rows[0]["con-ron"]["verdict"], "accepted");
+    assert_eq!(rows[1]["con-ron"]["verdict"], "parse_error");
+
+    let output = run(&["--checkers", "release"], "missing\n");
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("unknown checker 'release'") && error.contains("official"),
+        "{error}"
+    );
+    let output = run(&["--release", release.to_str().unwrap()], "first export\n");
+    assert!(output.status.success(), "{output:?}");
+    let all: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for (name, _) in CHECKERS {
+        assert_eq!(all[name]["verdict"], "accepted", "{name}");
+    }
+
+    let output = run(&[], "missing\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing"));
+}
+
 // Fixtures name the worker's canned answers for one source. Their export
 // bytes are opaque to the stub worker and the Rust campaign.
 const HEADER: &str = "{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n";
@@ -374,11 +445,13 @@ fn config(root: &Path, seeds: &[&str], arm: Arm, requests: u64, grow: bool) -> C
             seeds: candidates,
             group: "seed-".into(),
             controls,
-            lean,
-            release: Some(release),
-            kernel,
+            checkers: CheckerOptions {
+                lean,
+                release: Some(release),
+                kernel,
+                checker_timeout_ms: 5_000,
+            },
             output: root.join("runs/run"),
-            checker_timeout_ms: 5_000,
             worker_timeout_ms: 60_000,
         },
         arm,
@@ -469,7 +542,7 @@ fn output(config: &Config, name: &str) -> Value {
 }
 
 fn customize_seed(config: &Config, change: impl FnOnce(&mut Value)) {
-    let table = config.harness.lean.join("bin/lean.json");
+    let table = config.harness.checkers.lean.join("bin/lean.json");
     let mut exports: Value = serde_json::from_slice(&fs::read(&table).unwrap()).unwrap();
     change(&mut exports["def seed0 : Type := Prop\n"]);
     fs::write(table, serde_json::to_vec(&exports).unwrap()).unwrap();
@@ -511,12 +584,12 @@ fn site_command(config: &Config) -> Command {
         .env_remove("LIBAFL_LLM_RELEASE")
         .env_remove("LIBAFL_LLM_KERNEL")
         .arg("check-sites");
-    if let Some(release) = &config.harness.release {
+    if let Some(release) = &config.harness.checkers.release {
         command.arg("--release").arg(release);
     }
     for (flag, path) in [
-        ("--lean", &config.harness.lean),
-        ("--kernel", &config.harness.kernel),
+        ("--lean", &config.harness.checkers.lean),
+        ("--kernel", &config.harness.checkers.kernel),
         ("--output", &config.harness.output),
         ("--seeds", &config.harness.seeds),
         ("--controls", &config.harness.controls),
@@ -698,7 +771,7 @@ fn wrapper_setup_errors_stop_the_site_check() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[SITE_SAMPLE], Arm::Typed, 1, false);
     fail_on_check(
-        &config.harness.lean.join("bin/con-leche"),
+        &config.harness.checkers.lean.join("bin/con-leche"),
         4,
         CON_LECHE_SETUP_ERROR,
     );
@@ -744,9 +817,9 @@ fn run_records_the_configuration_and_toolchain() {
     assert_eq!(run["frontend"]["timeout_ms"], 60_000);
     assert_binary(
         &run["frontend"]["binary"],
-        &config.harness.lean.join("bin/lean"),
+        &config.harness.checkers.lean.join("bin/lean"),
     );
-    let release = config.harness.lean.canonicalize().unwrap();
+    let release = config.harness.checkers.lean.canonicalize().unwrap();
     assert_eq!(
         run["frontend"]["env"],
         json!({"LEAN_SYSROOT": release, "LEAN_PATH": ".lake/build/lib/lean"})
@@ -824,7 +897,10 @@ fn run_records_the_configuration_and_toolchain() {
     }
     for tool in ["llvm-profdata", "llvm-cov"] {
         let field = tool.replace('-', "_");
-        assert_binary(&run["coverage"][field], &config.harness.kernel.join(tool));
+        assert_binary(
+            &run["coverage"][field],
+            &config.harness.checkers.kernel.join(tool),
+        );
     }
     assert_eq!(
         run["coverage"]["kernel"],
@@ -836,7 +912,7 @@ fn run_records_the_configuration_and_toolchain() {
 
     let calibration = output(&config, "calibration.json");
     assert_eq!(
-        fs::read_to_string(config.harness.lean.join("bin/starts")).unwrap(),
+        fs::read_to_string(config.harness.checkers.lean.join("bin/starts")).unwrap(),
         "worker\n"
     );
     assert_eq!(
@@ -1074,7 +1150,7 @@ fn a_coverage_error_records_the_failed_attempt() {
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
     // Controls and seed produce profiles. The first mutant exits without one.
     fail_on_check(
-        &config.harness.kernel.join("leanchecker"),
+        &config.harness.checkers.kernel.join("leanchecker"),
         4,
         "echo 'Lean default kernel accepts the solution'; exit 0",
     );
@@ -1119,7 +1195,7 @@ fn setup_errors_stop_calibration_and_keep_the_failed_input() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path(), &[ONE_SITE, IDENTITY], Arm::Minimal, 1, false);
         fail_on_check(
-            &config.harness.lean.join("bin/con-leche"),
+            &config.harness.checkers.lean.join("bin/con-leche"),
             check,
             CON_LECHE_SETUP_ERROR,
         );
@@ -1180,7 +1256,7 @@ fn setup_errors_stop_lead_rechecks_and_keep_the_repeat_results() {
         let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, false);
         let check = 4 + repeat;
         fail_on_check(
-            &config.harness.lean.join("bin/con-leche"),
+            &config.harness.checkers.lean.join("bin/con-leche"),
             check,
             CON_LECHE_SETUP_ERROR,
         );
@@ -1212,7 +1288,7 @@ fn only_configured_comparisons_participate() {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
         if !with_release {
-            config.harness.release = None;
+            config.harness.checkers.release = None;
         }
         let expected: Vec<_> = CHECKERS[1..]
             .iter()
@@ -1374,7 +1450,7 @@ fn a_part_setup_error_is_logged_and_stops_the_campaign() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[AXIOM], Arm::Minimal, 2, false);
     fail_on_check(
-        &config.harness.lean.join("bin/con-leche"),
+        &config.harness.checkers.lean.join("bin/con-leche"),
         4,
         CON_LECHE_SETUP_ERROR,
     );
@@ -1509,7 +1585,7 @@ fn a_whole_rejection_prevents_admission_without_consuming_the_way() {
 fn a_different_lean_version_stops_the_run_before_calibration() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 1, false);
-    lean(&config.harness.lean.join("bin"), "99.0.0", COMMIT);
+    lean(&config.harness.checkers.lean.join("bin"), "99.0.0", COMMIT);
     let error = replay(&config, &[]).unwrap_err().to_string();
     assert!(error.contains("is Lean 99.0.0"), "{error}");
     assert!(error.contains("lean-toolchain names"), "{error}");
@@ -1522,7 +1598,7 @@ fn a_broken_oracle_stops_the_run_before_fuzzing() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, true);
     script(
-        &config.harness.kernel.join("leanchecker"),
+        &config.harness.checkers.kernel.join("leanchecker"),
         &format!("{PROFILE}\necho 'Lean default kernel accepts the solution'"),
     );
     let error = replay(&config, &[]).unwrap_err().to_string();
@@ -1540,7 +1616,7 @@ fn a_panic_does_not_count_as_refusing_a_control() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Minimal, 1, true);
     fail_on_check(
-        &config.harness.lean.join("bin/con-ron"),
+        &config.harness.checkers.lean.join("bin/con-ron"),
         1,
         r#"echo "thread 'check-0' (7) panicked at src/lib.rs:1:2:" >&2; exit 101"#,
     );
