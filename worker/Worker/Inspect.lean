@@ -125,8 +125,8 @@ partial def walkCandidates (site : Site) (xs : Array Expr) (e : Expr) (expected 
     if let some t := ty then
       let task <- capture (prepare site xs e t)
       stats := {stats with candidates := stats.candidates.push task}
-    for (step, l, _) in exprLevels e do
-      stats <- walkLevel {site with path := site.path.push step, depth := xs.size} xs e ty l stats
+    for b in exprLevels e do
+      stats <- walkLevel {site with path := site.path.push b.step, depth := xs.size} xs e ty b.level stats
   for b in branches e do
     let ty <- if b.step == .argument then
       bounded do

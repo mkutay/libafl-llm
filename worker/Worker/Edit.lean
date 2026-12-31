@@ -53,9 +53,9 @@ partial def replaceLevel (site : Site) (src : String) (l : Level) (i : Nat) :
 partial def replace (site : Site) (src : String) (e : Expr) (xs : Array Expr := #[])
     (i : Nat := 0) : TermElabM (Except Refusal Expr) := do
   if let some step := site.path[i]? then
-    if let some (_, l, setLevel) := (exprLevels e).find? (fun (s, _, _) => s == step) then
+    if let some b := (exprLevels e).find? (fun b => b.step == step) then
       if xs.size != site.depth then throwError "invalid site depth"
-      return (<- replaceLevel site src l (i + 1)).map setLevel
+      return (<- replaceLevel site src b.level (i + 1)).map b.replace
     let some b := (branches e).find? (fun b => b.step == step) | throwError "invalid site path"
     return <- b.enter xs fun ys =>
       (fun result => result.map b.replace) <$> replace site src b.expr ys (i+1)

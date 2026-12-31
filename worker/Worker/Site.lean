@@ -37,19 +37,20 @@ structure Site where
 def Site.isLevel (s : Site) : Bool :=
   s.path.back?.any Step.isLevel
 
-/-- One child of a universe level: the step to it and how to replace it. -/
-structure LevelBranch where
+/-- One universe level of a term or level: the step to it and how to replace it. -/
+structure LevelBranch (alpha : Type) where
   step : Step
   level : Level
-  replace : Level -> Level
+  replace : Level -> alpha
 
-def exprLevels (e : Expr) : Array (Prod Step (Prod Level (Level -> Expr))) :=
+/-- The universe levels of a sort or constant and how to replace them. -/
+def exprLevels (e : Expr) : Array (LevelBranch Expr) :=
   match e with
-  | .sort l => #[(.sortLevel, l, Expr.sort)]
-  | .const c us => us.toArray.mapIdx fun i l => (.constLevel i, l, fun l' => .const c (us.set i l'))
+  | .sort l => #[.mk .sortLevel l Expr.sort]
+  | .const c us => us.toArray.mapIdx fun i l => .mk (.constLevel i) l (fun l' => .const c (us.set i l'))
   | _ => #[]
 
-def levelBranches (l : Level) : Array LevelBranch :=
+def levelBranches (l : Level) : Array (LevelBranch Level) :=
   match l with
   | .max a b =>
     #[.mk .levelMaxLeft a (fun a => .max a b),
@@ -65,12 +66,20 @@ def levelBranches (l : Level) : Array LevelBranch :=
     else #[]
   | _ => #[]
 
+/-- The binder that a branch enters: its type and kind, and for a `let` its value and whether
+it is non-dependent. -/
+structure Binder where
+  type : Expr
+  info : BinderInfo := .default
+  value : Option Expr := none
+  nondep : Bool := false
+
 /-- One child of a term: the step to it, how to replace it and the binder it is under. -/
 structure Branch where
   step : Step
   expr : Expr
   replace : Expr -> Expr
-  binder : Option (Prod Expr (Prod BinderInfo (Option (Prod Expr Bool)))) := none
+  binder : Option Binder := none
   expected : Option Expr := none
 
 -- A branch supplies both the traversal and its inverse. The inverse always
@@ -82,14 +91,14 @@ def branches (e : Expr) : Array Branch :=
       .mk .argument a (e.updateApp! f) none none]
   | .lam _ t b bi =>
     #[.mk .lamType t (fun t => e.updateLambdaE! t b) none none,
-      .mk .lamBody b (e.updateLambdaE! t) (some (t, bi, none)) none]
+      .mk .lamBody b (e.updateLambdaE! t) (some {type := t, info := bi}) none]
   | .forallE _ t b bi =>
     #[.mk .forallType t (fun t => e.updateForallE! t b) none none,
-      .mk .forallBody b (e.updateForallE! t) (some (t, bi, none)) none]
+      .mk .forallBody b (e.updateForallE! t) (some {type := t, info := bi}) none]
   | .letE _ t v b nd =>
     #[.mk .letType t (fun t => e.updateLetE! t v b) none none,
       .mk .letValue v (fun v => e.updateLetE! t v b) none (some t),
-      .mk .letBody b (e.updateLetE! t v) (some (t, .default, some (v, nd))) none]
+      .mk .letBody b (e.updateLetE! t v) (some {type := t, value := some v, nondep := nd}) none]
   | .proj _ _ s => #[.mk .projStruct s e.updateProj! none none]
   | .mdata _ b => #[.mk .mdataExpr b e.updateMData! none none]
   | _ => #[]
@@ -98,18 +107,18 @@ def branches (e : Expr) : Array Branch :=
 constant, local or universe in scope already uses. -/
 def Branch.enter (b : Branch) (xs : Array Expr) (k : Array Expr -> TermElabM alpha) :
     TermElabM alpha := do
-  let some (ty, bi, val) := b.binder | return <- k xs
+  let some binder := b.binder | return <- k xs
   let mut i := xs.size + 1
   let mut n := Name.mkSimple s!"x{i}"
   while (<- getEnv).contains n || ((<- getLCtx).findFromUserName? n).isSome ||
       (<- getLevelNames).contains n do
     i := i + 1
     n := Name.mkSimple s!"x{i}"
-  let t := ty.instantiateRev xs
-  if let some (v, nd) := val then
-    withLetDecl n t (v.instantiateRev xs) (Function.comp k xs.push) (nondep := nd)
+  let t := binder.type.instantiateRev xs
+  if let some v := binder.value then
+    withLetDecl n t (v.instantiateRev xs) (Function.comp k xs.push) (nondep := binder.nondep)
   else
-    withLocalDecl n bi t (Function.comp k xs.push)
+    withLocalDecl n binder.info t (Function.comp k xs.push)
 
 /-- The expression at `root` of `info`, if it has one, and how to replace it. A
 constructor states how many fields its type has. -/
