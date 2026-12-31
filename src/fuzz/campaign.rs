@@ -105,7 +105,7 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     } = setup(config, &config.harness, Some(model))?;
     let output = &config.harness.output;
     fs::create_dir(output.join("prompts"))?;
-    let baseline: BTreeSet<u32> = profiles.values().flatten().copied().collect();
+    let seed_regions = profiles.values().flatten().collect::<BTreeSet<_>>().len();
     let parents = RefCell::new(parents);
     let journal = RefCell::new(Journal::create(&output.join("attempts.jsonl"))?);
     let mut growth = Growth {
@@ -194,7 +194,7 @@ pub fn run(config: &Config, model: &mut dyn Model) -> Result<Summary> {
     let summary = Summary::new(
         &attempts,
         kernels.checkers.profiler.regions().len(),
-        &baseline,
+        seed_regions,
         &leads,
         state.corpus().count(),
         model_unchanged.as_ref().ok().copied(),

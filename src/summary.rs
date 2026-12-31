@@ -1,6 +1,6 @@
 //! What a run reports: the totals of its requests, overall and for each intent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +35,6 @@ pub struct Totals {
     /// Counts of verdict combinations, labelled by checker name.
     pub verdicts: BTreeMap<String, usize>,
     pub admitted: usize,
-    /// Kernel regions beyond the seeds that accepted mutants reached.
-    pub new_regions: usize,
     /// Checks that ended without a complete profile, which add no regions.
     pub partial_runs: usize,
     pub official_timeouts: usize,
@@ -63,7 +61,7 @@ impl Summary {
     pub(crate) fn new(
         attempts: &[Attempt],
         kernel_regions: usize,
-        baseline: &BTreeSet<u32>,
+        seed_regions: usize,
         leads: &[Lead<'_>],
         corpus: usize,
         model_unchanged: Option<bool>,
@@ -77,13 +75,13 @@ impl Summary {
                 .push(attempt);
         }
         Self {
-            totals: totals(attempts, baseline),
+            totals: totals(attempts),
             intents: groups
                 .into_iter()
-                .map(|(intent, attempts)| (intent, totals(attempts, baseline)))
+                .map(|(intent, attempts)| (intent, totals(attempts)))
                 .collect(),
             kernel_regions,
-            seed_regions: baseline.len(),
+            seed_regions,
             corpus,
             leads: leads.len(),
             reproduced_leads: leads.iter().filter(|lead| lead.reproduced).count(),
@@ -93,9 +91,8 @@ impl Summary {
     }
 }
 
-fn totals<'a>(attempts: impl IntoIterator<Item = &'a Attempt>, baseline: &BTreeSet<u32>) -> Totals {
+fn totals<'a>(attempts: impl IntoIterator<Item = &'a Attempt>) -> Totals {
     let mut totals = Totals::default();
-    let mut accepted = BTreeSet::new();
     for Attempt {
         request,
         outcome,
@@ -130,15 +127,13 @@ fn totals<'a>(attempts: impl IntoIterator<Item = &'a Attempt>, baseline: &BTreeS
             .map(|(_, result)| result.seconds)
             .sum::<f64>();
         totals.official_timeouts += usize::from(checked.official.verdict == Verdict::Timeout);
-        match &checked.coverage {
-            Some(coverage) if coverage.complete => {
-                if checked.official.verdict == Verdict::Accepted {
-                    accepted.extend(&coverage.regions);
-                }
-            }
-            _ => totals.partial_runs += 1,
+        if checked
+            .coverage
+            .as_ref()
+            .is_none_or(|coverage| !coverage.complete)
+        {
+            totals.partial_runs += 1;
         }
     }
-    totals.new_regions = accepted.difference(baseline).count();
     totals
 }

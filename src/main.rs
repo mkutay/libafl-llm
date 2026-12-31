@@ -97,11 +97,10 @@ fn campaign(config: &Config) -> Result<()> {
     let summary = fuzz::run(config, &mut model)?;
     let totals = &summary.totals;
     println!(
-        "{} requests, {} checked, {} admitted, {} new regions from accepted runs, {} leads ({} reproduced)",
+        "{} requests, {} checked, {} admitted, {} leads ({} reproduced)",
         totals.requests,
         totals.dispositions.get(&Disposition::Checked).unwrap_or(&0),
         totals.admitted,
-        totals.new_regions,
         summary.leads,
         summary.reproduced_leads
     );

@@ -1023,7 +1023,7 @@ fn every_model_request_is_accounted_for() {
 const ALL_ACCEPTED: &str = "official=Accepted/assertions=Accepted/con-leche=Accepted/con-ron=Accepted/paranoid=Accepted/release=Accepted/sanitizers=Accepted/sokonanoda=Accepted";
 
 #[test]
-fn only_accepted_mutants_add_regions() {
+fn the_summary_counts_verdicts_regions_and_leads() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path(), &[ONE_SITE], Arm::Typed, 2, false);
     replay(&config, &[BETA, LET]).unwrap();
@@ -1035,7 +1035,6 @@ fn only_accepted_mutants_add_regions() {
             "official=Rejected/assertions=Rejected/con-leche=Rejected/con-ron=Rejected/paranoid=Rejected/release=Accepted/sanitizers=Rejected/sokonanoda=Rejected": 1
         })
     );
-    assert_eq!(summary["new_regions"], 1);
     assert_eq!(summary["partial_runs"], 0);
     assert_eq!(summary["admitted"], 0);
     assert_eq!(summary["corpus"], 1);
